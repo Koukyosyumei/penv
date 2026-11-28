@@ -4923,6 +4923,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                     Some("cs") if ["BusFaultingPeripheral.cs", "UnimplementedRegistersPeripheral.cs", "SubobjectTester.cs"]
                         .iter().any(|file| fs::canonicalize(root.join("tests/unit-tests").join(file))
                             .is_ok_and(|native| fs::canonicalize(&included).is_ok_and(|source| source == native))) => {}
+                    Some("repl") if is_empty_platform_file(&included) => {}
                     Some("repl" | "cs" | "py") => {
                         return Err(error("unsupported command: include needs an available loader"));
                     }
@@ -5559,6 +5560,12 @@ fn execute(
     if boot.session.machine_cleared && words.first().is_some_and(|word| requires_selected_machine(word))
     {
         return Err(format!("No such command or device: {}", words[0]));
+    }
+    if let ["machine", "LoadPlatformDescription", value] = words
+        && *machine && boot.has_platform()
+        && platform_path(value, script, root, variables).is_ok_and(|path| is_empty_platform_file(&path))
+    {
+        return Ok(());
     }
     match words {
         [] => return Ok(()),
@@ -8059,6 +8066,13 @@ fn monitor_path_token(value: &str) -> Option<&str> {
     value.strip_prefix('@').map(|path| path.trim_start_matches('@'))
 }
 
+fn is_empty_platform_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|source| source.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("//")
+    }))
+}
+
 fn platform_path(
     value: &str, script: &Path, root: &Path, variables: &HashMap<String, String>,
 ) -> Result<PathBuf, String> {
@@ -8067,7 +8081,7 @@ fn platform_path(
     }
     let value = resolve(variables, value)?;
     if let Some(path) = monitor_string(value) {
-        return Ok(PathBuf::from(path));
+        return Ok(local_path(&path, script, root));
     }
     let file = monitor_path_token(value).ok_or("expected a platform path")?;
     Ok(local_path(&path_value(unquote(file)), script, root))
