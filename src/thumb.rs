@@ -965,7 +965,6 @@ impl Thumb {
         let full_fp_frame = self.fp_active && origin_secure && bus.nvic.as_ref().is_some_and(Nvic::secure_full_fp_frame);
         let frame_size = if full_fp_frame { 168 } else if self.fp_active { 104 } else { 32 };
         let mut stack = (sp & !7).wrapping_sub(frame_size as u32);
-        bus.check_thumb_access(stack, frame_size, true, false)?;
         let it = u32::from(self.itstate);
         let xpsr = self.apsr()
             | (1 << 24)
@@ -984,21 +983,29 @@ impl Thumb {
             }
         }
         let stored_words = if lazy { 8 } else { frame_size / 4 };
-        let stack_result = bus.write_cortex_m_exception_stack(stack, &frame[..stored_words]);
-        let has_callee_frame = origin_secure && initial_nonsecure && stack_result.is_ok();
-        if let Err(error) = stack_result {
-            if !matches!(error, BusError::SlaveFault(_) | BusError::Unmapped(..)) || bus.nvic.is_none() {
-                return Err(error.to_string());
+        bus.thumb_unprivileged = self.unprivileged();
+        bus.thumb_negative_priority = self.faultmask || matches!(self.active_exception, NMI | HARDFAULT);
+        let stacking_fault = if bus.check_thumb_access(stack, stored_words * 4, true, false).is_err() {
+            Some(4)
+        } else {
+            match bus.write_cortex_m_exception_stack(stack, &frame[..stored_words]) {
+                Ok(()) => None,
+                Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) if bus.nvic.is_some() => Some(5),
+                Err(error) => return Err(error.to_string()),
             }
+        };
+        let has_callee_frame = origin_secure && initial_nonsecure && stacking_fault.is_none();
+        if let Some(fault) = stacking_fault {
             let nvic = bus.nvic.as_mut().unwrap();
-            if !(sp == 0 && self.invalid_thumb_state && self.active_exception == 0) {
+            if fault == 4 {
+                nvic.record_memory_stacking_fault(true);
+            } else if !(sp == 0 && self.invalid_thumb_state && self.active_exception == 0) {
                 nvic.record_stacking_fault();
             }
             if !locked {
-                const BUSFAULT: u8 = 5;
                 let hardfault_blocked = self.hardfault_masked(nvic);
-                let derived = if nvic.fault_enabled(BUSFAULT) && self.can_take_sync_exception(BUSFAULT, nvic) {
-                    BUSFAULT
+                let derived = if nvic.fault_enabled(fault) && self.can_take_sync_exception(fault, nvic) {
+                    fault
                 } else if hardfault_blocked {
                     HARDFAULT
                 } else {
@@ -1107,6 +1114,7 @@ impl Thumb {
         let nvic = bus.nvic.as_mut().ok_or("exception return requires NVIC")?;
         nvic.set_active(remaining);
         match fault {
+            4 => nvic.record_memory_stacking_fault(false),
             5 => nvic.record_unstacking_fault(),
             6 => nvic.record_invalid_exception_return(),
             _ => {}
@@ -1259,7 +1267,18 @@ impl Thumb {
             } else {
                 stack
             };
-            bus.check_thumb_access(stack, frame_size, false, false)?;
+            let return_to_thread = basic_target != 0xffff_fff1;
+            let return_unprivileged = if self.trustzone && return_secure != self.secure {
+                self.inactive_security_bank.thread_unprivileged
+            } else {
+                self.thread_unprivileged
+            };
+            let negative_priority = remaining.contains(NMI) || remaining.contains(HARDFAULT);
+            if bus.nvic.as_ref().is_some_and(|nvic| !nvic.thumb_mpu_permits(
+                stack, frame_size, false, false, return_to_thread && return_unprivileged, negative_priority,
+            )) {
+                return self.exception_return_fault(target, remaining, 4, r, bus);
+            }
             let mut frame = [0; 8];
             for (index, word) in frame.iter_mut().enumerate() {
                 match bus.read_cortex_m_ram_or_mock_word(stack.wrapping_add(index as u32 * 4)) {
@@ -1718,7 +1737,6 @@ impl Thumb {
                     } else {
                         nvic.force_hard_fault()
                     };
-                    bus.thumb_negative_priority = exception == HARDFAULT;
                     *pc = self.exception_entry(exception, fault_pc, r, bus)?;
                 }
                 return Ok(ThumbStep::Exception);

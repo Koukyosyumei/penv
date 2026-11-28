@@ -742,6 +742,10 @@ impl Nvic {
         self.ccr & (1 << 8) != 0
     }
 
+    pub fn record_memory_stacking_fault(&mut self, stacking: bool) {
+        self.bus_fault_status |= 1 << if stacking { 4 } else { 3 }; // MSTKERR / MUNSTKERR
+    }
+
     pub fn record_stacking_fault(&mut self) {
         self.bus_fault_status |= 1 << 12; // STKERR
     }
