@@ -416,11 +416,10 @@ impl Hook {
                     return Ok(Some(1));
                 }
                 "elapsed-virtual-time" => {
-                    // Renode's TimeInterval displays the subsecond part in 10 ns ticks.
                     let ns = bus.monitor_time_ns(bus.uart_clock_step);
                     let seconds = ns / 1_000_000_000;
-                    let ticks = ns % 1_000_000_000 / 10;
-                    Ok(format!("{:02}:{:02}:{:02}.{:09}", seconds / 3600, seconds / 60 % 60, seconds % 60, ticks))
+                    let fraction = ns % 1_000_000_000;
+                    Ok(format!("{:02}:{:02}:{:02}.{:09}", seconds / 3600, seconds / 60 % 60, seconds % 60, fraction))
                 }
                 "size" => decode(argument).and_then(|name| bus.scoped_peripheral_size(&name))
                     .map(|size| size.to_string()),
