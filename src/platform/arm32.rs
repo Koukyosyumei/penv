@@ -178,9 +178,9 @@ fn map_timer(
     for (_, line) in &entry.body {
         if let Some((signal, destination)) = line.split_once("->") {
             let channel = match signal.trim() {
-                "EL1PhysicalTimerIRQ" => 0,
-                "EL1VirtualTimerIRQ" => 1,
-                "NonSecureEL2PhysicalTimerIRQ" => 2,
+                "EL1PhysicalTimerIRQ" | "PL1PhysicalTimerIRQ" => 0,
+                "EL1VirtualTimerIRQ" | "VirtualTimerIRQ" => 1,
+                "NonSecureEL2PhysicalTimerIRQ" | "PL2PhysicalTimerIRQ" => 2,
                 _ => return Err(entry.error("unsupported generic timer output")),
             };
             let (target, input) = destination
@@ -250,8 +250,15 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(
         ],
     )? {
         match (key, value) {
-            ("architectureVersion", ".GICv1" | ".GICv2") => version = Version::V2,
-            ("architectureVersion", ".GICv3") => version = Version::V3,
+            ("architectureVersion", value) => {
+                let name = value.strip_prefix("IRQControllers.").unwrap_or(value);
+                let name = name.strip_prefix("ARM_GenericInterruptControllerVersion.").unwrap_or(name);
+                version = match name.trim_start_matches('.') {
+                    "GICv1" | "GICv2" => Version::V2,
+                    "GICv3" => Version::V3,
+                    _ => return Err(entry.error("unsupported ARM GIC architecture version")),
+                };
+            }
             ("sharedPeripheralCount", value) => {
                 shared = number(value).map_err(|error| entry.error(&error))? as usize
             }
