@@ -170,7 +170,8 @@ impl I2c {
         self.targets.iter().filter_map(|(_, target)| match target {
             Target::PowerMonitor(_, sensor) => sensor.next_sample_time(),
             Target::Magnetometer(_, sensor) => sensor.next_sample_time(),
-            Target::Imu(..) | Target::Touch(..) => Some(0),
+            Target::Imu(_, sensor) => sensor.next_sample_time(),
+            Target::Touch(..) => Some(0),
             _ => None,
         }).min()
     }
