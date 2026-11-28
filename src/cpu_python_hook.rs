@@ -252,7 +252,7 @@ pub(crate) struct Hook {
 }
 
 pub(crate) fn symbol(file: &Path, name: &str) -> Result<u64, String> {
-    symbol_addresses(file, name)?.into_iter().next()
+    symbol_addresses(file, name, false)?.into_iter().next()
         .ok_or_else(|| format!("symbol {name:?} not found"))
 }
 
@@ -267,7 +267,7 @@ pub(crate) fn symbol_at_in_files<'a>(
 ) -> Result<u64, String> {
     let mut addresses = Vec::new();
     for file in files {
-        addresses.extend(symbol_addresses(file, name)?);
+        addresses.extend(symbol_addresses(file, name, true)?);
     }
     addresses.sort_unstable();
     addresses.dedup();
@@ -280,14 +280,19 @@ pub(crate) fn symbol_at_in_files<'a>(
     }
 }
 
-fn symbol_addresses(file: &Path, name: &str) -> Result<Vec<u64>, String> {
+fn symbol_addresses(file: &Path, name: &str, normalize_thumb: bool) -> Result<Vec<u64>, String> {
     let mut source = File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut ident = [0; 5];
+    let mut ident = [0; 20];
     source.read_exact(&mut ident).map_err(|e| e.to_string())?;
     source.rewind().map_err(|e| e.to_string())?;
-    match &ident {
-        b"\x7fELF\x01" => Ok(crate::image::find_symbols(source, &[name])?
-            .into_iter().map(|(_, address)| u64::from(address)).collect()),
+    match &ident[..5] {
+        b"\x7fELF\x01" => {
+            // Renode records the Thumb state separately from the symbol address.
+            let arm = u16::from_le_bytes([ident[18], ident[19]]) == 40;
+            let thumb_bit = u32::from(arm && normalize_thumb);
+            Ok(crate::image::find_symbols(source, &[name])?
+                .into_iter().map(|(_, address)| u64::from(address & !thumb_bit)).collect())
+        }
         b"\x7fELF\x02" => {
             let mut image = Vec::new();
             source.read_to_end(&mut image).map_err(|e| e.to_string())?;
