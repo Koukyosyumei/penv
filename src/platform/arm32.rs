@@ -96,6 +96,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         cpu.configure_reset_vector(0);
         cpu.initialize_reset_pc();
         cpu.arm32 = Some(Box::new(processor));
+        let mut single_step = None;
         for (_, command) in init {
             match command
                 .split_ascii_whitespace()
@@ -103,16 +104,17 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 .as_slice()
             {
                 ["IsHalted", "true"] => cpu.monitor_halted = true,
-                ["ExecutionMode", "SingleStep"] => {
-                    cpu.monitor_single_step = true;
-                }
-                ["ExecutionMode", "Continuous"] => cpu.monitor_single_step = false,
+                ["ExecutionMode", "SingleStep"] => single_step = Some(true),
+                ["ExecutionMode", "Continuous"] => single_step = Some(false),
                 ["RegisterTCMRegion", memory, index] if cpu.arm32.as_ref().unwrap().is_v8r() => {
                     let index = number(index).map_err(|error| entry.error(&error))? as usize;
                     tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), index));
                 }
                 _ => return Err(entry.error("unsupported AArch32 CPU init command")),
             }
+        }
+        if single_step.is_some() {
+            machine.monitor_execution_mode(&entry.name, single_step)?;
         }
         machine.bus.guest_cpu_names.push(entry.name.clone());
     }
