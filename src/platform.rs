@@ -2473,22 +2473,14 @@ fn load_platform(
                             continue;
                         }
                         if let Some(&(controller, count)) = dma_controllers.get(target.trim()) {
-                            let source = source.trim();
-                            let sources = if source.starts_with('[') {
-                                irq_list(source, 4).map_err(|e| timer.error(&e))?
-                                    .into_iter().map(|source| source.to_string()).collect::<Vec<_>>()
-                            } else {
-                                vec![source.to_owned()]
-                            };
+                            let sources = stm32_timer_outputs(source.trim()).map_err(|error| timer.error(&error))?;
                             let pins = irq_list(pin, count + 1).map_err(|e| timer.error(&e))?;
                             if pins.len() != sources.len() || pins.contains(&0) {
                                 return Err(
                                     timer.error("invalid STM32 timer DMA wiring width or channel")
                                 );
                             }
-                            for (source, pin) in sources.into_iter().zip(pins) {
-                                let flags =
-                                    stm32_timer_output(&source).map_err(|e| timer.error(e))?;
+                            for (flags, pin) in sources.into_iter().zip(pins) {
                                 for (index, route) in dma_routes.iter_mut().enumerate() {
                                     if flags & (1 << index) != 0 {
                                         *route |= 1 << (controller * 8 + usize::from(pin - 1));
@@ -4138,6 +4130,28 @@ fn i2c_eeprom(entry: &Entry) -> Result<Eeprom, String> {
         return Err(entry.error("invalid I²C EEPROM size, addressBitSize or pageSize"));
     }
     Ok(Eeprom::new(size, address_bits, writable, page_size))
+}
+
+fn stm32_timer_outputs(source: &str) -> Result<Vec<u32>, String> {
+    use crate::repl_parser::{IrqEnd, irq_ends, irq_range};
+
+    if !source.starts_with('[') {
+        return stm32_timer_output(source).map(|flags| vec![flags]).map_err(str::to_owned);
+    }
+
+    let mut outputs = Vec::new();
+    for item in irq_ends(source, true)? {
+        match item {
+            IrqEnd::Property(name) => outputs.push(stm32_timer_output(name)?),
+            IrqEnd::Number(channel) => outputs.push(1 << (checked_irq_index(channel, 4)? + 1)),
+            IrqEnd::Range(start, end) => {
+                checked_irq_index(start, 4)?;
+                checked_irq_index(end, 4)?;
+                outputs.extend(irq_range(start, end).map(|channel| 1 << (channel + 1)));
+            }
+        }
+    }
+    Ok(outputs)
 }
 
 fn stm32_timer_output(source: &str) -> Result<u32, &'static str> {
