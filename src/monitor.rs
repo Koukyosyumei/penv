@@ -2176,6 +2176,9 @@ fn run_commands<'a>(
                 crate::network_repl::write_peripheral_map(platform, Some(root), path).map(|()| None)
             }
             Action::PeripheralList => {
+                if !machine.empty_monitor {
+                    writeln!(output.reply(), "sysbus").map_err(|error| error.to_string())?;
+                }
                 for name in machine.bus.monitor_bus_device_names() {
                     writeln!(output.reply(), "{name}").map_err(|error| error.to_string())?;
                 }
