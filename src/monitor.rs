@@ -3601,7 +3601,7 @@ fn trivial_uart_snapshot_repl(address: u32, uart: &str) -> Result<String, String
     Ok(format!("{uart}: UART.TrivialUart @ sysbus {address:#x}"))
 }
 
-fn monitor_timestamp(ns: u128) -> String {
+pub(crate) fn monitor_timestamp(ns: u128) -> String {
     let seconds = ns / 1_000_000_000;
     format!("{:02}:{:02}:{:02}.{:09}",
         seconds / 3600, seconds / 60 % 60, seconds % 60, ns % 1_000_000_000)

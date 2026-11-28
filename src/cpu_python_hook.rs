@@ -415,12 +415,9 @@ impl Hook {
                     self.monitor_output = decode(argument)?;
                     return Ok(Some(1));
                 }
-                "elapsed-virtual-time" => {
-                    let ns = bus.monitor_time_ns(bus.uart_clock_step);
-                    let seconds = ns / 1_000_000_000;
-                    let fraction = ns % 1_000_000_000;
-                    Ok(format!("{:02}:{:02}:{:02}.{:09}", seconds / 3600, seconds / 60 % 60, seconds % 60, fraction))
-                }
+                "elapsed-virtual-time" => Ok(crate::monitor::monitor_timestamp(
+                    bus.monitor_time_ns(bus.uart_clock_step),
+                )),
                 "size" => decode(argument).and_then(|name| bus.scoped_peripheral_size(&name))
                     .map(|size| size.to_string()),
                 "lookup" => (|| {
