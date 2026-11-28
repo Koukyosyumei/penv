@@ -2065,7 +2065,7 @@ fn run_commands<'a>(
                 machine.monitor_riscv_halted(cpu, *requested).and_then(|state| {
                     if requested.is_none() {
                         let state = if state { "True" } else { "False" };
-                        writeln!(output.output, "{state}").map_err(|error| error.to_string())?;
+                        write!(output.reply(), "{state}\r\n").map_err(|error| error.to_string())?;
                     }
                     Ok(None)
                 })
@@ -2080,7 +2080,7 @@ fn run_commands<'a>(
                     } else {
                         let state = if paused { hart.monitor_paused } else { hart.monitor_is_halted() };
                         let value = if state { "True" } else { "False" };
-                        writeln!(output.reply(), "{value}")
+                        write!(output.reply(), "{value}\r\n")
                             .map_err(|e| e.to_string())
                             .map(|()| None)
                     }
