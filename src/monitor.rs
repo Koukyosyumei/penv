@@ -2462,17 +2462,26 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::MachineReset(hooks) => machine.reset_cortex_m_machine().and_then(|()| {
+            Action::MachineReset(hooks) => (|| {
+                let mut live_hooks = Vec::new();
+                let hooks = if hooks.is_empty() && let Some(body) = session.macros.get("reset") {
+                    read_reset_hooks(body, &mut live_hooks)?;
+                    live_hooks.as_slice()
+                } else {
+                    hooks.as_slice()
+                };
+                machine.reset_cortex_m_machine()?;
                 for hook in hooks {
                     match hook {
                         ResetHook::Sleep(duration) => std::thread::sleep(*duration),
                         ResetHook::Log(message) => {
+                            crate::monitor_log::record(1, message);
                             writeln!(output.output, "{message}").map_err(|e| e.to_string())?;
                         }
                     }
                 }
                 Ok(None)
-            }),
+            })(),
             Action::ReadScalar(address, width) => width
                 .read(machine, *address)
                 .and_then(|value| {
@@ -4969,10 +4978,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
             && *command_line == line + 1
             && let Some(body) = state.macros.get("reset")
         {
-            for (index, command) in &body.commands {
-                parse_reset_hooks(command.trim(), hooks)
-                    .map_err(|e| format!("{}:{}: {e}", body.script.display(), index + 1))?;
-            }
+            read_reset_hooks(body, hooks)?;
         }
     }
     if let Some(previous_origin) = previous_origin {
@@ -5299,6 +5305,14 @@ fn resolve<'a>(variables: &'a HashMap<String, String>, mut value: &'a str) -> Re
         remaining -= 1;
     }
     Ok(value)
+}
+
+fn read_reset_hooks(body: &Macro, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
+    for (index, command) in &body.commands {
+        parse_reset_hooks(command.trim(), hooks)
+            .map_err(|error| format!("{}:{}: {error}", body.script.display(), index + 1))?;
+    }
+    Ok(())
 }
 
 fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
