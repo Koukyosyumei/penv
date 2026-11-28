@@ -85,6 +85,7 @@ pub struct Session {
     seed: u32,
     memory_symbols: HashMap<String, std::collections::BTreeSet<(u64, u64)>>,
     named_machines: NamedMachines,
+    host_terminals: HashMap<String, crate::host_pty::HostPty>,
     python: Option<crate::cpu_python_hook::SharedHook>,
     led_testers: Vec<(Option<String>, String, u64)>,
     uart_testers: Vec<(Option<String>, usize)>,
@@ -1482,7 +1483,6 @@ fn run_commands<'a>(
         }
     }
     let mut retired = 0;
-    let mut host_terminals = HashMap::new();
     let mut cleared = false;
     for command in commands {
         if !matches!(command.action, Action::PlatformFragment(..)) {
@@ -1824,7 +1824,7 @@ fn run_commands<'a>(
                     .map_err(|e| e.to_string())
                     .map(|()| None)
             }
-            Action::CreateHostPty(name, path, force) => match host_terminals.entry(name) {
+            Action::CreateHostPty(name, path, force) => match session.host_terminals.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(_) => {
                     Err(format!("host terminal {name:?} already exists"))
                 }

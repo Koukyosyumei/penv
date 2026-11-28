@@ -405,6 +405,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
             select = f"mach set {self.literal(machine)}" if machine and machine.strip() else None
             observes_state = bool(
                 re.match(r"(?:logFile|logF|[\w.]+\s+(?:CreateFileBackend|CloseFileBackend))\s", command) or
+                re.match(r"emulation\s+CreateUartPtyTerminal\s", command) or
                 re.match(r"[\w.]+\s+DisassembleBlock(?:\s|$)", command) or
                 re.match(r"peripherals\s+export\s", command)
                 or re.match(r"machine\s+LoadPlatformDescriptionFromString\s", command)
