@@ -1170,6 +1170,36 @@ impl Thumb {
             self.arm_branch_taken = target & 1 == 0;
             return Ok(target & if self.arm_branch_taken { !3 } else { !1 });
         }
+        if self.trustzone && target & !1 == 0xfeff_fffe {
+            let stack = if self.secure {
+                r[13]
+            } else if self.active_exception == 0 && self.inactive_security_bank.thread_uses_psp {
+                self.inactive_security_bank.psp
+            } else {
+                self.inactive_security_bank.msp
+            };
+            bus.check_thumb_access(stack, 8, false, false)?;
+            let pc = bus.read_cortex_m_ram_or_mock_word(stack).map_err(|error| error.to_string())?;
+            let retpsr = bus.read_cortex_m_ram_or_mock_word(stack.wrapping_add(4))
+                .map_err(|error| error.to_string())?;
+            self.switch_security(true, r)?;
+            r[13] = stack.wrapping_add(8);
+            self.secure_fp_active = retpsr & (1 << 20) != 0;
+            self.invalid_thumb_state = false;
+            let restored = (retpsr & 0x1ff) as u8;
+            if self.active_exception != 0 {
+                self.active_exceptions.remove(self.active_exception);
+            }
+            self.active_exception = restored;
+            if restored != 0 {
+                self.active_exceptions.insert(restored);
+            }
+            if let Some(nvic) = bus.nvic.as_mut() {
+                nvic.set_active(self.active_exceptions);
+            }
+            self.signal_event();
+            return Ok(pc & !1);
+        }
         let basic_target = if self.trustzone && target & 0xffffff82 == 0xffffff80 {
             target | 0x71
         } else if (self.cortex_m33 || self.armv81m) && target & 0xffff_ffa1 == 0xffff_ffa0 {
@@ -1305,7 +1335,7 @@ impl Thumb {
             self.signal_event();
             return Ok(pc & !1);
         }
-        if target & 1 == 0 {
+        if target & 1 == 0 && !((self.cortex_m33 || self.armv81m) && target >= 0xffff_ff80) {
             return Err(format!(
                 "branch target {target:#010x} does not select Thumb state"
             ));
@@ -1955,6 +1985,11 @@ impl Thumb {
                     return Err(unsupported().into());
                 }
                 let target = r[rm];
+                if inst & 0x80 == 0 && target >= 0xfeff_ff00 {
+                    next = self.instruction_branch(target, r, bus)?;
+                    *pc = next;
+                    return Ok(true);
+                }
                 if target & 1 != 0 {
                     if inst & 0x80 != 0 {
                         r[14] = next | 1;
@@ -1962,7 +1997,8 @@ impl Thumb {
                 } else {
                     if inst & 0x80 != 0 {
                         let stack = r[13].wrapping_sub(8);
-                        let frame = [next | 1, u32::from(self.active_exception)];
+                        let saved = u32::from(self.active_exception) | (u32::from(self.secure_fp_active) << 20);
+                        let frame = [next | 1, saved];
                         match bus.write_cortex_m_exception_stack(stack, &frame) {
                             Ok(()) => {}
                             Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) => {
@@ -1986,6 +2022,7 @@ impl Thumb {
                         r[13] = stack;
                         r[14] = 0xfeff_ffff;
                     }
+                    self.secure_fp_active = false;
                     self.switch_security(false, r)?;
                 }
                 next = target & !1;
@@ -1997,7 +2034,7 @@ impl Thumb {
                     if self.arm_interworking {
                         r[14] = next | 1;
                         next = self.instruction_branch(target, r, bus)?;
-                    } else if target & 1 == 0 {
+                    } else if target & 1 == 0 && !((self.cortex_m33 || self.armv81m) && target >= 0xffff_ff80) {
                         return Err(format!(
                             "branch target {target:#010x} does not select Thumb state"
                         )
