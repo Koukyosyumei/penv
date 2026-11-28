@@ -134,7 +134,7 @@ pub struct Machine {
     pub(crate) monitor_single_step_blocking: bool,
     pub bus: Bus,
     pub primary: Hart,
-    pub function_symbols: Option<BTreeMap<u32, String>>,
+    pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
     secondary: Vec<Hart>,
     next_hart: usize,
     pc_trace: Option<(usize, PcTrace)>,
@@ -218,6 +218,7 @@ pub struct Hart {
     pub rv64: Option<Box<Rv64>>,
     pub(crate) arm32: Option<Box<crate::arm32::Cpu>>,
     busy_wait: Option<BusyWait>,
+    arm_function_log: Option<ArmFunctionLog>,
     zacas: bool,
     zabha: bool,
     zaamo: bool,
@@ -267,6 +268,14 @@ pub enum Stop {
 pub enum CpuResetKind {
     Cpu,
     Machine,
+}
+
+#[derive(Clone)]
+struct ArmFunctionLog {
+    deduplicate: bool,
+    functions_only: bool,
+    last_symbol: Option<u32>,
+    previous_pc: Option<u32>,
 }
 
 pub(crate) enum Step {
@@ -409,6 +418,7 @@ impl Machine {
                 zicond: false,
                 rv64: None,
                 arm32: None,
+                arm_function_log: None,
                 busy_wait: None,
                 zacas: false,
                 zabha: false,
@@ -479,6 +489,23 @@ impl Machine {
             profile: None,
             adxl_events: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn set_arm_function_logging(
+        &mut self, cpu: &str, enabled: bool, deduplicate: bool, functions_only: bool,
+    ) -> Result<(), String> {
+        if self.named_hart(cpu)?.arm32.is_none() {
+            return Err("named function logging requires an AArch32 CPU".into());
+        }
+        if enabled && self.function_symbols.is_none() {
+            let file = self.monitor_firmware.as_deref().ok_or("function logging requires a loaded ELF32")?;
+            let source = std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
+            self.function_symbols = Some(crate::image::code_symbols(source)?);
+        }
+        self.named_hart(cpu)?.arm_function_log = enabled.then_some(ArmFunctionLog {
+            deduplicate, functions_only, last_symbol: None, previous_pc: None,
+        });
+        Ok(())
     }
 
     pub fn enable_function_logging(&mut self) -> Result<(), String> {
@@ -3830,13 +3857,36 @@ impl Hart {
         elapsed_steps: u64,
         halted: bool,
         output: &mut impl Write,
-        symbols: Option<&BTreeMap<u32, String>>,
+        symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, String> {
         if let Some(cpu) = &mut self.rv64 {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
         }
         if let Some(cpu) = &mut self.arm32 {
-            return cpu.step(&mut self.pc, &mut self.registers, bus, self.slot, output);
+            let pc = self.pc;
+            let result = cpu.step(&mut self.pc, &mut self.registers, bus, self.slot, output);
+            if matches!(result, Ok(Step::Retired))
+                && let (Some(log), Some(symbols)) = (&mut self.arm_function_log, symbols)
+                && let Some((&start, symbol)) = symbols.range(..=pc).rev()
+                    .find(|(_, symbol)| !log.functions_only || symbol.function)
+            {
+                let previous_pc = log.previous_pc.replace(pc);
+                let offset = pc - start;
+                let at_branch_target = previous_pc.is_none_or(|prev| !matches!(pc.wrapping_sub(prev), 2 | 4));
+                if (symbol.size == 0 || offset < symbol.size)
+                    && if log.deduplicate { log.last_symbol != Some(start) }
+                       else { at_branch_target || log.last_symbol != Some(start) }
+                {
+                    log.last_symbol = Some(start);
+                    let name = &symbol.name;
+                    let label = if offset == 0 { format!("{name} (entry)") }
+                        else if symbol.size == 0 { format!("{name}+0x{offset:X} (guessed)") }
+                        else { name.clone() };
+                    let cpu = self.name.as_deref().unwrap_or("cpu");
+                    crate::monitor_log::record(1, &format!("{cpu}: Entering function {label} at 0x{pc:X}"));
+                }
+            }
+            return result;
         }
         if self.thumb.is_some() && bus.reset_cortex_m_if_requested(false) {
             self.reset_cortex_m(bus)?;
@@ -4171,7 +4221,7 @@ impl Hart {
         &mut self,
         bus: &mut Bus,
         output: &mut impl Write,
-        symbols: Option<&BTreeMap<u32, String>>,
+        symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, Fault> {
         let pc = self.pc;
         if self.csr.address_trigger_matches(pc, crate::pmp::EXECUTE) {
@@ -4205,7 +4255,7 @@ impl Hart {
             };
         }
         if let Some(name) = symbols.and_then(|symbols| symbols.get(&pc)) {
-            let message = format!("Entering function {name} at 0x{pc:X}");
+            let message = format!("Entering function {} at 0x{pc:X}", name.name);
             crate::monitor_log::record(1, &message);
             if bus.monitor_log_enabled(1) {
                 eprintln!("{message}");

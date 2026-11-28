@@ -1070,6 +1070,7 @@ enum Action {
     SaveMemory(SnapshotPath, bool),
     ClearMemory,
     LogFile(PathBuf),
+    ArmFunctionLog(String, bool, bool, bool),
     UartFileBackend(String, PathBuf, bool),
     LoadMemory(SnapshotPath),
     SetMachineCleared(bool),
@@ -2243,6 +2244,8 @@ fn run_commands<'a>(
                 }
             }
             Action::LogFile(path) => crate::monitor_log::open_file(path).map(|()| None),
+            Action::ArmFunctionLog(cpu, enabled, deduplicate, functions_only) =>
+                machine.set_arm_function_logging(cpu, *enabled, *deduplicate, *functions_only).map(|()| None),
             Action::UartFileBackend(target, path, create) =>
                 machine.bus.uart_file_backend(target, path, *create).map(|()| None),
             Action::ScriptLog(level, message) => {
@@ -5819,6 +5822,14 @@ fn execute(
             let path = snapshot_path(value, monitor_origin(variables), variables)?;
             Some(Action::UartFileBackend(resolve(target)?.into(), path, *operation == "CreateFileBackend"))
         }
+        [cpu, "LogFunctionNames", enable, options @ ..]
+            if options.len() <= 2 && (!options.is_empty() || boot.started || !matches!(*cpu, "cpu" | "sysbus.cpu")) =>
+        {
+            let enabled = parse_tester_bool(resolve(enable)?)?;
+            let deduplicate = options.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(false);
+            let functions_only = options.get(1).map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            Some(Action::ArmFunctionLog(resolve(cpu)?.trim_start_matches("sysbus.").into(), enabled, deduplicate, functions_only))
+        }
         ["logFile" | "logF", value, flush @ ..] if flush.len() <= 1 => {
             if let Some(value) = flush.first() {
                 parse_tester_bool(resolve(value)?)?;
@@ -7262,7 +7273,7 @@ fn execute(
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
                         | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::CpuPaused(..) | Action::CpuWait(..)
-                        | Action::ExecutionMode(..)
+                        | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
                         | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
