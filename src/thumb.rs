@@ -1930,6 +1930,19 @@ impl Thumb {
         Ok(retired)
     }
 
+    pub(crate) fn instruction_condition(&mut self) -> bool {
+        if self.itstate == 0 {
+            return true;
+        }
+        let condition = self.condition(u32::from(self.itstate >> 4));
+        self.itstate = if self.itstate & 7 == 0 {
+            0
+        } else {
+            (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
+        };
+        condition
+    }
+
     fn execute_fetched(
         &mut self,
         inst: u32,
@@ -1944,17 +1957,9 @@ impl Thumb {
         let rd = (inst & 7) as usize;
         let rn = ((inst >> 3) & 7) as usize;
         let in_it = self.itstate != 0;
-        if in_it {
-            let condition = self.condition(u32::from(self.itstate >> 4));
-            self.itstate = if self.itstate & 7 == 0 {
-                0
-            } else {
-                (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
-            };
-            if !condition {
-                *pc = pc.wrapping_add(if inst >= 0xe800 { 4 } else { 2 });
-                return Ok(true);
-            }
+        if !self.instruction_condition() {
+            *pc = pc.wrapping_add(if inst >= 0xe800 { 4 } else { 2 });
+            return Ok(true);
         }
         let saved_flags = self.apsr();
         match inst {
