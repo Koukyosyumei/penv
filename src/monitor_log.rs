@@ -54,7 +54,7 @@ pub(crate) fn enable_history() {
     HISTORY.with_borrow_mut(|history| *history = Some(History::default()));
 }
 
-pub(crate) fn open_file(path: &Path) -> Result<(), String> {
+pub(crate) fn open_sequenced_file(path: &Path) -> Result<fs::File, String> {
     let result = (|| -> io::Result<fs::File> {
         let exists = match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => true,
@@ -82,7 +82,11 @@ pub(crate) fn open_file(path: &Path) -> Result<(), String> {
         }
         fs::OpenOptions::new().write(true).create_new(true).open(path)
     })();
-    let file = result.map_err(|error| format!("{}: {error}", path.display()))?;
+    result.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn open_file(path: &Path) -> Result<(), String> {
+    let file = open_sequenced_file(path)?;
     LOG_FILE.with_borrow_mut(|current| *current = Some(file));
     Ok(())
 }

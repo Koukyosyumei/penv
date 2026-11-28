@@ -1069,6 +1069,7 @@ enum Action {
     SaveMemory(SnapshotPath, bool),
     ClearMemory,
     LogFile(PathBuf),
+    UartFileBackend(String, PathBuf, bool),
     LoadMemory(SnapshotPath),
     SetMachineCleared(bool),
     FindBytes(FindBytes),
@@ -2242,6 +2243,8 @@ fn run_commands<'a>(
                 }
             }
             Action::LogFile(path) => crate::monitor_log::open_file(path).map(|()| None),
+            Action::UartFileBackend(target, path, create) =>
+                machine.bus.uart_file_backend(target, path, *create).map(|()| None),
             Action::ScriptLog(level, message) => {
                 crate::monitor_log::record(*level, message);
                 Ok(None)
@@ -5807,6 +5810,15 @@ fn execute(
             let mips = resolve(value)?.parse().map_err(|_| "PerformanceInMips requires a positive integer")?;
             Some(Action::CpuMips(mips))
         }
+        [target, operation @ ("CreateFileBackend" | "CloseFileBackend"), value, flush @ ..]
+            if flush.is_empty() || *operation == "CreateFileBackend" && flush.len() == 1 =>
+        {
+            if let Some(value) = flush.first() {
+                parse_tester_bool(resolve(value)?)?;
+            }
+            let path = snapshot_path(value, monitor_origin(variables), variables)?;
+            Some(Action::UartFileBackend(resolve(target)?.into(), path, *operation == "CreateFileBackend"))
+        }
         ["logFile" | "logF", value, flush @ ..] if flush.len() <= 1 => {
             if let Some(value) = flush.first() {
                 parse_tester_bool(resolve(value)?)?;
@@ -7263,7 +7275,7 @@ fn execute(
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..)
-                        | Action::CreateUartTester(..)
+                        | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)
                         | Action::ClearUartTesterReport(_)

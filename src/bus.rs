@@ -228,6 +228,13 @@ struct UartTester {
     timeout: u64,
 }
 
+struct UartFileBackend {
+    port: TesterPort,
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+
 pub(crate) struct UartTestersSnapshot {
     testers: Vec<UartTester>,
     selected: Option<usize>,
@@ -521,6 +528,7 @@ pub struct Bus {
     pub(crate) monitor_clock_step: u64,
     pub(crate) uart_clock_step: u64,
     uart_testers: Vec<UartTester>,
+    uart_file_backends: Vec<UartFileBackend>,
     default_uart_timeout: Option<u64>,
     default_uart_echo: Option<bool>,
     default_uart_next_line: bool,
@@ -6802,22 +6810,52 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn uart_file_backend(
+        &mut self, target: &str, path: &std::path::Path, create: bool,
+    ) -> Result<(), String> {
+        let port = self.tester_port(target)?;
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let parent = parent.canonicalize().map_err(|error| format!("{}: {error}", parent.display()))?;
+        let path = parent.join(path.file_name().ok_or("expected a UART backend file name")?);
+        let existing = self.uart_file_backends.iter().position(|backend| backend.path == path);
+        if create {
+            if existing.is_some() {
+                return Err(format!("{} already has an active UART file backend", path.display()));
+            }
+            let file = crate::monitor_log::open_sequenced_file(&path)?;
+            self.uart_file_backends.push(UartFileBackend { port, path, file });
+        } else {
+            let index = existing.ok_or_else(|| format!("{} has no active UART file backend", path.display()))?;
+            self.uart_file_backends.remove(index);
+        }
+        Ok(())
+    }
+
     fn observe_uart_output(&mut self, port: TesterPort, bytes: &[u8], console: bool) {
-        if bytes.is_empty() || (self.uart_testers.is_empty() && self.uart_logs.is_empty()) {
+        if bytes.is_empty() || (self.uart_testers.is_empty() && self.uart_logs.is_empty() && self.uart_file_backends.is_empty()) {
             return;
         }
         let timestamp = self.monitor_time_ns(self.uart_clock_step);
-        Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs, port, bytes, console, timestamp);
+        Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs, &mut self.uart_file_backends, port, bytes, console, timestamp);
     }
 
     fn observe_uart(
         testers: &mut [UartTester],
         logs: &mut [(TesterPort, String, Vec<u8>)],
+        backends: &mut Vec<UartFileBackend>,
         port: TesterPort,
         bytes: &[u8],
         console: bool,
         timestamp: u128,
     ) {
+        backends.retain_mut(|backend| {
+            if backend.port == port && let Err(error) = backend.file.write_all(bytes) {
+                eprintln!("{}: {error}", backend.path.display());
+                return false;
+            }
+            true
+        });
         for &byte in bytes {
             for tester in testers.iter_mut() {
                 if tester.port == port {
@@ -9809,7 +9847,7 @@ impl Bus {
                     if let Some(Some(history)) = self.stm32_uart_history.get_mut(index) {
                         history.receive(byte);
                     }
-                    Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs,
+                    Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs, &mut self.uart_file_backends,
                         TesterPort::Stm32(index), &[byte], console, uart_timestamp);
                     Ok(())
                 })
