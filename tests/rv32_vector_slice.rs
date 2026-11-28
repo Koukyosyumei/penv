@@ -1,6 +1,8 @@
 //! Standalone donor tests. No machine, CSR dispatch or REPL registration required.
 #[path = "../src/rv32_vector.rs"]
 mod rv32_vector;
+#[path = "../src/rv64_float.rs"]
+mod rv64_float;
 #[path = "../src/vector_bootstrap.rs"]
 mod vector_bootstrap;
 
@@ -67,7 +69,7 @@ fn memory_fault_keeps_vstart_and_completed_elements() {
     assert_eq!(cpu.csrs.read(0x008), Some(1));
     cpu.transfer(VLE8_V12_A0, 0x4000, |addr, _, _| {
         assert_ne!(addr, 0x4000);
-        Ok::<_, ()>(addr & 0xff)
+        Ok::<_, ()>(u64::from(addr & 0xff))
     })
     .unwrap();
     assert_eq!(cpu.csrs.read(0x008), Some(0));
@@ -98,7 +100,7 @@ fn masked_lanes_leave_memory_untouched_and_special_encodings_trap() {
         VLE8_V12_A0 & !((31 << 7) | (1 << 25)),
     ] {
         assert_eq!(
-            cpu.transfer(opcode, 0, |_, _, _| -> Result<u32, ()> {
+            cpu.transfer(opcode, 0, |_, _, _| -> Result<u64, ()> {
                 panic!("illegal instruction attempted a memory access")
             }),
             Err(TransferError::Illegal)
