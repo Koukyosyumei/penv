@@ -5326,7 +5326,7 @@ impl Bus {
     pub(crate) fn write_rv64_peripheral(
         &mut self, hart: usize, address: u32, width: usize, value: u32, output: &mut impl Write,
     ) -> Option<io::Result<()>> {
-        if self.uart_testers.is_empty() && self.uart_logs.is_empty() {
+        if self.uart_testers.is_empty() && self.uart_logs.is_empty() && self.uart_file_backends.is_empty() {
             return self.rv64_devices.write_for_hart(hart, address, width, value, output);
         }
         let Some(index) = self.rv64_devices.uart_for_hart(hart, address) else {
