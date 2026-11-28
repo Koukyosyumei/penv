@@ -53,6 +53,14 @@ struct SecurityBank {
     basepri: u8,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BranchException {
+    #[default]
+    None,
+    Fault,
+    ReturnFault,
+}
+
 #[derive(Clone, Default)]
 pub struct Thumb {
     vectors: Option<u32>,
@@ -94,7 +102,7 @@ pub struct Thumb {
     invalid_thumb_state: bool,
     locked_up: bool,
     instruction_lockup: bool,
-    branch_exception: bool,
+    branch_exception: BranchException,
     thread_uses_psp: bool,
     thread_unprivileged: bool,
     msp: u32,
@@ -110,6 +118,7 @@ pub enum ThumbStep {
     Retired,
     Breakpoint,
     Exception,
+    ExceptionReturnFault,
     Semihosting(crate::semihosting::Exit),
 }
 
@@ -157,7 +166,7 @@ impl Thumb {
             u64::from(self.fp_active),
             u64::from(self.active_exception), u64::from(self.interrupts_masked), sleep,
             u64::from(self.event), self.system_pending, u64::from(self.invalid_thumb_state),
-            u64::from(self.locked_up), u64::from(self.instruction_lockup), u64::from(self.branch_exception),
+            u64::from(self.locked_up), u64::from(self.instruction_lockup), self.branch_exception as u64,
             u64::from(self.thread_uses_psp) | (u64::from(self.thread_unprivileged) << 1) | (u64::from(self.secure_fp_active) << 2),
             u64::from(self.msp), u64::from(self.psp),
         ])?;
@@ -200,7 +209,12 @@ impl Thumb {
         self.invalid_thumb_state = read_bool(invalid_state)?;
         self.locked_up = read_bool(lockup)?;
         self.instruction_lockup = read_bool(instruction_lockup)?;
-        self.branch_exception = read_bool(branch_exception)?;
+        self.branch_exception = match branch_exception {
+            0 => BranchException::None,
+            1 => BranchException::Fault,
+            2 => BranchException::ReturnFault,
+            _ => return Err(crate::snapshot::invalid("invalid Thumb branch exception")),
+        };
         if use_psp > 7 {
             return Err(invalid("invalid Cortex-M CONTROL snapshot"));
         }
@@ -1137,7 +1151,7 @@ impl Thumb {
             6 => nvic.record_invalid_exception_return(),
             _ => {}
         }
-        self.branch_exception = true;
+        self.branch_exception = BranchException::ReturnFault;
         if (fault != 7 && self.hardfault_masked(nvic))
             || (fault == 7 && self.secure && self.hardfault_masked(nvic))
         {
@@ -1778,8 +1792,10 @@ impl Thumb {
                 *pc = self.exception_entry(exception, fault_pc, r, bus)?;
                 return Ok(ThumbStep::Exception);
             }
-            if std::mem::take(&mut self.branch_exception) {
-                return Ok(ThumbStep::Exception);
+            match std::mem::take(&mut self.branch_exception) {
+                BranchException::None => {}
+                BranchException::Fault => return Ok(ThumbStep::Exception),
+                BranchException::ReturnFault => return Ok(ThumbStep::ExceptionReturnFault),
             }
             return match step {
                 Ok(true) => {
@@ -1863,7 +1879,7 @@ impl Thumb {
                 InstructionError::Host(error) => error,
                 _ => "Thumb instruction fault".into(),
             })?;
-        let retired = retired && !std::mem::take(&mut self.branch_exception);
+        let retired = retired && std::mem::take(&mut self.branch_exception) == BranchException::None;
         if retired {
             self.retired_instructions = self.retired_instructions.wrapping_add(1);
             observe(ThumbBoundary {
@@ -2045,7 +2061,7 @@ impl Thumb {
                                 } else if self.hardfault_masked(nvic) {
                                     nvic.enter_lockup();
                                     *pc = self.lockup();
-                                    self.branch_exception = true;
+                                    self.branch_exception = BranchException::Fault;
                                     return Ok(false);
                                 } else {
                                     nvic.force_hard_fault()
@@ -2269,13 +2285,13 @@ impl Thumb {
                 } else if self.hardfault_masked(nvic) {
                     nvic.enter_lockup();
                     *pc = self.lockup();
-                    self.branch_exception = true;
+                    self.branch_exception = BranchException::Fault;
                     return Ok(false);
                 } else {
                     nvic.force_hard_fault()
                 };
                 next = self.exception_entry(exception, *pc, r, bus)?;
-                self.branch_exception = true;
+                self.branch_exception = BranchException::Fault;
             }
             0xdf00..=0xdfff
                 if self.active_exception == 0 && !self.interrupts_masked && !self.faultmask =>
@@ -2291,7 +2307,7 @@ impl Thumb {
                 let low = bus.thumb_fetch(next)?;
                 if let Some(branch) = self.armv81m.then(|| mve::LowOverheadBranch::decode(inst, low)).flatten() {
                     next = self.execute_low_overhead_branch(branch, *pc, architectural_pc, r, bus)?;
-                    if self.branch_exception {
+                    if self.branch_exception != BranchException::None {
                         *pc = next;
                         return Ok(false);
                     }
@@ -2439,12 +2455,12 @@ impl Thumb {
                             } else {
                                 self.exception_entry(exception, *pc, r, bus)?
                             };
-                            self.branch_exception = true;
+                            self.branch_exception = BranchException::Fault;
                             return Ok(false);
                         }
                         if !(secure_fp_transfer && self.armv81m) && self.preserve_lazy_fp(bus)? {
                             *pc = LOCKUP_PC;
-                            self.branch_exception = true;
+                            self.branch_exception = BranchException::Fault;
                             return Ok(false);
                         }
                     }
@@ -3506,7 +3522,7 @@ mod wait_tests {
         }
         assert_eq!(
             thumb.execute_guest(&mut pc, &mut registers, &mut bus, &mut output),
-            Ok(ThumbStep::Exception)
+            Ok(ThumbStep::ExceptionReturnFault)
         );
         assert_eq!(
             (pc, registers[13], registers[14]),
@@ -3545,7 +3561,7 @@ mod wait_tests {
         assert_eq!(pc, 0x382);
         assert_eq!(
             thumb.execute_guest(&mut pc, &mut registers, &mut bus, &mut output),
-            Ok(ThumbStep::Exception)
+            Ok(ThumbStep::ExceptionReturnFault)
         );
         assert_eq!(
             (pc, registers[13], registers[14]),
