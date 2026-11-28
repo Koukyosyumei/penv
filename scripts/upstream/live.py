@@ -404,6 +404,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 raise Unsupported("Execute Command machine must be a name")
             select = f"mach set {self.literal(machine)}" if machine and machine.strip() else None
             observes_state = bool(
+                re.match(r"(?:logFile|logF|[\w.]+\s+(?:CreateFileBackend|CloseFileBackend))\s", command) or
                 re.match(r"[\w.]+\s+DisassembleBlock(?:\s|$)", command) or
                 re.match(r"peripherals\s+export\s", command)
                 or re.match(r"machine\s+LoadPlatformDescriptionFromString\s", command)
@@ -448,8 +449,6 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                     if reply == "OK":
                         return value
                     return self.operation(command, assertion=True)
-                if re.match(r"(?:logFile|logF|[\w.]+\s+(?:CreateFileBackend|CloseFileBackend))\s", command):
-                    return self.operation(command)
                 if observes_state:
                     return self.operation(command, assertion=True)
                 if (re.match(r"(?:include|i|ExecuteScript|log|Save|Load|runMacro)(?:\s|$)", command)
