@@ -106,3 +106,27 @@ impl PrivateTimer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PrivateTimer;
+
+    #[test]
+    fn prescaled_periodic_and_one_shot_expiry() {
+        let mut timer = PrivateTimer::new(0x600, 0, 29, 1_000_000);
+        timer.write(0, 4, 0);
+        timer.write(8, 0x107, 0);
+        assert_eq!(timer.read(4, 7_999), 1);
+        assert!(!timer.irq());
+        assert_eq!(timer.read(4, 8_000), 4);
+        assert!(timer.irq());
+
+        timer.write(12, 1, 8_000);
+        assert!(!timer.irq());
+        timer.write(8, 5, 8_000);
+        assert_eq!(timer.read(4, 11_999), 1);
+        assert_eq!(timer.read(4, 12_000), 0);
+        assert!(timer.irq());
+        assert_eq!(timer.read(8, 12_000), 4);
+    }
+}
