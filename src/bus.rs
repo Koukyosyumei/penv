@@ -5797,6 +5797,14 @@ impl Bus {
     }
 
     pub(crate) fn set_i2c_sensor_property(&mut self, target: &str, property: &str, value: &str) -> Result<(), String> {
+        if let Some(axis) = crate::lsm6dso::input_axis(property)
+            && let Ok(sensor) = self.find_imu(target)
+        {
+            let value = value.parse::<f64>().ok().filter(|value| value.is_finite())
+                .ok_or_else(|| format!("invalid {property} value"))?;
+            sensor.set_input(axis, value);
+            return Ok(());
+        }
         if matches!(property, "Temperature" | "Pressure")
             && let Ok(sensor) = self.find_pressure(target)
         {

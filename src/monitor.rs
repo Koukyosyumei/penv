@@ -1146,6 +1146,7 @@ enum Action {
     I2cSensorProperty(String, String, String),
     I2cAcceleration(String, usize, i32, bool),
     I2cAccelerationFeed(String, PathBuf, bool),
+    I2cAngularRateFeed(String, PathBuf),
     I2cAccelerationRead(String, usize),
     I2cSampleRate(String, u32),
     UsartWriteChar(String, u8),
@@ -2399,20 +2400,27 @@ fn run_commands<'a>(
             Action::I2cAcceleration(target, axis, value, default) => {
                 if let Ok(sensor) = machine.bus.lis2dw12(target) {
                     sensor.set_axis(*axis, *value, *default);
-                } else if !default {
-                    let property = ["AccelerationX", "AccelerationY", "AccelerationZ"][*axis];
+                } else {
+                    let property = if *default {
+                        ["DefaultAccelerationX", "DefaultAccelerationY", "DefaultAccelerationZ"][*axis]
+                    } else {
+                        ["AccelerationX", "AccelerationY", "AccelerationZ"][*axis]
+                    };
                     let value = (f64::from(*value) / 1_000_000.0).to_string();
                     machine.bus.set_i2c_sensor_property(target, property, &value)?;
-                } else {
-                    return Err(format!("unknown LIS2DW12 sensor {target:?}"));
                 }
                 Ok(None)
             }
             Action::I2cAccelerationFeed(target, path, multi_frequency) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
-                machine.bus.lis2dw12(target).and_then(|sensor| sensor.feed(path, now_ns, *multi_frequency))
-                    .map(|()| None)
+                if !multi_frequency && let Ok(sensor) = machine.bus.find_imu(target) {
+                    sensor.feed_resd(path, false).map(|()| None)
+                } else {
+                    machine.bus.lis2dw12(target)?.feed(path, now_ns, *multi_frequency).map(|()| None)
+                }
             }
+            Action::I2cAngularRateFeed(target, path) =>
+                machine.bus.find_imu(target)?.feed_resd(path, true).map(|()| None),
             Action::I2cAccelerationRead(target, axis) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
                 let value = machine.bus.lis2dw12(target)?.axis(*axis, now_ns);
@@ -5701,6 +5709,10 @@ fn execute(
             let axis = match *axis { "AccelerationX" => 0, "AccelerationY" => 1, _ => 2 };
             Some(Action::I2cAccelerationRead(resolve(target)?.into(), axis))
         }
+        [target, "FeedAngularRateSamplesFromRESD", file] => {
+            let path = resolve(file)?.strip_prefix('@').ok_or("expected @RESD-path")?;
+            Some(Action::I2cAngularRateFeed(resolve(target)?.into(), PathBuf::from(path_value(path))))
+        }
         [target, "FeedAccelerationSamplesFromRESD", file, options @ ..] => {
             let path = resolve(file)?.strip_prefix('@').ok_or("expected @RESD-path")?;
             let multi = match options {
@@ -6554,6 +6566,7 @@ fn execute(
         }
         [target, property @ ("Temperature" | "Humidity" | "Pressure" | "SerialNumber"
             | "UncompensatedPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
+            | "DefaultAngularRateX" | "DefaultAngularRateY" | "DefaultAngularRateZ"
             | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"), value]
             if target.trim_start_matches("sysbus.").contains('.') =>
         {
@@ -7212,7 +7225,7 @@ fn execute(
                         | Action::UsartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
-                        | Action::I2cAccelerationFeed(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
+                        | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
                         | Action::I2cSensorProperty(..)
                         | Action::PressureValue(..) | Action::PressurePointer(..) | Action::PressureIncrement(..)
                         | Action::FinishI2cSensorTransfer(..) | Action::EnableZephyrMode(..)
