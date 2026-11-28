@@ -1436,6 +1436,16 @@ fn load_platform(
         machine.bus.set_step_hz(crate::bus::CORTEX_M_STEP_HZ as u32);
         return Ok(machine);
     }
+    if cpus.is_empty() && !sifive_uarts.is_empty() && entries.len() == sifive_uarts.len() {
+        for uart in sifive_uarts {
+            keys(uart, &[])?;
+            machine.bus.map_sifive_uart(&uart.name, uart.address()?, 0)
+                .map_err(|error| uart.error(&error))?;
+        }
+        machine.cpu_less = true;
+        machine.bus.set_step_hz(crate::bus::CORTEX_M_STEP_HZ as u32);
+        return Ok(machine);
+    }
     if cpus.is_empty() && !stm32_uarts.is_empty() && entries.len() == stm32_uarts.len() {
         for uart in stm32_uarts {
             let mut frequency = None;
