@@ -418,15 +418,15 @@ impl Peripheral {
         }
     }
 
-    pub fn attach_camera(&mut self, gpio: u32, pin: u32) {
+    pub fn attach_camera(&mut self, name: String, gpio: u32, pin: u32) {
         if let Device::Spi(spi) = &mut self.device {
-            spi.attach_camera(gpio, pin);
+            spi.attach_camera(name, gpio, pin);
         }
     }
 
-    pub fn set_camera_image(&mut self, image: &mut Option<Vec<u8>>) -> bool {
+    pub fn set_camera_image(&mut self, name: Option<&str>, image: &mut Option<Vec<u8>>) -> bool {
         match &mut self.device {
-            Device::Spi(spi) => spi.set_camera_image(image),
+            Device::Spi(spi) => spi.set_camera_image(name, image),
             _ => false,
         }
     }

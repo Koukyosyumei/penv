@@ -1159,6 +1159,7 @@ enum Action {
     I2cSensorProperty(String, String, String),
     I2cAcceleration(String, usize, i32, bool),
     I2cAccelerationFeed(String, PathBuf, bool),
+    CameraImageSource(String, Asset, PathBuf),
     I2cAngularRateFeed(String, PathBuf),
     I2cAccelerationRead(String, usize),
     I2cSampleRate(String, u32),
@@ -1528,7 +1529,8 @@ fn run_commands<'a>(
                         Action::LoadMonitorElf(asset, _, root)
                         | Action::LoadMonitorBinary(asset, _, root)
                         | Action::LoadMonitorSymbols(asset, root, _)
-                        | Action::LoadScopedHex(asset, _, root) => {
+                        | Action::LoadScopedHex(asset, _, root)
+                        | Action::CameraImageSource(_, asset, root) => {
                             asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                         }
                         _ => {}
@@ -2434,6 +2436,11 @@ fn run_commands<'a>(
                 } else {
                     machine.bus.lis2dw12(target)?.feed(path, now_ns, *multi_frequency).map(|()| None)
                 }
+            }
+            Action::CameraImageSource(target, asset, root) => {
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                let image = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                machine.bus.set_nrf_camera_source(Some(target), image).map(|()| None)
             }
             Action::I2cAngularRateFeed(target, path) =>
                 machine.bus.find_imu(target)?.feed_resd(path, true).map(|()| None),
@@ -5738,6 +5745,10 @@ fn execute(
             let axis = match *axis { "AccelerationX" => 0, "AccelerationY" => 1, _ => 2 };
             Some(Action::I2cAccelerationRead(resolve(target)?.into(), axis))
         }
+        [target, "ImageSource", file] if boot.started => {
+            let path = monitor_path_token(resolve(file)?).ok_or("expected @camera-image-path")?;
+            Some(Action::CameraImageSource(resolve(target)?.into(), Asset::new(path, script), root.to_owned()))
+        }
         [target, "FeedAngularRateSamplesFromRESD", file] => {
             let path = resolve(file)?.strip_prefix('@').ok_or("expected @RESD-path")?;
             Some(Action::I2cAngularRateFeed(resolve(target)?.into(), PathBuf::from(path_value(path))))
@@ -7254,7 +7265,7 @@ fn execute(
                         | Action::UsartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
-                        | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
+                        | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::CameraImageSource(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
                         | Action::I2cSensorProperty(..)
                         | Action::PressureValue(..) | Action::PressurePointer(..) | Action::PressureIncrement(..)
                         | Action::FinishI2cSensorTransfer(..) | Action::EnableZephyrMode(..)

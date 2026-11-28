@@ -488,7 +488,7 @@ pub(super) fn map_peripheral(
                 spi.attach_spi_mux(spi_mux_ports(child, entries)?);
             } else if child.model == "Sensors.ArduCAMMini2MPPlus" {
                 let (gpio, pin) = spi_cs(child, entries)?;
-                spi.attach_camera(gpio, pin);
+                spi.attach_camera(child.name.clone(), gpio, pin);
             }
         }
         spi

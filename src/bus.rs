@@ -3217,18 +3217,27 @@ impl Bus {
     }
 
     pub fn set_nrf_camera_image(&mut self, image: Vec<u8>) -> Result<(), String> {
+        self.set_nrf_camera_source(None, image)
+    }
+
+    pub(crate) fn set_nrf_camera_source(&mut self, target: Option<&str>, image: Vec<u8>) -> Result<(), String> {
         if image.len() > 0xff_ffff {
             return Err("ArduCAM image exceeds the 24-bit FIFO size".into());
         }
+        let path = target.map(|target| target.strip_prefix("sysbus.").unwrap_or(target));
+        let route = path.map(|path| path.split_once('.').ok_or("expected SPI controller and camera name")).transpose()?;
         let mut image = Some(image);
-        if self
-            .nrf_peripherals
-            .iter_mut()
-            .any(|device| device.set_camera_image(&mut image))
+        if self.nrf_peripherals.iter_mut().any(|device| {
+            route.is_none_or(|(controller, _)| device.name == controller)
+                && device.set_camera_image(route.map(|(_, name)| name), &mut image)
+        })
         {
             Ok(())
         } else {
-            Err("--nrf-camera-image requires an nRF52840 ArduCAM".into())
+            Err(target.map_or_else(
+                || "--nrf-camera-image requires an nRF52840 ArduCAM".to_owned(),
+                |target| format!("unknown nRF52840 camera {target:?}"),
+            ))
         }
     }
 
