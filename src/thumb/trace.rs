@@ -32,7 +32,7 @@ impl Format {
             "Opcode" => Ok(Self::Opcode),
             "PCAndOpcode" => Ok(Self::PcAndOpcode),
             "Disassembly" if binary => {
-                Err("don't support binary output file with the Disassembly formatting".into())
+                Err("KeywordException: don't support binary output file with the Disassembly formatting".into())
             }
             "Disassembly" => Ok(Self::Disassembly),
             _ => Err(format!("unsupported execution tracing format {format:?}")),
