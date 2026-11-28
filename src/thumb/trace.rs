@@ -361,7 +361,7 @@ impl Trace {
                 }
                 writeln!(
                     self.output,
-                    "0x{pc:08x}: {opcode:0digits$x} {}",
+                    "0x{pc:08x}:   {opcode:0digits$x} {}",
                     self.disassembly[&key]
                 )
             }

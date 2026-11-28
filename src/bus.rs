@@ -8238,8 +8238,12 @@ impl Bus {
     pub fn thumb_fetch(&mut self, address: u32) -> Result<u32, String> {
         self.check_thumb_bus_context(address, 2)?;
         self.check_thumb_instruction_access(address, 2, false, true)?;
-        self.read_ram::<2>(address)
-            .map_err(|error| error.to_string())
+        let value = if let Some((hart, _)) = self.guest_access {
+            self.read_cpu_ram::<2>(hart, address)
+        } else {
+            self.read_ram::<2>(address)
+        };
+        value.map_err(|error| error.to_string())
     }
 
     pub fn thumb_read<const N: usize>(&mut self, address: u32) -> Result<u32, String> {
