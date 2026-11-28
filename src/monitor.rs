@@ -6988,7 +6988,7 @@ fn execute(
         ["machine" | "mach", "InfoLog", message] => Some(Action::ScriptLog(
             1, unquote(resolve(message)?).to_owned(),
         )),
-        ["emulation", "SetAdvanceImmediately", value] => Some(Action::SetAdvanceImmediately(
+        ["emulation" | "machine", "SetAdvanceImmediately", value] => Some(Action::SetAdvanceImmediately(
             parse_tester_bool(resolve(value)?)?,
         )),
         ["emulation", "RunToNearestSyncPoint"] => Some(Action::RunToSyncPoint),

@@ -110,8 +110,14 @@ class Bus:
     def LoadBinary(self, filename, address):
         rpc(f'load-binary {os.fsencode(filename).hex()} {address}')
 
+class TimeSource:
+    @property
+    def ElapsedVirtualTime(self):
+        return rpc('elapsed-virtual-time')
+
 class Machine:
     SystemBus = Bus()
+    LocalTimeSource = TimeSource()
     def InfoLog(self, message, *args):
         if args:
             message = message.format(*args)
@@ -408,6 +414,13 @@ impl Hook {
                 "monitor-value-exception" => {
                     self.monitor_output = decode(argument)?;
                     return Ok(Some(1));
+                }
+                "elapsed-virtual-time" => {
+                    // Renode's TimeInterval displays the subsecond part in 10 ns ticks.
+                    let ns = bus.monitor_time_ns(bus.uart_clock_step);
+                    let seconds = ns / 1_000_000_000;
+                    let ticks = ns % 1_000_000_000 / 10;
+                    Ok(format!("{:02}:{:02}:{:02}.{:09}", seconds / 3600, seconds / 60 % 60, seconds % 60, ticks))
                 }
                 "size" => decode(argument).and_then(|name| bus.scoped_peripheral_size(&name))
                     .map(|size| size.to_string()),
