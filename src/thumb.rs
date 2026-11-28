@@ -985,15 +985,33 @@ impl Thumb {
         let stored_words = if lazy { 8 } else { frame_size / 4 };
         bus.thumb_unprivileged = self.unprivileged();
         bus.thumb_negative_priority = self.faultmask || matches!(self.active_exception, NMI | HARDFAULT);
-        let stacking_fault = if bus.check_thumb_access(stack, stored_words * 4, true, false).is_err() {
-            Some(4)
+        let mut stacking_fault = None;
+        let stack_result = if bus.check_thumb_access(stack, stored_words * 4, true, false).is_ok() {
+            bus.write_cortex_m_exception_stack(stack, &frame[..stored_words])
         } else {
-            match bus.write_cortex_m_exception_stack(stack, &frame[..stored_words]) {
-                Ok(()) => None,
-                Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) if bus.nvic.is_some() => Some(5),
-                Err(error) => return Err(error.to_string()),
+            // PushStack allocates the frame even when a store fails. Preserve
+            // higher-address words written before the first denied access.
+            let mut result = Ok(());
+            for (index, word) in frame[..stored_words].iter().enumerate().rev() {
+                let address = stack.wrapping_add(index as u32 * 4);
+                if bus.check_thumb_access(address, 4, true, false).is_err() {
+                    stacking_fault = Some(4);
+                    break;
+                }
+                result = bus.write_cortex_m_exception_stack(address, std::slice::from_ref(word));
+                if result.is_err() {
+                    break;
+                }
             }
+            result
         };
+        match stack_result {
+            Ok(()) => {}
+            Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) if bus.nvic.is_some() => {
+                stacking_fault = Some(5);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
         let has_callee_frame = origin_secure && initial_nonsecure && stacking_fault.is_none();
         if let Some(fault) = stacking_fault {
             let nvic = bus.nvic.as_mut().unwrap();
