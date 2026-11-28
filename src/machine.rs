@@ -147,6 +147,8 @@ pub struct Machine {
     pub(crate) monitor_firmware: Option<std::path::PathBuf>,
     pub(crate) monitor_platform_root: Option<std::path::PathBuf>,
     pub(crate) monitor_symbol_files: Vec<std::path::PathBuf>,
+    pub(crate) monitor_firmware_symbols: bool,
+    pub(crate) monitor_scoped_symbols: BTreeMap<String, Vec<std::path::PathBuf>>,
     pub(crate) monitor_platform: Option<std::path::PathBuf>,
     pub(crate) monitor_asset_dir: Option<std::path::PathBuf>,
     pub(crate) monitor_quantum: u64,
@@ -446,6 +448,8 @@ impl Machine {
             monitor_firmware: None,
             monitor_platform_root: None,
             monitor_symbol_files: Vec::new(),
+            monitor_firmware_symbols: true,
+            monitor_scoped_symbols: BTreeMap::new(),
             monitor_platform: None,
             monitor_asset_dir: None,
             monitor_quantum: DEFAULT_MONITOR_QUANTUM,
@@ -1248,7 +1252,7 @@ impl Machine {
     }
 
     pub(crate) fn monitor_symbol_address(&self, symbol: &str) -> Result<u64, String> {
-        if self.monitor_symbol_files.is_empty() {
+        if self.monitor_firmware_symbols && self.monitor_symbol_files.is_empty() {
             let path = self.monitor_firmware.as_deref().ok_or("no firmware ELF for symbol lookup")?;
             return crate::cpu_python_hook::symbol(path, symbol);
         }
@@ -1256,12 +1260,26 @@ impl Machine {
     }
 
     pub(crate) fn monitor_indexed_symbol_address(&self, symbol: &str, index: Option<i32>) -> Result<u64, String> {
-        if self.monitor_firmware.is_none() && self.monitor_symbol_files.is_empty() {
-            return Err("no firmware ELF for symbol lookup".into());
+        self.monitor_lookup_symbol(symbol, index, None)
+    }
+
+    pub(crate) fn monitor_lookup_symbol(
+        &self, symbol: &str, index: Option<i32>, context: Option<&str>,
+    ) -> Result<u64, String> {
+        if let Some(context) = context {
+            self.bus.scoped_cpu_index(context)?;
+            if let Some(files) = self.monitor_scoped_symbols.get(context) {
+                match crate::cpu_python_hook::symbol_at_in_files(
+                    files.iter().map(|file| file.as_path()), symbol, index,
+                ) {
+                    Err(error) if error.starts_with("Could not find any address for symbol: ") => {}
+                    result => return result,
+                }
+            }
         }
+        let firmware = self.monitor_firmware.as_deref().filter(|_| self.monitor_firmware_symbols);
         crate::cpu_python_hook::symbol_at_in_files(
-            self.monitor_firmware.as_deref().into_iter()
-                .chain(self.monitor_symbol_files.iter().map(|path| path.as_path())),
+            firmware.into_iter().chain(self.monitor_symbol_files.iter().map(|path| path.as_path())),
             symbol,
             index,
         )

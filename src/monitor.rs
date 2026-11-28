@@ -1063,7 +1063,8 @@ enum Action {
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf),
     LoadMonitorBinary(Asset, u64, PathBuf),
-    LoadMonitorSymbols(Asset, PathBuf),
+    LoadMonitorSymbols(Asset, PathBuf, Option<String>),
+    ClearMonitorSymbols(Option<String>),
     DisassembleBlock(String, Option<u64>, usize, String),
     BusEndianness,
     BusWhatIsAt(u64, Option<String>),
@@ -1141,7 +1142,7 @@ enum Action {
     CpuNonsecureVectorTable(String, u32),
     NvicLockup(String, bool),
     NvicSignal(String, String),
-    SymbolAddress(String, Option<i32>),
+    SymbolAddress(String, Option<i32>, Option<String>),
     I2cSensorProperty(String, String, String),
     I2cAcceleration(String, usize, i32, bool),
     I2cAccelerationFeed(String, PathBuf, bool),
@@ -1512,7 +1513,7 @@ fn run_commands<'a>(
                     match &command.action {
                         Action::LoadMonitorElf(asset, _, root)
                         | Action::LoadMonitorBinary(asset, _, root)
-                        | Action::LoadMonitorSymbols(asset, root)
+                        | Action::LoadMonitorSymbols(asset, root, _)
                         | Action::LoadScopedHex(asset, _, root) => {
                             asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                         }
@@ -1568,7 +1569,7 @@ fn run_commands<'a>(
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 load_monitor_elf(machine, path, *virtual_addresses).map(|()| None)
             }
-            Action::LoadMonitorSymbols(asset, root) => {
+            Action::LoadMonitorSymbols(asset, root, context) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 let mut file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 let mut ident = [0; 5];
@@ -1577,8 +1578,24 @@ fn run_commands<'a>(
                 if !matches!(&ident, b"\x7fELF\x01" | b"\x7fELF\x02") {
                     return Err(format!("{}: LoadSymbolsFrom requires ELF", path.display()));
                 }
-                if !machine.monitor_symbol_files.contains(&path) {
-                    machine.monitor_symbol_files.push(path);
+                let files = if let Some(context) = context {
+                    machine.bus.scoped_cpu_index(context)?;
+                    machine.monitor_scoped_symbols.entry(context.clone()).or_default()
+                } else {
+                    &mut machine.monitor_symbol_files
+                };
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+                Ok(None)
+            }
+            Action::ClearMonitorSymbols(context) => {
+                if let Some(context) = context {
+                    machine.bus.scoped_cpu_index(context)?;
+                    machine.monitor_scoped_symbols.remove(context);
+                } else {
+                    machine.monitor_symbol_files.clear();
+                    machine.monitor_firmware_symbols = false;
                 }
                 Ok(None)
             }
@@ -2422,8 +2439,8 @@ fn run_commands<'a>(
                 machine.bus.set_stm32l0_voltage(target, *voltage).map(|()| None),
             Action::I2cSensorProperty(target, property, value) =>
                 machine.bus.set_i2c_sensor_property(target, property, value).map(|()| None),
-            Action::SymbolAddress(symbol, index) => (|| {
-                let address = machine.monitor_indexed_symbol_address(symbol, *index)?;
+            Action::SymbolAddress(symbol, index, context) => (|| {
+                let address = machine.monitor_lookup_symbol(symbol, *index, context.as_deref())?;
                 writeln!(output.reply(), "0x{address:x}").map_err(|error| error.to_string())?;
                 Ok(None)
             })(),
@@ -3134,6 +3151,7 @@ fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: boo
         machine.validate_entry()?;
     }
     machine.monitor_firmware = Some(path);
+    machine.monitor_firmware_symbols = true;
     Ok(())
 }
 
@@ -5298,6 +5316,16 @@ fn resolve<'a>(variables: &'a HashMap<String, String>, mut value: &'a str) -> Re
     Ok(value)
 }
 
+fn symbol_context(token: &str) -> Result<String, String> {
+    let value = token.strip_prefix("context=").ok_or("expected context=<cpu>")?;
+    let value = unquote(value);
+    let name = value.strip_prefix("sysbus.").unwrap_or(value);
+    if name.is_empty() {
+        return Err("expected a CPU name for symbol context".into());
+    }
+    Ok(name.to_owned())
+}
+
 fn read_reset_hooks(body: &Macro, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
     for (index, command) in &body.commands {
         parse_reset_hooks(command.trim(), hooks)
@@ -5978,9 +6006,17 @@ fn execute(
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             Some(Action::LoadMonitorElf(Asset::new(file, script), load_elf_address_mode(options)?, root.to_owned()))
         }
-        ["sysbus", "LoadSymbolsFrom", value] if boot.started => {
+        ["sysbus", "LoadSymbolsFrom", value, context @ ..] if boot.started && context.len() <= 1 => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @symbol-path")?;
-            Some(Action::LoadMonitorSymbols(Asset::new(file, script), root.to_owned()))
+            Some(Action::LoadMonitorSymbols(
+                Asset::new(file, script), root.to_owned(),
+                context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
+            ))
+        }
+        ["sysbus", "ClearSymbols", context @ ..] if context.len() <= 1 => {
+            Some(Action::ClearMonitorSymbols(
+                context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
+            ))
         }
         ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
@@ -6544,10 +6580,20 @@ fn execute(
             }).collect::<Result<_, _>>()?;
             Some(Action::EnableZephyrMode(cpu.into(), excluded))
         }
-        ["sysbus", "GetSymbolAddress", symbol, index @ ..] if index.len() <= 1 => {
-            let index = index.first().map(|value| resolve(value)?.parse()
-                .map_err(|_| "invalid symbol index".to_owned())).transpose()?;
-            Some(Action::SymbolAddress(unquote(resolve(symbol)?).to_owned(), index))
+        ["sysbus", "GetSymbolAddress", symbol, options @ ..] if options.len() <= 2 => {
+            let mut context = None;
+            let mut index = None;
+            for option in options {
+                let option = resolve(option)?;
+                if option.starts_with("context=") && context.is_none() {
+                    context = Some(symbol_context(option)?);
+                } else if index.is_none() {
+                    index = Some(option.parse().map_err(|_| "invalid symbol index")?);
+                } else {
+                    return Err("duplicate symbol lookup option".into());
+                }
+            }
+            Some(Action::SymbolAddress(unquote(resolve(symbol)?).to_owned(), index, context))
         }
         [target, "VectorTableOffset", expression] if expression.starts_with('`') && expression.ends_with('`') => {
             let expression = &expression[1..expression.len() - 1];
@@ -7135,7 +7181,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::LoadMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
