@@ -56,7 +56,13 @@ pub(crate) fn enable_history() {
 
 pub(crate) fn open_file(path: &Path) -> Result<(), String> {
     let result = (|| -> io::Result<fs::File> {
-        if path.try_exists()? {
+        let exists = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => true,
+            Ok(_) => return Err(io::Error::other("expected a regular log file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if exists {
             let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let name = path.file_name().and_then(|name| name.to_str())
@@ -137,9 +143,10 @@ pub(crate) fn record(level: i8, message: &str) {
     });
     let minimum_level = HISTORY.with_borrow(|history| history.as_ref().and_then(|history| history.minimum_level));
     if level >= target_level.or(minimum_level).unwrap_or(1) {
-        LOG_FILE.with_borrow_mut(|file| {
-            if let Some(file) = file && writeln!(file, "{}", history_entry(level, message)).is_err() {
-                eprintln!("unable to write monitor log file");
+        LOG_FILE.with_borrow_mut(|backend| {
+            if let Some(file) = backend && let Err(error) = writeln!(file, "{}", history_entry(level, message)) {
+                eprintln!("unable to write monitor log file: {error}");
+                *backend = None;
             }
         });
     }
