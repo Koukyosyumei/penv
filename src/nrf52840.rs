@@ -494,6 +494,7 @@ impl Peripheral {
     pub fn attach_lis2ds12(
         &mut self,
         address: u32,
+        name: String,
         acceleration: [f64; 3],
         gpio: u32,
         pin: u8,
@@ -501,8 +502,9 @@ impl Peripheral {
         let Device::Twi(twi) = &mut self.device else {
             return Err("LIS2DS12 requires TWI".into());
         };
-        twi.attach(
+        twi.attach_named(
             address,
+            name,
             twi::Target::Lis2ds12(Box::new(lis2ds12::Lis2ds12::new(acceleration, gpio, pin))),
         )
     }

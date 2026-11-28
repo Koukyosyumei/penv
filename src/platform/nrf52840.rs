@@ -525,7 +525,7 @@ pub(super) fn map_peripheral(
                     twi.attach_bme280(address)
                 } else if child.model == "Sensors.LIS2DS12" {
                     let (acceleration, gpio, pin) = lis2ds12_config(child, entries)?;
-                    twi.attach_lis2ds12(address, acceleration, gpio, pin)
+                    twi.attach_lis2ds12(address, child.name.clone(), acceleration, gpio, pin)
                 } else if child.model == "Sensors.BMP180" {
                     let (temperature, pressure) = bmp180_config(child, entries)?;
                     twi.attach_bmp180(address, child.name.clone(), temperature, pressure)
