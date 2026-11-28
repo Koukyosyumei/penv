@@ -502,6 +502,7 @@ pub struct Bus {
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
+    arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
     miv_gpios: Vec<crate::miv::Gpio>,
     miv_timers: Vec<crate::miv::Timer>,
     miv_buttons: Vec<(String, usize, crate::litex_panel::Button)>,
@@ -3567,6 +3568,9 @@ impl Bus {
             || self.miv_uart.as_ref().is_some_and(|uart| {
                 overlaps_range(start, end, uart.base, crate::uart::MiVUart::SIZE as u32)
             })
+            || self.arm_private_timers.iter().any(|timer| {
+                overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
+            })
             || self.cadence_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::cadence_uart::MappedCadenceUart::SIZE)
             })
@@ -4012,8 +4016,33 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn map_arm_private_timer(
+        &mut self, timer: crate::arm32::private_timer::PrivateTimer,
+    ) -> Result<(), String> {
+        use crate::arm32::private_timer::PrivateTimer;
+        if self.arm_private_timers.iter().any(|other| other.slot == timer.slot) {
+            return Err("a CPU can only have one ARM private timer".into());
+        }
+        if !self.arm_private_timers.iter().any(|other| other.base == timer.base) {
+            self.check_peripheral_range(timer.base, PrivateTimer::SIZE)?;
+        }
+        self.arm_private_timers.push(timer);
+        Ok(())
+    }
+
+    pub(crate) fn has_active_arm_private_timer(&self) -> bool {
+        self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
+    }
+
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
+        let now = if self.arm_private_timers.is_empty() { 0 } else {
+            self.monitor_time_ns(self.uart_clock_step)
+        };
         if let Some(gic) = &mut self.arm_gic {
+            for timer in &mut self.arm_private_timers {
+                timer.advance(now);
+                gic.set_private(timer.slot, timer.interrupt, timer.irq());
+            }
             for uart in &self.cadence_uarts {
                 if let Some(input) = uart.gic_input {
                     gic.set_shared(input, uart.registers.irq());
@@ -7510,7 +7539,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_gic.is_some()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_gic.is_some()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8618,6 +8647,15 @@ impl Bus {
         {
             return Ok(uart.read(address) & (u32::MAX >> (32 - N * 8)));
         }
+        if N == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
+            let slot = self.guest_access.map_or(0, |(slot, _)| slot);
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some((timer, offset)) = self.arm_private_timers.iter_mut()
+                .find_map(|timer| timer.offset(slot, address).map(|offset| (timer, offset)))
+            {
+                return Ok(timer.read(offset, now));
+            }
+        }
         if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
             && let Some((kind, offset)) = self.arm_gic_windows.iter()
                 .find_map(|window| window.offset(address).map(|offset| (window.kind, offset)))
@@ -9630,6 +9668,16 @@ impl Bus {
                 self.observe_uart_output(TesterPort::MiV, &[byte], console);
             }
             return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
+            let slot = self.guest_access.map_or(0, |(slot, _)| slot);
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some((timer, offset)) = self.arm_private_timers.iter_mut()
+                .find_map(|timer| timer.offset(slot, address).map(|offset| (timer, offset)))
+            {
+                timer.write(offset, value, now);
+                return Ok(());
+            }
         }
         if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
             && let Some((index, device, offset)) = self.cadence_uarts.iter_mut().enumerate()

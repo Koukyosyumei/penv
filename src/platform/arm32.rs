@@ -129,6 +129,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             "UART.PL011" => map_pl011(entry, controller, &mut machine.bus)?,
             "UART.Cadence_UART" => map_cadence_uart(entry, controller, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, controller, &affinities)?,
+            "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, controller, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
                 map_gic(&mut machine, entry, &affinities)?
             }
@@ -198,6 +199,56 @@ fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::
     bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
         name: entry.name.clone(), base: entry.address()?, gic_input: interrupt, registers,
     }).map_err(|error| entry.error(&error))
+}
+
+fn map_private_timer(
+    machine: &mut Machine, entry: &Entry, controller: Option<&Entry>, affinities: &[u32],
+) -> Result<(), String> {
+    let registrations = entry.registration_list().ok_or_else(|| entry.error("ARM private timer requires a CPU-scoped registration"))?;
+    let [registration] = registrations.as_slice() else {
+        return Err(entry.error("ARM private timer requires exactly one registration"));
+    };
+    let fields = registration.strip_prefix("sysbus new Bus.BusPointRegistration")
+        .and_then(|fields| fields.trim().strip_prefix('{')).and_then(|fields| fields.strip_suffix('}'))
+        .ok_or_else(|| entry.error("expected a CPU-scoped ARM private timer registration"))?;
+    let mut address = None;
+    let mut slot = None;
+    for (name, value) in object_fields(fields).map_err(|error| entry.error(error))? {
+        match name {
+            "address" if address.is_none() => address = Some(number(value).map_err(|error| entry.error(&error))?),
+            "cpu" if slot.is_none() => slot = Some(machine.bus.scoped_cpu_index(value).map_err(|error| entry.error(&error))?),
+            _ => return Err(entry.error("invalid ARM private timer registration property")),
+        }
+    }
+    let (Some(address), Some(slot)) = (address, slot) else {
+        return Err(entry.error("ARM private timer registration requires an address and CPU"));
+    };
+    let mut interrupt = None;
+    let mut frequency = None;
+    for (_, line) in &entry.body {
+        if let Some((source, destination)) = line.split_once("->") {
+            let (target, pin) = destination.trim().split_once('@').ok_or_else(|| entry.error("expected an ARM private timer interrupt pin"))?;
+            let (target, affinity) = target.trim().split_once('#').ok_or_else(|| entry.error("expected a CPU affinity for the ARM private timer"))?;
+            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+            let affinity = number(affinity.trim()).map_err(|error| entry.error(&error))?;
+            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target)
+                || affinities.get(slot) != Some(&affinity) || !(16..32).contains(&pin)
+                || interrupt.replace(pin as usize).is_some()
+            {
+                return Err(entry.error("invalid ARM private timer GIC connection"));
+            }
+        } else if let Some(value) = line.strip_prefix("frequency:") && frequency.is_none() {
+            frequency = Some(crate::parse_address64(value.trim()).map_err(|error| entry.error(&error))?);
+        } else {
+            return Err(entry.error("unsupported or duplicate ARM private timer property"));
+        }
+    }
+    let (Some(interrupt), Some(frequency)) = (interrupt, frequency.filter(|value| *value > 0)) else {
+        return Err(entry.error("ARM private timer requires a frequency and a private interrupt"));
+    };
+    machine.bus.map_arm_private_timer(crate::arm32::private_timer::PrivateTimer::new(
+        address, slot, interrupt, frequency,
+    )).map_err(|error| entry.error(&error))
 }
 
 fn map_timer(
