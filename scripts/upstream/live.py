@@ -403,6 +403,12 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
             if machine is not None and not isinstance(machine, str):
                 raise Unsupported("Execute Command machine must be a name")
             select = f"mach set {self.literal(machine)}" if machine and machine.strip() else None
+            if command in {"start", "s", "pause", "p"}:
+                if select:
+                    self.operation(select)
+                response = self.operation(command, assertion=True)
+                self.started = command in {"start", "s"}
+                return response
             observes_state = bool(
                 re.match(r"(?:logFile|logF|[\w.]+\s+(?:CreateFileBackend|CloseFileBackend))\s", command) or
                 re.match(r"emulation\s+CreateUartPtyTerminal\s", command) or
