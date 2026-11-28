@@ -2,7 +2,7 @@ use std::io::Write;
 
 use crate::bus::Bus;
 
-use super::Thumb;
+use super::{BranchException, Thumb};
 
 #[derive(Clone, Copy)]
 pub(super) enum VectorTransfer {
@@ -999,7 +999,7 @@ impl Thumb {
                 forever,
             } => {
                 if !tail && tail_size != 4 && self.fp_active {
-                    self.branch_exception = true;
+                    self.branch_exception = BranchException::Fault;
                     return self.invalid_state_fault(pc, registers, bus);
                 }
                 if forever {
