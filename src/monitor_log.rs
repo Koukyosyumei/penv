@@ -291,7 +291,8 @@ pub(crate) fn handle(
             if found.is_none() && limit != 0 && (mode == "buffered" || (mode == "no-start" && !machine.monitor_is_active())) {
                 stop = Stop::Paused;
             } else if found.is_none() && limit != 0 {
-                if mode == "start" {
+                if mode == "start" && !machine.monitor_is_active() {
+                    machine.prepare_monitor_cortex_run()?;
                     machine.set_monitor_active(true);
                 }
                 let revision = || {

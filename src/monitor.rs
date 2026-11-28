@@ -1913,6 +1913,7 @@ fn run_commands<'a>(
                 } else if machine.monitor_is_active() {
                     "Emulation is already started. Ignoring command"
                 } else {
+                    machine.prepare_monitor_cortex_run()?;
                     machine.set_monitor_active(true);
                     "Starting emulation..."
                 };

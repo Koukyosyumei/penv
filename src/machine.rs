@@ -1529,7 +1529,9 @@ impl Machine {
         if self.is_cortex_m() && self.elapsed_steps() == 0 && self.monitor_firmware.is_none()
             && !self.primary.pc_written
         {
+            let halted = self.primary.monitor_halted;
             self.primary.reset_cortex_m(&mut self.bus)?;
+            self.primary.monitor_halted = halted;
         }
         Ok(())
     }
