@@ -1521,6 +1521,7 @@ fn load_platform(
         let mut vectors = None;
         let mut cpu_wait = false;
         let mut trustzone = false;
+        let mut mpu_regions = None;
         for (key, value) in keys(
             entry,
             &[
@@ -1530,12 +1531,20 @@ fn load_platform(
                 "isCpuWaitSignalSet",
                 "nvic",
                 "enableTrustZone",
+                "numberOfMPURegions",
             ],
         )? {
             match key {
                 "cpuType" => cpu_type = Some(value),
                 "enableTrustZone" => {
                     trustzone = boolean_value(value).ok_or_else(|| entry.error("invalid enableTrustZone"))?;
+                }
+                "numberOfMPURegions" => {
+                    let count = number(value).map_err(|error| entry.error(&error))?;
+                    if count > 16 {
+                        return Err(entry.error("invalid MPU region count"));
+                    }
+                    mpu_regions = Some(count as u8);
                 }
                 "isCpuWaitSignalSet" => {
                     cpu_wait = boolean_value(value)
@@ -2618,18 +2627,19 @@ fn load_platform(
             .configure_cortex_m_nvic(
                 priority.unwrap_or(if cortex_m4f { 0xe0 } else { 0xc0 }),
                 uart_irq,
-                cortex_m4f && !cortex_m33 && !armv81m && stm32f4_rcc.is_none(),
+                cortex_m4f && !cortex_m33 && !armv81m && stm32f4_rcc.is_none()
+                    && (mpu_regions.is_none() || cortex_m7),
                 nvic.is_none_or(|controller| controller.registration.is_some()),
             )
             .map_err(|e| entry.error(&e))?;
         if cortex_m33 || armv81m {
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.enable_fpu();
-            nvic.configure_pmsa_v8();
+            nvic.configure_pmsa_v8(mpu_regions.unwrap_or(8));
         } else if cortex_m7 || cortex_m4f && stm32f4_rcc.is_some() {
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.enable_fpu();
-            nvic.configure_mpu(if cortex_m7 { 16 } else { 8 });
+            nvic.configure_mpu(mpu_regions.unwrap_or(if cortex_m7 { 16 } else { 8 }));
         }
         let nvic_lines = (irq_lines as usize).max(machine.bus.renesas_icu_output_count())
             .max(machine.bus.samd5_uart_nvic_lines());
@@ -2643,7 +2653,14 @@ fn load_platform(
             machine.primary.mark_cortex_m3()?;
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.set_cpuid(0x410f_c231);
-            nvic.configure_mpu(8);
+            nvic.configure_mpu(mpu_regions.unwrap_or(8));
+        }
+        if let Some(count) = mpu_regions
+            && cortex_m4f && !(cortex_m33 || armv81m || cortex_m7) && stm32f4_rcc.is_none()
+        {
+            let nvic = machine.bus.nvic.as_mut().unwrap();
+            nvic.enable_fpu();
+            nvic.configure_mpu(count);
         }
         machine.bus.guest_cpu_names = vec![entry.name.clone()];
         if armv81m {

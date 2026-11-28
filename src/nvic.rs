@@ -191,6 +191,10 @@ impl Mpu {
         })
     }
 
+    fn covers_register(&self, offset: u32) -> bool {
+        (0xd90..=0xdb8).contains(&offset) || self.pmsa_v8 && matches!(offset, 0xdc0 | 0xdc4)
+    }
+
     fn region(&self, offset: u32) -> Option<usize> {
         let alias = ((offset - 0xd9c) / 8) as u8;
         let region = if alias == 0 {
@@ -649,8 +653,8 @@ impl Nvic {
         self.configure_mpu_version(count, false);
     }
 
-    pub(crate) fn configure_pmsa_v8(&mut self) {
-        self.configure_mpu_version(8, true);
+    pub(crate) fn configure_pmsa_v8(&mut self, count: u8) {
+        self.configure_mpu_version(count, true);
     }
 
     fn configure_mpu_version(&mut self, count: u8, pmsa_v8: bool) {
@@ -892,7 +896,7 @@ impl Nvic {
             if offset == 4 {
                 return Some((self.external_lines.div_ceil(32).saturating_sub(1)) as u32);
             }
-            if self.mpu.is_some() {
+            if self.mpu.as_ref().is_some_and(|mpu| !mpu.pmsa_v8) {
                 match offset {
                     0xd78 => return Some(0x0300_0003), // L1 instruction and data caches
                     0xd7c => return Some(0x8333_8003),
@@ -915,8 +919,8 @@ impl Nvic {
                     return Some(self.demcr);
                 }
             }
-            if ((0xd90..=0xdb8).contains(&offset) || matches!(offset, 0xdc0 | 0xdc4) && self.mpu.as_ref().is_some_and(|mpu| mpu.pmsa_v8)) {
-                return self.mpu.as_ref().map(|mpu| mpu.read(offset));
+            if let Some(mpu) = self.mpu.as_ref().filter(|mpu| mpu.covers_register(offset)) {
+                return Some(mpu.read(offset));
             }
             if offset == 0xd00 && self.has_fpu() {
                 return Some(self.cpuid);
@@ -1042,7 +1046,7 @@ impl Nvic {
                 return true;
             }
         }
-        if width == 4 && self.mpu.is_some() {
+        if width == 4 && self.mpu.as_ref().is_some_and(|mpu| !mpu.pmsa_v8) {
             if offset == 0xd84 {
                 self.cache_selector = value & 1;
                 return true;
@@ -1056,8 +1060,7 @@ impl Nvic {
             }
         }
         if width == 4
-            && ((0xd90..=0xdb8).contains(&offset) || matches!(offset, 0xdc0 | 0xdc4) && self.mpu.as_ref().is_some_and(|mpu| mpu.pmsa_v8))
-            && let Some(mpu) = &mut self.mpu
+            && let Some(mpu) = self.mpu.as_mut().filter(|mpu| mpu.covers_register(offset))
         {
             mpu.write(offset, value);
             return true;
