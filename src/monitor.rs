@@ -375,6 +375,19 @@ impl Session {
         Some((name.strip_prefix("sysbus.").unwrap_or(name), address))
     }
 
+    fn clear_emulation(&mut self, machine: &mut Machine) {
+        let mut empty = Machine::without_default_ram();
+        empty.cpu_less = true;
+        empty.empty_monitor = true;
+        empty.monitor_asset_dir = machine.monitor_asset_dir.take();
+        *machine = empty;
+        let origin = self.variables.remove("global.ORIGIN");
+        *self = Self::default();
+        if let Some(origin) = origin {
+            self.variables.insert("global.ORIGIN".into(), origin);
+        }
+    }
+
     fn create_named_machine(&mut self, machine: &mut Machine, requested: Option<&str>) -> Result<(), String> {
         if self.named_machines.order.is_empty() {
             self.named_machines.order.extend(self.machine.clone());
@@ -3235,6 +3248,11 @@ pub fn serve(
             continue;
         }
         let text = command.trim();
+        if text == "Clear" {
+            session.clear_emulation(machine);
+            frame(&mut output, "OK", &[]).map_err(|error| error.to_string())?;
+            continue;
+        }
         if let Some(result) = live_load_elf(machine, text, &session, root, assets) {
             let reply = match result {
                 Ok(()) => frame(&mut output, "OK", &[]),
@@ -5545,6 +5563,7 @@ fn execute(
     match words {
         [] => return Ok(()),
         ["using", "sysbus"] => return Ok(()),
+        ["Clear"] if !*machine && !boot.has_platform() => return Ok(()),
         ["mach" | "machine", "set", selector] if !boot.session.machine_cleared && !boot.multiple_machines => {
             return validate_machine_selection(selector, variables, boot.session.machine.as_deref(), *machine);
         }
