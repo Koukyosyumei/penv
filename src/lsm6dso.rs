@@ -265,6 +265,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sample_deadline_depends_on_elapsed_time() {
+        let mut imu = Lsm6dso::new([0.0; 6], Some((0x5802_0800, 13)));
+        let inactive = Some((0x5802_0800, 13, false));
+        assert_eq!(imu.tick(100_000), inactive);
+        assert_eq!(imu.next_sample_time(), None);
+
+        imu.write(&[0x0d, 1]);
+        imu.write(&[0x10, 0x10]);
+        assert_eq!(imu.next_sample_time(), Some(183_334));
+        assert_eq!(imu.tick(183_333), inactive);
+        assert_eq!(imu.tick(183_333), inactive);
+        assert_eq!(imu.tick(183_334), Some((0x5802_0800, 13, true)));
+        assert_eq!(imu.next_sample_time(), Some(266_667));
+    }
+
+    #[test]
     fn interrupt_follows_output_data_rate_and_clears_after_read() {
         let mut imu = Lsm6dso::new([1.0, -1.0, 0.0, 0.0, 0.0, 0.0], Some((0x58020800, 13)));
         imu.write(&[0x0d, 1]);
