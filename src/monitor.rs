@@ -2061,17 +2061,8 @@ fn run_commands<'a>(
                     Ok(None)
                 })
             }
-            Action::CpuHalted(cpu, requested) if !machine.is_cortex_m() => {
-                machine.monitor_riscv_halted(cpu, *requested).and_then(|state| {
-                    if requested.is_none() {
-                        let state = if state { "True" } else { "False" };
-                        write!(output.reply(), "{state}\r\n").map_err(|error| error.to_string())?;
-                    }
-                    Ok(None)
-                })
-            }
             Action::CpuPaused(cpu, requested) | Action::CpuHalted(cpu, requested) => {
-                machine.cortex_m_monitor_cpu(cpu).and_then(|hart| {
+                machine.named_hart(cpu).and_then(|hart| {
                     let paused = matches!(command.action, Action::CpuPaused(..));
                     if let Some(requested) = requested {
                         let state = if paused { &mut hart.monitor_paused } else { &mut hart.monitor_halted };

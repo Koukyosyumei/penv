@@ -103,6 +103,10 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 .as_slice()
             {
                 ["IsHalted", "true"] => cpu.monitor_halted = true,
+                ["ExecutionMode", "SingleStep"] => {
+                    cpu.monitor_single_step = true;
+                }
+                ["ExecutionMode", "Continuous"] => cpu.monitor_single_step = false,
                 ["RegisterTCMRegion", memory, index] if cpu.arm32.as_ref().unwrap().is_v8r() => {
                     let index = number(index).map_err(|error| entry.error(&error))? as usize;
                     tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), index));

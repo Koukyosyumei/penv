@@ -1229,16 +1229,6 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn monitor_riscv_halted(
-        &mut self, name: &str, halted: Option<bool>,
-    ) -> Result<bool, String> {
-        let hart = self.named_hart(name)?;
-        if let Some(halted) = halted {
-            hart.monitor_halted = halted;
-        }
-        Ok(hart.monitor_halted)
-    }
-
     pub(crate) fn monitor_step_native_cpu(&mut self, name: &str, steps: u64, output: &mut impl Write)
         -> Result<(Stop, u64), String>
     {
@@ -1347,7 +1337,7 @@ impl Machine {
         Ok(())
     }
 
-    fn named_hart(&mut self, name: &str) -> Result<&mut Hart, String> {
+    pub(crate) fn named_hart(&mut self, name: &str) -> Result<&mut Hart, String> {
         if self.cpu_less {
             return Err("the platform has no CPU".into());
         }
@@ -3083,6 +3073,9 @@ impl Machine {
             if self.halted & (1 << index) != 0 {
                 continue;
             }
+            if hart.monitor_paused {
+                continue;
+            }
             if hart.thumb.is_none() && (hart.monitor_halted
                 || (selected.is_none() && hart.monitor_single_step))
             {
@@ -3202,7 +3195,7 @@ impl Machine {
             if self.bus.rv64_devices.reset_requested {
                 return Ok((Stop::Reset, retired));
             }
-            let paused = hart.monitor_paused;
+            let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             if self.apply_egis_reset_request()? {
                 return Ok((Stop::Reset, retired));
             }
