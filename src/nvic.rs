@@ -136,6 +136,8 @@ pub struct Nvic {
 
 #[derive(Clone)]
 struct Mpu {
+    pmsa_v8: bool,
+    mair: [u32; 2],
     count: u8,
     enabled: u32,
     selected: u8,
@@ -152,25 +154,37 @@ impl Mpu {
             if (0xe000_0000..0xe010_0000).contains(&address) {
                 return !unprivileged && !execute;
             }
-            for &[base, attrs] in self.regions[..usize::from(self.count)].iter().rev() {
-                let size_field = (attrs >> 1) & 31;
-                if attrs & 1 == 0 || size_field < 4 {
-                    continue;
+            if self.pmsa_v8 {
+                let mut matches = self.regions[..usize::from(self.count)].iter().filter(|&&[base, limit]| {
+                    limit & 1 != 0 && ((base & !31)..=(limit | 31)).contains(&address)
+                });
+                if let Some(&[base, _]) = matches.next() {
+                    return matches.next().is_none()
+                        && (!execute || base & 1 == 0)
+                        && (!unprivileged || base & 2 != 0)
+                        && (!write || base & 4 == 0);
                 }
-                let size = 1u64 << (size_field + 1);
-                let aligned = u64::from(base) & !(size - 1);
-                let offset = u64::from(address).wrapping_sub(aligned);
-                if offset >= size || size >= 256 && attrs & (1 << (8 + offset / (size / 8))) != 0 {
-                    continue;
+            } else {
+                for &[base, attrs] in self.regions[..usize::from(self.count)].iter().rev() {
+                    let size_field = (attrs >> 1) & 31;
+                    if attrs & 1 == 0 || size_field < 4 {
+                        continue;
+                    }
+                    let size = 1u64 << (size_field + 1);
+                    let aligned = u64::from(base) & !(size - 1);
+                    let offset = u64::from(address).wrapping_sub(aligned);
+                    if offset >= size || size >= 256 && attrs & (1 << (8 + offset / (size / 8))) != 0 {
+                        continue;
+                    }
+                    return (!execute || attrs & (1 << 28) == 0) && match (attrs >> 24) & 7 {
+                        1 => !unprivileged,
+                        2 => !unprivileged || !write,
+                        3 => true,
+                        5 => !unprivileged && !write,
+                        6 | 7 => !write,
+                        _ => false,
+                    };
                 }
-                return (!execute || attrs & (1 << 28) == 0) && match (attrs >> 24) & 7 {
-                    1 => !unprivileged,
-                    2 => !unprivileged || !write,
-                    3 => true,
-                    5 => !unprivileged && !write,
-                    6 | 7 => !write,
-                    _ => false,
-                };
             }
             !unprivileged && self.enabled & 4 != 0
                 && (!execute || address < 0x4000_0000 || (0x6000_0000..0xa000_0000).contains(&address))
@@ -192,6 +206,7 @@ impl Mpu {
             0xd90 => u32::from(self.count) << 8,
             0xd94 => self.enabled,
             0xd98 => u32::from(self.selected),
+            0xdc0 | 0xdc4 if self.pmsa_v8 => self.mair[((offset - 0xdc0) / 4) as usize],
             _ => self
                 .region(offset)
                 .map_or(0, |r| self.regions[r][usize::from(offset & 4 == 0)]),
@@ -203,13 +218,14 @@ impl Mpu {
             0xd90 => {}
             0xd94 => self.enabled = value & 7,
             0xd98 => self.selected = (value & 0xff) as u8,
+            0xdc0 | 0xdc4 if self.pmsa_v8 => self.mair[((offset - 0xdc0) / 4) as usize] = value,
             _ => {
-                if offset & 4 != 0 && value & 0x10 != 0 {
+                if !self.pmsa_v8 && offset & 4 != 0 && value & 0x10 != 0 {
                     self.selected = (value & 0xf) as u8;
                 }
                 if let Some(r) = self.region(offset) {
                     let index = usize::from(offset & 4 == 0);
-                    self.regions[r][index] = if index == 0 { value & !31 } else { value };
+                    self.regions[r][index] = if index == 0 && !self.pmsa_v8 { value & !31 } else { value };
                 }
             }
         }
@@ -266,7 +282,7 @@ impl Nvic {
         (CPACR, CPACR + 4),
         (BASE + 0xd24, BASE + 0xd30),
         (BASE + 0xd34, BASE + 0xd38),
-        (BASE + 0xd90, BASE + 0xdbc),
+        (BASE + 0xd90, BASE + 0xdc8),
         (BASE + 0xd78, BASE + 0xd88),
         (BASE + 0xf50, BASE + 0xf78),
         (BASE + 0xd10, SYSTEM_PRIORITY_END + 1),
@@ -312,6 +328,9 @@ impl Nvic {
             write_words(output, &[u64::from(mpu.count), u64::from(mpu.enabled), u64::from(mpu.selected)])?;
             for region in mpu.regions {
                 write_words(output, &region.map(u64::from))?;
+            }
+            if mpu.pmsa_v8 {
+                write_words(output, &mpu.mair.map(u64::from))?;
             }
         }
         if let Some(mpu) = &self.nrf_mpu {
@@ -373,6 +392,10 @@ impl Nvic {
                 let [base, limit] = read_words(input)?;
                 *region = [word(base)?, word(limit)?];
             }
+            if mpu.pmsa_v8 {
+                let [mair0, mair1] = read_words(input)?;
+                mpu.mair = [word(mair0)?, word(mair1)?];
+            }
         }
         if let Some(mpu) = &mut self.nrf_mpu {
             mpu.load_snapshot(input)?;
@@ -385,7 +408,7 @@ impl Nvic {
         let cpuid = self.cpuid;
         let has_fpu = self.fpccr.is_some();
         let has_nrf_mpu = self.nrf_mpu.is_some();
-        let mpu_count = self.mpu.as_ref().map(|mpu| mpu.count);
+        let mpu_config = self.mpu.as_ref().map(|mpu| (mpu.count, mpu.pmsa_v8));
         let trustzone = self.security.is_some();
         *self = Self::new(self.priority_mask, self.uart_irq);
         self.external_lines = external_lines;
@@ -399,8 +422,8 @@ impl Nvic {
         if has_nrf_mpu {
             self.enable_nrf_mpu();
         }
-        if let Some(count) = mpu_count {
-            self.configure_mpu(count);
+        if let Some((count, pmsa_v8)) = mpu_config {
+            self.configure_mpu_version(count, pmsa_v8);
         }
     }
 
@@ -623,7 +646,17 @@ impl Nvic {
     }
 
     pub fn configure_mpu(&mut self, count: u8) {
+        self.configure_mpu_version(count, false);
+    }
+
+    pub(crate) fn configure_pmsa_v8(&mut self) {
+        self.configure_mpu_version(8, true);
+    }
+
+    fn configure_mpu_version(&mut self, count: u8, pmsa_v8: bool) {
         self.mpu = Some(Mpu {
+            pmsa_v8,
+            mair: [0; 2],
             count,
             enabled: 0,
             selected: 0,
@@ -743,7 +776,7 @@ impl Nvic {
     }
 
     pub fn record_memory_stacking_fault(&mut self, stacking: bool) {
-        self.bus_fault_status |= 1 << if stacking { 4 } else { 3 }; // MSTKERR / MUNSTKERR
+        self.cfsr |= 1 << if stacking { 4 } else { 3 }; // MSTKERR / MUNSTKERR
     }
 
     pub fn record_stacking_fault(&mut self) {
@@ -882,7 +915,7 @@ impl Nvic {
                     return Some(self.demcr);
                 }
             }
-            if (0xd90..=0xdb8).contains(&offset) {
+            if ((0xd90..=0xdb8).contains(&offset) || matches!(offset, 0xdc0 | 0xdc4) && self.mpu.as_ref().is_some_and(|mpu| mpu.pmsa_v8)) {
                 return self.mpu.as_ref().map(|mpu| mpu.read(offset));
             }
             if offset == 0xd00 && self.has_fpu() {
@@ -1023,7 +1056,7 @@ impl Nvic {
             }
         }
         if width == 4
-            && (0xd90..=0xdb8).contains(&offset)
+            && ((0xd90..=0xdb8).contains(&offset) || matches!(offset, 0xdc0 | 0xdc4) && self.mpu.as_ref().is_some_and(|mpu| mpu.pmsa_v8))
             && let Some(mpu) = &mut self.mpu
         {
             mpu.write(offset, value);

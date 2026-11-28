@@ -2618,11 +2618,15 @@ fn load_platform(
             .configure_cortex_m_nvic(
                 priority.unwrap_or(if cortex_m4f { 0xe0 } else { 0xc0 }),
                 uart_irq,
-                cortex_m4f && stm32f4_rcc.is_none(),
+                cortex_m4f && !cortex_m33 && !armv81m && stm32f4_rcc.is_none(),
                 nvic.is_none_or(|controller| controller.registration.is_some()),
             )
             .map_err(|e| entry.error(&e))?;
-        if cortex_m7 || cortex_m4f && stm32f4_rcc.is_some() {
+        if cortex_m33 || armv81m {
+            let nvic = machine.bus.nvic.as_mut().unwrap();
+            nvic.enable_fpu();
+            nvic.configure_pmsa_v8();
+        } else if cortex_m7 || cortex_m4f && stm32f4_rcc.is_some() {
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.enable_fpu();
             nvic.configure_mpu(if cortex_m7 { 16 } else { 8 });
