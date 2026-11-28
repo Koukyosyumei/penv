@@ -1,6 +1,6 @@
 //! Monitor log history and tester capture on the emulation thread.
 use crate::machine::{Machine, Stop};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, io};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{self, Write}, path::Path};
 
 struct Capture {
     limit: usize,
@@ -54,6 +54,33 @@ pub(crate) fn enable_history() {
     HISTORY.with_borrow_mut(|history| *history = Some(History::default()));
 }
 
+pub(crate) fn open_file(path: &Path) -> Result<(), String> {
+    let result = (|| -> io::Result<fs::File> {
+        if path.try_exists()? {
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let name = path.file_name().and_then(|name| name.to_str())
+                .ok_or_else(|| io::Error::other("invalid log file name"))?;
+            let prefix = format!("{name}.");
+            let mut last = 0u64;
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                if let Some(index) = entry.file_name().to_str()
+                    .and_then(|name| name.strip_prefix(&prefix)?.parse::<u64>().ok())
+                {
+                    last = last.max(index);
+                }
+            }
+            let index = last.checked_add(1).ok_or_else(|| io::Error::other("log file sequence is exhausted"))?;
+            fs::rename(path, parent.join(format!("{prefix}{index}")))?;
+        }
+        fs::OpenOptions::new().write(true).create_new(true).open(path)
+    })();
+    let file = result.map_err(|error| format!("{}: {error}", path.display()))?;
+    LOG_FILE.with_borrow_mut(|current| *current = Some(file));
+    Ok(())
+}
+
 pub(crate) fn tail(count: i32) -> Vec<String> {
     HISTORY.with_borrow(|history| {
         history.as_ref().map_or_else(Vec::new, |history| {
@@ -91,6 +118,7 @@ fn history_entry(level: i8, message: &str) -> String {
 }
 
 thread_local! {
+    static LOG_FILE: RefCell<Option<fs::File>> = const { RefCell::new(None) };
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
 }
@@ -107,6 +135,14 @@ pub(crate) fn record(level: i8, message: &str) {
     let target_level = message.split_once(':').and_then(|(target, _)| {
         TARGET_LEVELS.with_borrow(|levels| levels.get(target).copied())
     });
+    let minimum_level = HISTORY.with_borrow(|history| history.as_ref().and_then(|history| history.minimum_level));
+    if level >= target_level.or(minimum_level).unwrap_or(1) {
+        LOG_FILE.with_borrow_mut(|file| {
+            if let Some(file) = file && writeln!(file, "{}", history_entry(level, message)).is_err() {
+                eprintln!("unable to write monitor log file");
+            }
+        });
+    }
     HISTORY.with_borrow_mut(|history| {
         if let Some(history) = history
             && level >= target_level.or(history.minimum_level).unwrap_or(1)

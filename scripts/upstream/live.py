@@ -448,6 +448,8 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                     if reply == "OK":
                         return value
                     return self.operation(command, assertion=True)
+                if re.match(r"(?:logFile|logF)\s", command):
+                    return self.operation(command)
                 if observes_state:
                     return self.operation(command, assertion=True)
                 if (re.match(r"(?:include|i|ExecuteScript|log|Save|Load|runMacro)(?:\s|$)", command)

@@ -1068,6 +1068,7 @@ enum Action {
     MonitorEcho(String, PathBuf),
     SaveMemory(SnapshotPath, bool),
     ClearMemory,
+    LogFile(PathBuf),
     LoadMemory(SnapshotPath),
     SetMachineCleared(bool),
     FindBytes(FindBytes),
@@ -2240,6 +2241,7 @@ fn run_commands<'a>(
                         .map_err(|error| error.to_string())
                 }
             }
+            Action::LogFile(path) => crate::monitor_log::open_file(path).map(|()| None),
             Action::ScriptLog(level, message) => {
                 crate::monitor_log::record(*level, message);
                 Ok(None)
@@ -4504,7 +4506,7 @@ fn emulation_started_reply(started: bool) -> &'static str {
 }
 
 fn is_console_action(action: &Action) -> bool {
-    matches!(action, Action::ReadLogLevels | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
+    matches!(action, Action::ReadLogLevels | Action::LogFile(..) | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
 }
 
 fn is_log_capture_setup(action: &Action) -> bool {
@@ -4538,6 +4540,7 @@ pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), St
     for command in &boot.runtime {
         match &command.action {
             Action::ReadLogLevels => {}
+            Action::LogFile(path) => crate::monitor_log::open_file(path)?,
             Action::ScriptLog(level, message) => crate::monitor_log::record(*level, message),
             Action::LogLevel(level) => crate::monitor_log::set_level(*level),
             Action::LastLog(count) => write_last_log(*count, output)?,
@@ -5803,6 +5806,12 @@ fn execute(
         ["cpu" | "sysbus.cpu", "PerformanceInMips", value] if boot.started || !boot.runtime.is_empty() => {
             let mips = resolve(value)?.parse().map_err(|_| "PerformanceInMips requires a positive integer")?;
             Some(Action::CpuMips(mips))
+        }
+        ["logFile" | "logF", value, flush @ ..] if flush.len() <= 1 => {
+            if let Some(value) = flush.first() {
+                parse_tester_bool(resolve(value)?)?;
+            }
+            Some(Action::LogFile(snapshot_path(value, monitor_origin(variables), variables)?))
         }
         ["log", value, level @ ..] if level.len() <= 1 => {
             let value = resolve(value)?;
