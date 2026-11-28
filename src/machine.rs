@@ -7597,6 +7597,25 @@ mem: Memory.MappedMemory @ sysbus 0x1000 {{ size: 0x40000 }}
     }
 
     #[test]
+    fn paused_secondary_hart_does_not_execute_or_stall_the_primary() {
+        let mut machine = Machine::new(32).unwrap();
+        machine.configure_harts(2);
+        for word in machine.bus.memory(RAM_BASE, 16).unwrap().chunks_exact_mut(4) {
+            word.copy_from_slice(&0x0000_0013u32.to_le_bytes());
+        }
+        machine.secondary[0].monitor_paused = true;
+        let mut output = std::io::sink();
+        assert_eq!(machine.run(4, &mut output).unwrap(), (Stop::Limit, 2));
+        assert_eq!(machine.primary.pc, RAM_BASE + 8);
+        assert_eq!(machine.secondary[0].pc, RAM_BASE);
+
+        machine.secondary[0].monitor_paused = false;
+        assert_eq!(machine.run(2, &mut output).unwrap(), (Stop::Limit, 2));
+        assert_eq!(machine.primary.pc, RAM_BASE + 12);
+        assert_eq!(machine.secondary[0].pc, RAM_BASE + 4);
+    }
+
+    #[test]
     fn schedules_harts_independently_against_shared_ram() {
         let mut machine = Machine::new(64).unwrap();
         let code = [
