@@ -6593,14 +6593,8 @@ impl Bus {
         }
     }
 
-    pub(crate) fn write_usart_char(&mut self, name: &str, value: u8) -> Result<(), String> {
-        let name = name.strip_prefix("sysbus.").unwrap_or(name);
-        let uart = self.stm32_uarts.iter_mut().find(|uart| uart.name == name)
-            .ok_or_else(|| format!("unknown STM32 UART {name:?}"))?;
-        if usart_clocked(self.h7_network_control.as_ref(), uart) {
-            uart.queue_input([value]);
-        }
-        Ok(())
+    pub(crate) fn write_uart_char(&mut self, name: &str, value: u8) -> Result<(), String> {
+        self.write_uart_input(name, std::iter::once(value), false)
     }
 
     pub fn write_stm32_uart_line(
@@ -8612,11 +8606,12 @@ impl Bus {
         {
             return Ok(uart.read(address));
         }
-        if N == 4 && address % 4 == 0
+        if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
             && let Some((uart, offset)) = self.cadence_uarts.iter_mut()
                 .find_map(|uart| uart.offset(address).map(|offset| (uart, offset)))
         {
-            return Ok(uart.registers.read_register(offset));
+            let value = uart.registers.read_register(offset & !3);
+            return Ok((value >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
         }
         if matches!(N, 1 | 2 | 4)
             && let Some(uart) = self.pl011_uarts.iter_mut().find(|uart| uart.contains(address))
@@ -9636,11 +9631,19 @@ impl Bus {
             }
             return Ok(());
         }
-        if width == 4 && address % 4 == 0
+        if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
             && let Some((index, device, offset)) = self.cadence_uarts.iter_mut().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, device, offset)))
         {
-            device.registers.write_register(offset, value);
+            let register = offset & !3;
+            let value = if width == 4 {
+                value
+            } else {
+                let shift = (offset & 3) * 8;
+                let mask = (u32::MAX >> (32 - width * 8)) << shift;
+                (device.registers.read_register(register) & !mask) | ((value << shift) & mask)
+            };
+            device.registers.write_register(register, value);
             let bytes: Vec<_> = std::iter::from_fn(|| device.registers.take_transmitted()).collect();
             if !bytes.is_empty() {
                 uart.write_all(&bytes).map_err(BusError::Output)?;

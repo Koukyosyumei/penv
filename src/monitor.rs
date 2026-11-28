@@ -1167,7 +1167,7 @@ enum Action {
     I2cAngularRateFeed(String, PathBuf),
     I2cAccelerationRead(String, usize),
     I2cSampleRate(String, u32),
-    UsartWriteChar(String, u8),
+    UartWriteChar(String, u8),
     BusFaultingProperty(String, String, String),
     AllowPrivates(bool),
     MachineReset(Vec<ResetHook>),
@@ -2460,8 +2460,8 @@ fn run_commands<'a>(
             }
             Action::BusFaultingProperty(target, property, value) =>
                 machine.bus.set_bus_faulting_property(target, property, value).map(|()| None),
-            Action::UsartWriteChar(target, value) =>
-                machine.bus.write_usart_char(target, *value).map(|()| None),
+            Action::UartWriteChar(target, value) =>
+                machine.bus.write_uart_char(target, *value).map(|()| None),
             Action::I2cSampleRate(target, rate) => {
                 if !session.allow_privates {
                     return Err("setting the sensor sample rate requires allowPrivates".into());
@@ -6517,7 +6517,7 @@ fn execute(
         [target, "WriteChar", value] => {
             let value = u8::try_from(crate::parse_address(resolve(value)?)?)
                 .map_err(|_| "expected a byte for WriteChar")?;
-            Some(Action::UsartWriteChar(resolve(target)?.into(), value))
+            Some(Action::UartWriteChar(resolve(target)?.into(), value))
         }
         ["addMemorySymbol", name, address, size] => {
             let name = unquote(resolve(name)?);
@@ -7294,7 +7294,7 @@ fn execute(
                         | Action::WaitForBytes(..)
                         | Action::WaitForTester(..)
                         | Action::WaitForTesterLines(..)
-                        | Action::UsartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
+                        | Action::UartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
                         | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::CameraImageSource(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
