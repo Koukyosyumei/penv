@@ -161,10 +161,22 @@ class CPU(Credential):
             message = message.format(*args)
         rpc('log ' + str(level) + ' ' + message.encode().hex())
 
+legacy_imports = {
+    'SimpleHTTPServer': 'http.server',
+    'SocketServer': 'socketserver',
+}
+
+def compatible_import(name, globals=None, locals=None, fromlist=(), level=0):
+    module = legacy_imports.get(name) if level == 0 else None
+    if module is not None:
+        return builtins.__import__(module, globals, locals, fromlist or ('__name__',))
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
 level = SimpleNamespace(Noisy=-1, Debug=0, Info=1, Warning=2, Error=3)
 cpu = CPU(sys.argv[2])
 scope = dict(machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
-             System=sys.modules['System'])
+             System=sys.modules['System'],
+             __builtins__=dict(vars(builtins), __import__=compatible_import))
 request = SimpleNamespace(Value=0)
 program = compile(sys.argv[1], '<CPU hook>', 'exec')
 print('ready', flush=True)

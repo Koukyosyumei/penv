@@ -1430,6 +1430,8 @@ impl Machine {
     pub(crate) fn set_elf32_entry(&mut self, entry: u32) {
         for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
             if hart.rv64.is_none() {
+                let name = hart.name.as_deref().unwrap_or("cpu");
+                crate::monitor_log::record(1, &format!("{name}: Setting PC value to 0x{entry:X}."));
                 hart.pc = hart.arm32.as_mut().map_or(entry, |cpu| cpu.image_entry(entry));
                 hart.pc_written = true;
             }
