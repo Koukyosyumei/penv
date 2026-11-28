@@ -127,6 +127,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 mapped = true;
             }
             "UART.PL011" => map_pl011(entry, controller, &mut machine.bus)?,
+            "UART.Cadence_UART" => map_cadence_uart(entry, controller, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, controller, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
                 map_gic(&mut machine, entry, &affinities)?
@@ -156,6 +157,47 @@ fn split_init(entry: &Entry) -> (&[(usize, String)], &[(usize, String)]) {
         .map_or((entry.body.as_slice(), &[]), |index| {
             (&entry.body[..index], &entry.body[index + 1..])
         })
+}
+
+fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut clear_on_read = false;
+    let mut capacity = 64;
+    let mut overflow = false;
+    let mut interrupt = None;
+    for (_, line) in &entry.body {
+        if let Some((source, destination)) = line.split_once("->") {
+            let (target, pin) = destination.trim().split_once('@')
+                .ok_or_else(|| entry.error("expected a Cadence UART interrupt destination"))?;
+            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target.trim())
+                || pin >= 988 || interrupt.replace(pin as usize).is_some()
+            {
+                return Err(entry.error("invalid Cadence UART GIC connection"));
+            }
+            continue;
+        }
+        let (key, value) = line.split_once(':').ok_or_else(|| entry.error("invalid Cadence UART property"))?;
+        let value = value.trim();
+        match key.trim() {
+            "clearInterruptStatusOnRead" => clear_on_read = super::boolean_value(value)
+                .ok_or_else(|| entry.error("invalid Cadence UART clear-on-read option"))?,
+            "EnableRxOverflow" => overflow = super::boolean_value(value)
+                .ok_or_else(|| entry.error("invalid Cadence UART receive overflow option"))?,
+            "fifoCapacity" => {
+                capacity = number(value).map_err(|error| entry.error(&error))? as usize;
+                if capacity == 0 {
+                    return Err(entry.error("Cadence UART FIFO capacity must be positive"));
+                }
+            }
+            "clockFrequency" if value.parse::<u64>().is_ok_and(|frequency| frequency > 0) => {}
+            _ => return Err(entry.error("unsupported Cadence UART property")),
+        }
+    }
+    let mut registers = crate::cadence_uart::CadenceUart::new(clear_on_read, capacity);
+    registers.enable_rx_overflow = overflow;
+    bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
+        name: entry.name.clone(), base: entry.address()?, gic_input: interrupt, registers,
+    }).map_err(|error| entry.error(&error))
 }
 
 fn map_timer(

@@ -212,6 +212,7 @@ enum TesterPort {
     Ns16550,
     MiV,
     Pl011(usize),
+    Cadence(usize),
     RenesasSci(usize),
     Samd5(usize),
 }
@@ -497,6 +498,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
@@ -1177,6 +1179,7 @@ impl Bus {
         self.guest_cpu_names.iter().map(String::as_str)
             .chain(self.traceable_memory.iter().map(|(name, ..)| name.as_str()))
             .chain(self.rv64_devices.uarts.iter().map(|uart| uart.name()))
+            .chain(self.cadence_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
             .chain(self.samd5_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_icu.iter().map(|icu| icu.name.as_str()))
@@ -3564,6 +3567,9 @@ impl Bus {
             || self.miv_uart.as_ref().is_some_and(|uart| {
                 overlaps_range(start, end, uart.base, crate::uart::MiVUart::SIZE as u32)
             })
+            || self.cadence_uarts.iter().any(|uart| {
+                overlaps_range(start, end, uart.base, crate::cadence_uart::MappedCadenceUart::SIZE)
+            })
             || self.pl011_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::pl011::Pl011::SIZE)
             })
@@ -3978,6 +3984,15 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn map_cadence_uart(&mut self, uart: crate::cadence_uart::MappedCadenceUart) -> Result<(), String> {
+        self.check_peripheral_range(uart.base, crate::cadence_uart::MappedCadenceUart::SIZE)?;
+        if self.cadence_uarts.iter().any(|mapped| mapped.name == uart.name) {
+            return Err("duplicate Cadence UART name".into());
+        }
+        self.cadence_uarts.push(uart);
+        Ok(())
+    }
+
     pub(crate) fn map_arm_gic(
         &mut self, gic: crate::arm_gic::Gic, windows: Vec<crate::arm_gic::Window>,
     ) -> Result<(), String> {
@@ -3999,6 +4014,11 @@ impl Bus {
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
         if let Some(gic) = &mut self.arm_gic {
+            for uart in &self.cadence_uarts {
+                if let Some(input) = uart.gic_input {
+                    gic.set_shared(input, uart.registers.irq());
+                }
+            }
             for uart in &self.pl011_uarts {
                 if let Some(crate::pl011::InterruptRoute::Gic(input)) = uart.irq {
                     gic.set_shared(usize::from(input), uart.interrupt());
@@ -6634,6 +6654,12 @@ impl Bus {
             self.renesas_ra_sci[index].queue_input(bytes);
             return Ok(());
         }
+        if let TesterPort::Cadence(index) = port {
+            for byte in bytes {
+                self.cadence_uarts[index].registers.write_char(byte);
+            }
+            return Ok(());
+        }
         if let TesterPort::Pl011(index) = port {
             self.pl011_uarts[index].queue_input(bytes);
             return Ok(());
@@ -6701,6 +6727,7 @@ impl Bus {
         self.uart.is_some()
             || self.miv_uart.is_some()
             || !self.pl011_uarts.is_empty()
+            || !self.cadence_uarts.is_empty()
             || !self.renesas_ra_sci.is_empty()
             || !self.samd5_uarts.is_empty()
             || self.ns16550.is_some()
@@ -6723,6 +6750,10 @@ impl Bus {
             uart.queue_input(bytes.into_iter());
         } else if let Some(uart) = self.renesas_ra_sci.get_mut(self.renesas_sci_input) {
             uart.queue_input(bytes.into_iter());
+        } else if let Some(uart) = self.cadence_uarts.first_mut() {
+            for byte in bytes {
+                uart.registers.write_char(byte);
+            }
         } else if let Some(uart) = self.pl011_uarts.first_mut() {
             uart.queue_input(bytes);
         } else if let Some(uart) = self.ns16550.as_mut() {
@@ -6792,6 +6823,8 @@ impl Bus {
             Ok(TesterPort::Samd5(index))
         } else if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::RenesasSci(index))
+        } else if let Some(index) = self.cadence_uarts.iter().position(|uart| uart.name == name) {
+            Ok(TesterPort::Cadence(index))
         } else if let Some(index) = self.pl011_uarts.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::Pl011(index))
         } else if let Some(index) = self.rv64_devices.uart_index(name) {
@@ -7483,7 +7516,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.arm_gic.is_some()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_gic.is_some()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8579,6 +8612,12 @@ impl Bus {
         {
             return Ok(uart.read(address));
         }
+        if N == 4 && address % 4 == 0
+            && let Some((uart, offset)) = self.cadence_uarts.iter_mut()
+                .find_map(|uart| uart.offset(address).map(|offset| (uart, offset)))
+        {
+            return Ok(uart.registers.read_register(offset));
+        }
         if matches!(N, 1 | 2 | 4)
             && let Some(uart) = self.pl011_uarts.iter_mut().find(|uart| uart.contains(address))
         {
@@ -9594,6 +9633,19 @@ impl Bus {
                 uart.write_all(&[byte]).map_err(BusError::Output)?;
                 let console = self.monitor_log_enabled(1);
                 self.observe_uart_output(TesterPort::MiV, &[byte], console);
+            }
+            return Ok(());
+        }
+        if width == 4 && address % 4 == 0
+            && let Some((index, device, offset)) = self.cadence_uarts.iter_mut().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, device, offset)))
+        {
+            device.registers.write_register(offset, value);
+            let bytes: Vec<_> = std::iter::from_fn(|| device.registers.take_transmitted()).collect();
+            if !bytes.is_empty() {
+                uart.write_all(&bytes).map_err(BusError::Output)?;
+                let console = self.monitor_log_enabled(1);
+                self.observe_uart_output(TesterPort::Cadence(index), &bytes, console);
             }
             return Ok(());
         }
