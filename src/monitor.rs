@@ -1106,6 +1106,7 @@ enum Action {
     RegisterPyDev(String, u32, u32, bool),
     RegisterPyDevFile(Asset, PathBuf, u32, u32, bool),
     SetCrashOnAbort(bool),
+    RzgSpiConnect(String, String, u32),
     AddBusWatchpoint(u64, usize, u8, String),
     RemoveBusWatchpoints(u64),
     PythonAddressHook(String, Option<u32>, String),
@@ -1770,6 +1771,8 @@ fn run_commands<'a>(
                     &mut session.variables, None)?;
                 Ok(None)
             }
+            Action::RzgSpiConnect(master, slave, chip_select) =>
+                machine.bus.connect_rzg_spi(master, slave, *chip_select).map(|()| None),
             Action::AddBusWatchpoint(address, width, access, source) => {
                 if !machine.has_aarch64_cpu() {
                     return Err("bus Python watchpoints require an AArch64 CPU".into());
@@ -1895,6 +1898,7 @@ fn run_commands<'a>(
                 } else {
                     access.apply(&mut machine.bus, &mut output)?;
                     machine.apply_zynq_power_actions()?;
+                    machine.apply_rzg_cpu_actions()?;
                 }
                 Ok(None)
             },
@@ -6559,6 +6563,9 @@ fn execute(
                 context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
             ))
         }
+        [master, "Register", slave, chip_select] if crate::parse_address(resolve(chip_select)?).is_ok() =>
+            Some(Action::RzgSpiConnect(resolve(master)?.to_owned(), resolve(slave)?.to_owned(),
+                crate::parse_address(resolve(chip_select)?)?)),
         ["sysbus", "AddWatchpointHook", address, width, access, source] => {
             let address = crate::parse_address64(resolve(address)?)?;
             let width = match resolve(width)? {
@@ -7870,7 +7877,7 @@ fn execute(
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                        | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                        | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..)

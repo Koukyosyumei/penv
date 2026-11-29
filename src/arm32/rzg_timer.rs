@@ -21,6 +21,7 @@ enum TimerState {
     General(GeneralTimer),
     Timestamp(Timestamp),
     Gpt(Gpt),
+    Watchdog(Watchdog),
 }
 
 impl Timer {
@@ -61,10 +62,45 @@ impl Timer {
         }
     }
 
+    pub(crate) fn watchdog(
+        name: String, windows: Vec<Window>, frequency: u32, routes: Vec<IrqRoute>, controller: String, id: u8,
+    ) -> Self {
+        Self {
+            name, windows,
+            routes: routes.into_iter().map(|route| (0, route)).collect(),
+            state: TimerState::Watchdog(Watchdog {
+                controller, id, frequency, period: 1 << 20, count: 0, tick: 0,
+                enabled: false, stopped: false, irq: false, reset_enabled: false, reset_generated: false, reset_requested: false,
+            }),
+        }
+    }
+
+    pub(crate) fn watchdog_ref(&self) -> Option<&Watchdog> {
+        match &self.state {
+            TimerState::Watchdog(device) => Some(device),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn watchdog_mut(&mut self) -> Option<&mut Watchdog> {
+        match &mut self.state {
+            TimerState::Watchdog(device) => Some(device),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn irq_level(&self) -> Option<bool> {
+        match &self.state {
+            TimerState::Watchdog(device) => Some(device.irq),
+            _ => None,
+        }
+    }
+
     pub(crate) fn size(&self) -> u32 {
         match &self.state {
             TimerState::General(_) => 0x24,
             TimerState::Timestamp(_) => 0x10000,
+            TimerState::Watchdog(_) => 0x400,
             TimerState::Gpt(timer) => (timer.channels.len() as u32) * 0x100,
         }
     }
@@ -83,6 +119,7 @@ impl Timer {
             TimerState::General(timer) => timer.enabled,
             TimerState::Timestamp(_) => false,
             TimerState::Gpt(timer) => timer.channels.iter().any(|channel| channel.enabled),
+            TimerState::Watchdog(timer) => timer.clocked(),
         }
     }
 
@@ -91,6 +128,10 @@ impl Timer {
             TimerState::General(timer) => u128::from(timer.advance(now)),
             TimerState::Timestamp(_) => 0,
             TimerState::Gpt(timer) => timer.advance(now),
+            TimerState::Watchdog(timer) => {
+                timer.advance(now);
+                0
+            }
         }
     }
 
@@ -99,6 +140,7 @@ impl Timer {
             TimerState::General(timer) => timer.read(offset),
             TimerState::Timestamp(timer) => timer.read(offset, now),
             TimerState::Gpt(timer) => timer.read(offset),
+            TimerState::Watchdog(timer) => timer.read(offset),
         }
     }
 
@@ -110,6 +152,10 @@ impl Timer {
                 0
             }
             TimerState::Gpt(timer) => timer.write(offset, value, now),
+            TimerState::Watchdog(timer) => {
+                timer.write(offset, value, now);
+                0
+            }
         }
     }
 }
@@ -180,6 +226,81 @@ impl GeneralTimer {
             _ => {}
         }
         false
+    }
+}
+
+pub(crate) struct Watchdog {
+    pub(crate) controller: String,
+    pub(crate) id: u8,
+    pub(crate) reset_enabled: bool,
+    pub(crate) reset_generated: bool,
+    pub(crate) reset_requested: bool,
+    pub(crate) stopped: bool,
+    frequency: u32,
+    period: u64,
+    count: u64,
+    tick: u128,
+    enabled: bool,
+    irq: bool,
+}
+
+impl Watchdog {
+    pub(crate) fn reset(&mut self) {
+        self.period = 1 << 20;
+        self.count = 0;
+        self.enabled = false;
+        self.stopped = false;
+        self.irq = false;
+        self.reset_enabled = false;
+        self.reset_requested = false;
+    }
+
+    fn clocked(&self) -> bool {
+        self.enabled && !self.stopped
+    }
+
+    pub(crate) fn force_stop(&mut self, stopped: bool, now: u128) {
+        self.advance(now);
+        self.stopped = stopped;
+    }
+
+    fn advance(&mut self, now: u128) {
+        let tick = ticks(now, self.frequency);
+        let elapsed = tick.saturating_sub(self.tick);
+        self.tick = tick;
+        if self.clocked() {
+            let counter = u128::from(self.count) + elapsed;
+            let overflows = counter / u128::from(self.period);
+            self.count = (counter % u128::from(self.period)) as u64;
+            if overflows != 0 {
+                if self.reset_enabled && (self.irq || overflows > 1) {
+                    self.reset_generated = true;
+                    self.reset_requested = true;
+                }
+                self.irq = true;
+            }
+        }
+    }
+
+    fn read(&self, offset: u32) -> u32 {
+        match offset {
+            0x00 => u32::from(self.enabled),
+            0x04 => ((self.period >> 20) as u32 - 1) << 20,
+            0x08 => self.count as u32,
+            0x0c => u32::from(self.irq),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u32, value: u32, now: u128) {
+        self.advance(now);
+        match offset {
+            0x00 => self.enabled = value & 1 != 0,
+            0x04 if !self.clocked() => self.period = (u64::from(value >> 20) + 1) << 20,
+            0x08 if !self.clocked() => self.count = u64::from(value),
+            0x0c if value & 1 != 0 => self.irq = false,
+            _ => {}
+        }
     }
 }
 

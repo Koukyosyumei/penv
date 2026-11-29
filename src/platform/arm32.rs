@@ -334,6 +334,39 @@ pub(super) fn construct(
                 let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
                 machine.bus.map_cadence_watchdog(crate::arm32::cadence_wdt::Watchdog::new(base, routes, u64::from(frequency)))?;
             }
+            "SPI.RenesasRZG_SPI" => {
+                let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                    .map(|registration| {
+                        let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                        Ok(crate::arm32::rzg_timer::Window { base, harts })
+                    }).collect::<Result<Vec<_>, String>>()?;
+                let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 3)?;
+                machine.bus.map_rzg_spi(crate::arm32::rzg_spi::Spi::new(entry.name.clone(), windows, routes))?;
+            }
+            "Miscellaneous.RenesasRZG_MHU" => {
+                let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                    .map(|registration| {
+                        let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                        Ok(crate::arm32::rzg_timer::Window { base, harts })
+                    }).collect::<Result<Vec<_>, String>>()?;
+                let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 28)?;
+                machine.bus.map_rzg_mhu(crate::arm32::rzg_mhu::Mhu::new(windows, routes))?;
+            }
+            "Timers.RenesasRZG_Watchdog" => {
+                map_rzg_watchdog(&mut machine, entry, entries, &cpu_controllers)?;
+            }
+            "Miscellaneous.RenesasRZG_CPG_SYSC" => {
+                let fields = keys_in(entry, &entry.body, &["cpu0", "cpu1", "cpu_m33"])?;
+                let cpu = |key| fields.iter().find_map(|&(name, value)| (name == key).then_some(value))
+                    .map(|name| machine.bus.scoped_cpu_index(name)).transpose();
+                let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                    .map(|registration| {
+                        let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                        Ok(crate::arm32::rzg_timer::Window { base, harts })
+                    }).collect::<Result<Vec<_>, String>>()?;
+                let device = crate::arm32::rzg_cpg::Cpg::new(entry.name.clone(), windows, cpu("cpu1")?, cpu("cpu_m33")?);
+                machine.bus.map_rzg_cpg(device)?;
+            }
             "SCI.RenesasRZG_SCIFA" => {
                 let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned()
                     .partition(|(_, line)| !line.contains("->"));
@@ -1213,6 +1246,52 @@ fn map_timer(
     Ok(())
 }
 
+fn map_rzg_watchdog(machine: &mut Machine, entry: &Entry, entries: &[Entry], controllers: &[Option<&str>]) -> Result<(), String> {
+    use crate::arm32::rzg_timer::{Timer, Window};
+    let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned()
+        .partition(|(_, line)| !line.contains("->"));
+    let fields = keys_in(entry, &properties, &["clockFrequency"])?;
+    let [("clockFrequency", frequency)] = fields.as_slice() else {
+        return Err(entry.error("RZ/G watchdog requires a clock frequency"));
+    };
+    let frequency = number(frequency)?;
+    if frequency == 0 {
+        return Err(entry.error("RZ/G watchdog frequency must be positive"));
+    }
+    let mut windows = Vec::new();
+    let mut controller = None;
+    for registration in super::scoped_nvic::registrations(entry)? {
+        if registration.starts_with("sysbus ") {
+            let (base, harts) = parse_arm_peripheral_point(machine, entry, registration)?;
+            windows.push(Window { base, harts });
+        } else {
+            let (name, id) = registration.split_once(' ').ok_or_else(|| entry.error("invalid watchdog controller registration"))?;
+            if controller.is_some() || !entries.iter().any(|other| other.name == name && other.model == "Miscellaneous.RenesasRZG_CPG_SYSC") {
+                return Err(entry.error("unknown or duplicate watchdog controller"));
+            }
+            let id = number(id.trim())?;
+            if id >= 3 { return Err(entry.error("invalid watchdog controller input")); }
+            controller = Some((name.to_owned(), id as u8));
+        }
+    }
+    let (controller, id) = controller.ok_or_else(|| entry.error("missing watchdog controller registration"))?;
+    let mut routes = Vec::new();
+    for (_, wire) in wires {
+        let connection = crate::repl_parser::irq_connection(&wire)?;
+        if connection.sources.as_deref().is_some_and(|sources| !matches!(sources, [crate::repl_parser::IrqEnd::Property("IRQ")])) {
+            return Err(entry.error("unknown watchdog interrupt output"));
+        }
+        for dest in connection.destinations {
+            let lines = rzg_timer_irq_numbers(entry, &dest.groups, 988)?;
+            if dest.local.is_some() || lines.len() != 1 {
+                return Err(entry.error("watchdog requires a single shared interrupt destination"));
+            }
+            routes.push(rzg_timer_irq_route(machine, entry, controllers, dest.name, lines[0])?);
+        }
+    }
+    machine.bus.map_rzg_timer(Timer::watchdog(entry.name.clone(), windows, frequency, routes, controller, id))
+}
+
 fn map_rzg_timer(machine: &mut Machine, entry: &Entry, controllers: &[Option<&str>]) -> Result<(), String> {
     use crate::arm32::rzg_timer::{Timer, Window};
     let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
@@ -1295,7 +1374,12 @@ fn rzg_timer_irq_numbers(
         let (start, end) = match *group {
             IrqEnd::Number(number) => (number, number),
             IrqEnd::Range(start, end) => (start, end),
-            IrqEnd::Property(_) => return Err(entry.error("expected a numbered GPT interrupt")),
+            IrqEnd::Property(name) if entry.model == "Miscellaneous.RenesasRZG_MHU" => {
+                let output = name.strip_prefix("SoftwareIRQ").and_then(|number| number.parse::<u32>().ok())
+                    .filter(|&line| line < 4).ok_or_else(|| entry.error("unknown MHU software interrupt"))?;
+                (24 + output, 24 + output)
+            }
+            IrqEnd::Property(_) => return Err(entry.error("expected a numbered timer interrupt")),
         };
         if start as usize >= limit || end as usize >= limit {
             return Err(entry.error("GPT interrupt is outside the controller range"));

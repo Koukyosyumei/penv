@@ -576,6 +576,10 @@ pub struct Bus {
     arm_global_timers: Vec<crate::arm32::global_timer::GlobalTimer>,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
     rzg_timers: Vec<crate::arm32::rzg_timer::Timer>,
+    rzg_cpgs: Vec<crate::arm32::rzg_cpg::Cpg>,
+    rzg_mhus: Vec<crate::arm32::rzg_mhu::Mhu>,
+    rzg_spis: Vec<crate::arm32::rzg_spi::Spi>,
+    pub(crate) rzg_cpu_actions: std::collections::VecDeque<crate::arm32::rzg_cpg::CpuAction>,
     rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -3812,6 +3816,15 @@ impl Bus {
             })
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.rzg_spis.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_spi::Spi::SIZE)
+            }))
+            || self.rzg_mhus.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_mhu::Mhu::SIZE)
+            }))
+            || self.rzg_cpgs.iter().any(|cpg| cpg.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_cpg::Cpg::SIZE)
+            }))
             || self.rzg_scifas.iter().any(|uart| uart.windows.iter().any(|window| {
                 overlaps_range(start, end, window.base, crate::arm32::rzg_scifa::Scifa::SIZE)
             }))
@@ -4684,6 +4697,118 @@ impl Bus {
         }
     }
 
+    pub(crate) fn map_rzg_spi(&mut self, device: crate::arm32::rzg_spi::Spi) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_spi::Spi::SIZE, window.harts)?;
+        }
+        self.rzg_spis.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn connect_rzg_spi(&mut self, master: &str, slave: &str, chip_select: u32) -> Result<(), String> {
+        let index = |name: &str| self.rzg_spis.iter().position(|spi| spi.name == name.trim_start_matches("sysbus."))
+            .ok_or_else(|| format!("unknown RZ/G SPI peripheral {name:?}"));
+        let master = index(master)?;
+        let slave = index(slave)?;
+        if master == slave || chip_select != 0 || self.rzg_spis[master].slave.is_some_and(|prior| prior != slave) {
+            return Err("invalid RZ/G SPI slave registration".into());
+        }
+        self.rzg_spis[master].slave = Some(slave);
+        Ok(())
+    }
+
+    fn refresh_rzg_spi_irq(&mut self, index: usize) {
+        let signals = self.rzg_spis[index].irqs();
+        for i in 0..self.rzg_spis[index].routes.len() {
+            let (signal, route) = self.rzg_spis[index].routes[i];
+            self.route_rzg_interrupt(route, signals & (1 << signal) != 0);
+        }
+    }
+
+    pub(crate) fn map_rzg_mhu(&mut self, device: crate::arm32::rzg_mhu::Mhu) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_mhu::Mhu::SIZE, window.harts)?;
+        }
+        self.rzg_mhus.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_rzg_cpg(&mut self, device: crate::arm32::rzg_cpg::Cpg) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_cpg::Cpg::SIZE, window.harts)?;
+        }
+        self.rzg_cpgs.push(device);
+        Ok(())
+    }
+
+    fn read_rzg_cpg(&mut self, index: usize, offset: u32) -> u32 {
+        let cpg = &mut self.rzg_cpgs[index];
+        let watchdogs = self.rzg_timers.iter().filter_map(|timer| timer.watchdog_ref())
+            .filter(|watchdog| watchdog.controller == cpg.name);
+        match offset {
+            0xb10 => watchdogs.fold(0, |value, wdt| value | (u32::from(wdt.reset_generated) << wdt.id)),
+            0xb14 => watchdogs.fold(0x88, |value, wdt| value | (u32::from(wdt.reset_enabled) << wdt.id)),
+            0x10220 | 0x10230 | 0x10240 => {
+                let id = (offset - 0x10220) / 16;
+                0x10000 | u32::from(watchdogs.into_iter().any(|wdt| u32::from(wdt.id) == id && wdt.stopped))
+            }
+            _ => cpg.read(offset),
+        }
+    }
+
+    fn write_rzg_cpg(&mut self, index: usize, offset: u32, value: u32) {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        let cpg = &mut self.rzg_cpgs[index];
+        let watchdogs = self.rzg_timers.iter_mut().filter_map(|timer| timer.watchdog_mut())
+            .filter(|watchdog| watchdog.controller == cpg.name);
+        match offset {
+            0xb10 => {
+                cpg.watchdog_reset_clear |= (value >> 16) & 7;
+                for wdt in watchdogs.filter(|wdt| value & cpg.watchdog_reset_clear & (1 << wdt.id) != 0) {
+                    wdt.reset_generated = false;
+                }
+            }
+            0xb14 => {
+                for wdt in watchdogs {
+                    wdt.reset_enabled = value & (1 << wdt.id) != 0;
+                }
+            }
+            0x10220 | 0x10230 | 0x10240 => {
+                let id = (offset - 0x10220) / 16;
+                for wdt in watchdogs.filter(|wdt| u32::from(wdt.id) == id) {
+                    wdt.force_stop(value & 1 != 0, now);
+                }
+            }
+            _ => {
+                if let Some(action) = cpg.write(offset, value) {
+                    self.rzg_cpu_actions.push_back(action);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_rzg_watchdog_reset(&mut self) -> bool {
+        let reset = self.rzg_timers.iter_mut().filter_map(|timer| timer.watchdog_mut())
+            .fold(false, |reset, wdt| std::mem::take(&mut wdt.reset_requested) || reset);
+        if reset {
+            for index in 0..self.rzg_timers.len() {
+                if let Some(wdt) = self.rzg_timers[index].watchdog_mut() {
+                    wdt.reset();
+                    self.refresh_rzg_timer_irq(index);
+                }
+            }
+        }
+        reset
+    }
+
+    fn refresh_rzg_timer_irq(&mut self, index: usize) {
+        let Some(high) = self.rzg_timers[index].irq_level() else { return };
+        for i in 0..self.rzg_timers[index].routes.len() {
+            let (_, route) = self.rzg_timers[index].routes[i];
+            self.route_rzg_interrupt(route, high);
+        }
+    }
+
     pub(crate) fn map_rzg_scifa(&mut self, uart: crate::arm32::rzg_scifa::Scifa) -> Result<(), String> {
         for window in &uart.windows {
             self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_scifa::Scifa::SIZE, window.harts)?;
@@ -4737,7 +4862,11 @@ impl Bus {
         }
         let now = self.monitor_time_ns(self.uart_clock_step);
         for index in 0..self.rzg_timers.len() {
+            let old_irq = self.rzg_timers[index].irq_level();
             let signals = self.rzg_timers[index].advance(now);
+            if self.rzg_timers[index].irq_level() != old_irq {
+                self.refresh_rzg_timer_irq(index);
+            }
             if signals != 0 {
                 self.pulse_rzg_timer(index, signals);
             }
@@ -8835,7 +8964,7 @@ impl Bus {
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -10014,6 +10143,23 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if let Some((index, offset)) = self.rzg_spis.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let value = self.rzg_spis[index].read(offset, N);
+            self.refresh_rzg_spi_irq(index);
+            return Ok(value);
+        }
+        if N == 4 && let Some((device, offset)) = self.rzg_mhus.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && let Some((index, offset)) = self.rzg_cpgs.iter().enumerate().find_map(|(index, dev)| {
+            dev.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            return Ok(self.read_rzg_cpg(index, offset));
+        }
         if let Some((index, offset)) = self.rzg_scifas.iter().enumerate().find_map(|(index, uart)| {
             uart.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
@@ -11230,6 +11376,38 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if let Some((index, offset)) = self.rzg_spis.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            if let Some((slave, bytes, count)) = self.rzg_spis[index].write(offset, width, value) {
+                for &byte in &bytes[4 - count..] {
+                    let response = self.rzg_spis[slave].exchange(byte);
+                    self.rzg_spis[index].receive(response);
+                }
+                self.refresh_rzg_spi_irq(slave);
+            }
+            self.refresh_rzg_spi_irq(index);
+            return Ok(());
+        }
+        if width == 4 && let Some((index, offset)) = self.rzg_mhus.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            if let Some((signal, high)) = self.rzg_mhus[index].write(offset, value) {
+                for i in 0..self.rzg_mhus[index].routes.len() {
+                    let (output, route) = self.rzg_mhus[index].routes[i];
+                    if output == signal {
+                        self.route_rzg_interrupt(route, high);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if width == 4 && let Some((index, offset)) = self.rzg_cpgs.iter().enumerate().find_map(|(index, dev)| {
+            dev.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            self.write_rzg_cpg(index, offset, value);
+            return Ok(());
+        }
         if let Some((index, offset)) = self.rzg_scifas.iter().enumerate().find_map(|(index, uart)| {
             uart.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
@@ -11459,6 +11637,7 @@ impl Bus {
             let value = if width == 4 { value }
                 else { (timer.read(aligned, now) & !(0xff << shift)) | ((value & 0xff) << shift) };
             let signals = timer.write(aligned, value, now);
+            self.refresh_rzg_timer_irq(index);
             if signals != 0 {
                 self.pulse_rzg_timer(index, signals);
             }

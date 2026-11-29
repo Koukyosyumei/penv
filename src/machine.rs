@@ -720,6 +720,31 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn apply_rzg_cpu_actions(&mut self) -> Result<(), String> {
+        use crate::arm32::rzg_cpg::CpuAction;
+        while let Some(action) = self.bus.rzg_cpu_actions.pop_front() {
+            match action {
+                CpuAction::HaltA55(slot) => self.hart_mut(slot).monitor_halted = true,
+                CpuAction::StartA55(slot, pc) => {
+                    let cpu = self.hart_mut(slot);
+                    cpu.arm64.as_mut().ok_or("RZ/G core is not an AArch64 CPU")?.pc = pc;
+                    cpu.pc_written = true;
+                    cpu.monitor_halted = false;
+                    self.halted &= !(1 << slot);
+                }
+                CpuAction::StartM33(slot, vectors) => {
+                    let hart = if slot == 0 { &mut self.primary } else { &mut self.secondary[slot - 1] };
+                    hart.thumb.as_mut().ok_or("RZ/G core is not a Cortex-M CPU")?.set_vector_base(vectors);
+                    hart.reset_cortex_m(&mut self.bus)?;
+                    hart.monitor_halted = false;
+                    hart.monitor_paused = false;
+                    self.halted &= !(1 << slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_bus_hook_cpu_updates(&mut self) {
         use crate::cpu_python_hook::CpuUpdate;
         while let Some(update) = self.bus.bus_hook_cpu_updates.pop_front() {
@@ -4026,6 +4051,10 @@ impl Machine {
             let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             self.apply_zynq_power_actions()?;
             self.apply_bus_hook_cpu_updates();
+            self.apply_rzg_cpu_actions()?;
+            if self.bus.take_rzg_watchdog_reset() {
+                return Ok((Stop::Reset, retired));
+            }
             if std::mem::take(&mut self.bus.cadence_watchdog_reset_requested) {
                 crate::monitor_log::record(1, "Cadence_WDT: Watchdog timed out. Resetting...");
                 return Ok((Stop::Reset, retired));
