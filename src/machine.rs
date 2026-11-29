@@ -790,6 +790,10 @@ impl Machine {
         let now = self.monitor_elapsed_ns();
         let hart = self.named_hart(cpu)?;
         let slot = hart.slot;
+        if let Some(cpu) = &mut hart.arm64 {
+            return cpu.timer.as_mut().and_then(|timer| timer.access_named(register, now, value))
+                .ok_or_else(|| format!("unknown AArch64 system register {register:?}"));
+        }
         let processor = hart.arm32.as_mut().ok_or("system register requires an AArch32 CPU")?;
         let canonical = register.to_ascii_lowercase();
         if canonical == "cntvct" {

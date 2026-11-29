@@ -103,6 +103,40 @@ impl Timer {
         }
         Some(None)
     }
+
+    pub(crate) fn access_named(
+        &mut self,
+        name: &str,
+        now: u128,
+        value: Option<u64>,
+    ) -> Option<Option<u64>> {
+        let name = name.to_ascii_lowercase();
+        let key = match name.as_str() {
+            "cntfrq_el0" => 0xd53be000,
+            "cntpct_el0" => 0xd53be020,
+            "cntvct_el0" => 0xd53be040,
+            "cntvoff_el2" => 0xd53ce060,
+            name => {
+                let (channel, register) = name.split_once('_')?;
+                let (register, level) = register.split_once('_')?;
+                let base = match (channel, level) {
+                    ("cntp", "el0") => 0xd53be200,
+                    ("cntv", "el0") => 0xd53be300,
+                    ("cnthp", "el2") => 0xd53ce200,
+                    ("cntps", "el1") => 0xd53fe200,
+                    ("cnthv", "el2") => 0xd53ce300,
+                    _ => return None,
+                };
+                base + match register {
+                    "tval" => 0,
+                    "ctl" => 0x20,
+                    "cval" => 0x40,
+                    _ => return None,
+                }
+            }
+        };
+        self.access(key, now, value)
+    }
 }
 
 fn timer_due(count: u64, compare: u64) -> bool {
