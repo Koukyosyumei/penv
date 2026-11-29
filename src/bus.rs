@@ -4408,6 +4408,13 @@ impl Bus {
             .attach_echo(address)
     }
 
+    pub(crate) fn attach_cadence_max30208(&mut self, controller: &str, address: u16, temperature: i32) -> Result<(), String> {
+        let controller = controller.strip_prefix("sysbus.").unwrap_or(controller);
+        self.cadence_i2cs.iter_mut().find(|device| device.name == controller)
+            .ok_or_else(|| format!("unknown Cadence I2C controller {controller:?}"))?
+            .attach_max30208(address, temperature)
+    }
+
     fn refresh_cadence_i2c_irq(&mut self, index: usize) {
         let level = self.cadence_i2cs[index].irq();
         for route in 0..self.cadence_i2cs[index].routes.len() {
@@ -9403,6 +9410,8 @@ impl Bus {
             && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.cadence_i2cs[index].set_time(now);
             let value = self.cadence_i2cs[index].read(offset & !3);
             self.refresh_cadence_i2c_irq(index);
             let shift = (offset & 3) * 8;
@@ -10503,6 +10512,8 @@ impl Bus {
             && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.cadence_i2cs[index].set_time(now);
             self.cadence_i2cs[index].write(offset & !3, value << ((offset & 3) * 8));
             self.refresh_cadence_i2c_irq(index);
             return Ok(());

@@ -1,3 +1,4 @@
+use super::max30208::Max30208;
 use std::collections::{BTreeMap, VecDeque};
 
 const FIFO_CAPACITY: usize = 16;
@@ -9,7 +10,8 @@ pub(crate) struct CadenceI2c {
     pub(crate) base: u32,
     pub(crate) aperture: u32,
     pub(crate) routes: Vec<(usize, usize)>,
-    devices: BTreeMap<u16, EchoDevice>,
+    devices: BTreeMap<u16, Device>,
+    now: u128,
     control: u32,
     address: u16,
     direction: Option<bool>,
@@ -28,6 +30,7 @@ impl CadenceI2c {
             aperture,
             routes,
             devices: BTreeMap::new(),
+            now: 0,
             control: 0,
             address: 0,
             direction: None,
@@ -40,13 +43,25 @@ impl CadenceI2c {
     }
 
     pub(crate) fn attach_echo(&mut self, address: u16) -> Result<(), String> {
+        self.attach(address, Device::Echo(EchoDevice::default()))
+    }
+
+    pub(crate) fn attach_max30208(&mut self, address: u16, temperature: i32) -> Result<(), String> {
+        self.attach(address, Device::Temperature(Max30208::new(temperature)))
+    }
+
+    fn attach(&mut self, address: u16, device: Device) -> Result<(), String> {
         use std::collections::btree_map::Entry;
         if let Entry::Vacant(slot) = self.devices.entry(address) {
-            slot.insert(EchoDevice::default());
+            slot.insert(device);
             Ok(())
         } else {
             Err(format!("I2C address {address:#x} is already in use"))
         }
+    }
+
+    pub(crate) fn set_time(&mut self, now: u128) {
+        self.now = now;
     }
 
     pub(crate) fn offset(&self, address: u32) -> Option<u32> {
@@ -139,7 +154,7 @@ impl CadenceI2c {
             if read {
                 self.rx.truncate(FIFO_CAPACITY);
                 let count = usize::from(self.size).min(255 - self.rx.len());
-                self.rx.extend((0..count).map(|_| device.read()));
+                self.rx.extend((0..count).map(|_| device.read(self.now)));
                 self.size = self.rx.len() as u8;
                 self.signal_rx();
             } else {
@@ -174,7 +189,7 @@ impl CadenceI2c {
         if self.direction == Some(false) {
             let target = self.target_address();
             if let Some(device) = self.devices.get_mut(&target) {
-                device.write(&self.tx);
+                device.write(&self.tx, self.now);
             }
             self.tx.clear();
         }
@@ -185,8 +200,36 @@ impl CadenceI2c {
         if self.direction.take().is_some() {
             let target = self.target_address();
             if let Some(device) = self.devices.get_mut(&target) {
-                device.access = None;
+                device.finish();
             }
+        }
+    }
+}
+
+enum Device {
+    Echo(EchoDevice),
+    Temperature(Max30208),
+}
+
+impl Device {
+    fn read(&mut self, now: u128) -> u8 {
+        match self {
+            Self::Echo(device) => device.read(),
+            Self::Temperature(device) => device.read(now),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8], now: u128) {
+        match self {
+            Self::Echo(device) => device.write(bytes),
+            Self::Temperature(device) => device.write(bytes, now),
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            Self::Echo(device) => device.access = None,
+            Self::Temperature(device) => device.finish(),
         }
     }
 }

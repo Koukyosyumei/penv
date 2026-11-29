@@ -188,7 +188,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
-            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
+            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -269,10 +269,16 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         }
     }
     for entry in entries.iter().filter(|entry| entry.model == "Mocks.EchoI2CDevice") {
-        let (controller, address) = cadence_i2c_echo_registration(
+        let (controller, address) = cadence_i2c_device_registration(
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
         ).map_err(|error| entry.error(&error))?;
         machine.bus.attach_cadence_i2c_echo(controller, address)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Sensors.MAX30208") {
+        let (controller, address) = cadence_i2c_device_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        ).map_err(|error| entry.error(&error))?;
+        machine.bus.attach_cadence_max30208(controller, address, 0)?;
     }
     for entry in entries.iter().filter(|entry| entry.model == "Network.EthernetPhysicalLayer") {
         attach_gem_phy(entry, &mut machine.bus)?;
@@ -351,7 +357,7 @@ fn map_cadence_uart(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate
     }).map_err(|error| entry.error(&error))
 }
 
-pub(crate) fn cadence_i2c_echo_registration(registration: &str, body_empty: bool) -> Result<(&str, u16), String> {
+pub(crate) fn cadence_i2c_device_registration(registration: &str, body_empty: bool) -> Result<(&str, u16), String> {
     let fields: Vec<_> = registration.split_ascii_whitespace().collect();
     if let [controller, address] = fields.as_slice() && body_empty {
         let address = number(address)?;
@@ -359,7 +365,7 @@ pub(crate) fn cadence_i2c_echo_registration(registration: &str, body_empty: bool
             return Ok((controller, address as u16));
         }
     }
-    Err("expected I2C echo device registered at a target address".into())
+    Err("expected an I2C child registered at a target address".into())
 }
 
 fn map_cadence_gem(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {

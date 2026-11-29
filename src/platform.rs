@@ -4,7 +4,7 @@ use crate::repl_syntax::{quoted_string, unquoted_delimiters, without_comment};
 mod stm32f0;
 mod scoped_nvic;
 mod arm32;
-pub(crate) use arm32::cadence_i2c_echo_registration;
+pub(crate) use arm32::cadence_i2c_device_registration;
 mod riscv32;
 pub(crate) use riscv32::{configure_rv32_cpu, parse_rv32_cpu};
 
