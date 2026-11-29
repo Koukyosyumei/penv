@@ -8292,7 +8292,7 @@ greet "hello world"
         assert_eq!(inspect(machine, "machine LoadPlatformDescription @.").0, "REJECTED");
         assert_eq!(inspect(machine, r#"machine LoadPlatformDescription ".""#).0, "REJECTED");
         assert_eq!(platform_path(r#""relative board.repl""#, Path::new("script/boot.resc"),
-            Path::new("root"), &HashMap::new()).unwrap(), Path::new("relative board.repl"));
+            Path::new("root"), &HashMap::new()).unwrap(), Path::new("root/relative board.repl"));
         let missing = format!("@/tmp/penv-missing-snapshot-{}.save", std::process::id());
         assert_eq!(inspect(machine, &format!("Load {missing}")).0, "REJECTED");
         let no_directory = format!("@/tmp/penv-missing-snapshot-directory-{}/state.save", std::process::id());

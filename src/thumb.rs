@@ -1822,6 +1822,9 @@ impl Thumb {
                 .map_err(InstructionError::from)
                 .and_then(|inst| self.step_fetched(inst, pc, r, bus, output))
         };
+        if std::mem::take(&mut self.branch_exception) == BranchException::ReturnFault {
+            return Ok(ThumbStep::ExceptionReturnFault);
+        }
         match result {
             Ok(true) => {
                 self.retired_instructions = self.retired_instructions.wrapping_add(1);
