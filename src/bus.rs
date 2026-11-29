@@ -551,6 +551,7 @@ pub struct Bus {
     pub(crate) arm_rtc_epoch: u32,
     arm_gems: Vec<crate::rv64_gem::Gem>,
     pub(crate) zynq_power_actions: VecDeque<crate::arm32::zynqmp_ipi::PowerAction>,
+    zynq_qspis: Vec<crate::arm32::zynqmp_qspi::Qspi>,
     zynq_rtcs: Vec<crate::arm32::zynqmp_rtc::Rtc>,
     zynq_ipis: Vec<crate::arm32::zynqmp_ipi::Ipi>,
     xilinx_gpios: Vec<crate::arm32::xilinx_gpio::XilinxGpio>,
@@ -3722,6 +3723,9 @@ impl Bus {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
+            || self.zynq_qspis.iter().any(|qspi| {
+                overlaps_range(start, end, qspi.base, crate::arm32::zynqmp_qspi::Qspi::SIZE)
+            })
             || self.zynq_rtcs.iter().any(|rtc| {
                 overlaps_range(start, end, rtc.base, crate::arm32::zynqmp_rtc::Rtc::SIZE)
             })
@@ -4290,6 +4294,31 @@ impl Bus {
 
     fn arm_rtc_seconds(&self) -> u32 {
         self.arm_rtc_epoch.wrapping_add((self.monitor_time_ns(self.uart_clock_step) / 1_000_000_000) as u32)
+    }
+
+    pub(crate) fn map_zynq_qspi(&mut self, qspi: crate::arm32::zynqmp_qspi::Qspi) -> Result<(), String> {
+        self.check_peripheral_range(qspi.base, crate::arm32::zynqmp_qspi::Qspi::SIZE)?;
+        self.zynq_qspis.push(qspi);
+        Ok(())
+    }
+
+    fn access_zynq_qspi(&mut self, address: u32, value: Option<u32>) -> Option<u32> {
+        let (index, offset) = self.zynq_qspis.iter().enumerate()
+            .find_map(|(index, qspi)| qspi.offset(address).map(|offset| (index, offset)))?;
+        let mut qspi = self.zynq_qspis.remove(index);
+        let reply = if let Some(value) = value {
+            qspi.write(offset, value, self);
+            0
+        } else {
+            qspi.read(offset, self)
+        };
+        for &(slot, pin) in &qspi.routes {
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, qspi.irq());
+            }
+        }
+        self.zynq_qspis.insert(index, qspi);
+        Some(reply)
     }
 
     pub(crate) fn map_zynq_rtc(&mut self, mut rtc: crate::arm32::zynqmp_rtc::Rtc) -> Result<(), String> {
@@ -8143,7 +8172,7 @@ impl Bus {
     fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
-            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty()
+            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9395,6 +9424,11 @@ impl Bus {
             return Ok(ipi.read(offset));
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some(value) = self.access_zynq_qspi(address, None)
+        {
+            return Ok(value);
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((gpio, offset)) = self.xilinx_gpios.iter()
                 .find_map(|gpio| gpio.offset(address).map(|offset| (gpio, offset)))
         {
@@ -10477,6 +10511,11 @@ impl Bus {
             let now = self.monitor_time_ns(self.uart_clock_step);
             self.zynq_rtcs[index].write(offset, value, now);
             self.refresh_zynq_rtc_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && self.access_zynq_qspi(address, Some(value)).is_some()
+        {
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

@@ -611,7 +611,7 @@ fn load_platform(
     }
     apply_repl_overrides(&mut entries)?;
     if arm32::matches(&entries) {
-        return arm32::construct(&entries, require_ram);
+        return arm32::construct(&entries, require_ram, root.unwrap_or(Path::new(".")), assets);
     }
     if entries.iter().any(|entry| entry.model == "CPU.RiscV64") {
         return crate::rv64_platform::load(

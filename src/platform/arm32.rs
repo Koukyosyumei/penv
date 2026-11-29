@@ -36,7 +36,9 @@ fn cluster_path(entries: &[Entry], entry: &Entry) -> Result<Option<String>, Stri
     Err(entry.error("CPU or cluster must be registered"))
 }
 
-pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine, String> {
+pub(super) fn construct(
+    entries: &[Entry], require_ram: bool, root: &std::path::Path, assets: Option<&std::path::Path>,
+) -> Result<Machine, String> {
     let mut machine = Machine::without_default_ram();
     let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry)).collect();
     if cpus.len() > crate::machine::MAX_HARTS {
@@ -187,6 +189,8 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     let mut mapped = false;
     for entry in entries {
         match entry.model.as_str() {
+            "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
+
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
             "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
@@ -250,6 +254,32 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 pmu.pmu = Some(registers);
             }
             "Miscellaneous.ZynqMP_IPI" => map_zynq_ipi(entry, entries, &cpus, &cpu_controllers, &mut machine.bus)?,
+            "SPI.ZynqMP_GQSPI" => {
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_zynq_qspi(crate::arm32::zynqmp_qspi::Qspi::new(
+                    entry.name.clone(), entry.address()?, routes,
+                )).map_err(|error| entry.error(&error))?;
+            }
+            "Python.PythonPeripheral" => {
+                let fields = super::keys(entry, &["size", "script"])?;
+                let size = fields.iter().find(|(key, _)| *key == "size").map(|&(_, value)| number(value))
+                    .transpose()?.ok_or_else(|| entry.error("missing Python peripheral size"))?;
+                let source = fields.iter().find(|(key, _)| *key == "script").and_then(|&(_, value)| {
+                    super::multiline_value(value).or_else(|| {
+                        value.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+                    })
+                }).ok_or_else(|| entry.error("expected a quoted Python peripheral script"))?;
+                if let Some(value) = source.trim().strip_prefix("request.Value = ")
+                    && let Ok(value) = number(value.trim())
+                {
+                    let (base, _) = super::sysbus_range(entry, size)?;
+                    let device = crate::constant_mmio::ConstantMmio::doubleword(base, size, value)?;
+                    machine.bus.map_constant_mmio(device)?;
+                } else {
+                    let (base, _) = super::sysbus_range(entry, size)?;
+                    machine.bus.map_pydev(&source, base, size, false)?;
+                }
+            }
             "GPIOPort.XilinxGPIOPS" => map_xilinx_gpio(entry, &cpu_controllers, &mut machine.bus)?,
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,

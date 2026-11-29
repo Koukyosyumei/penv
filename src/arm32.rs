@@ -11,6 +11,7 @@ pub(crate) mod scu;
 pub(crate) mod zynqmp_dma;
 pub(crate) mod zynqmp_ipi;
 pub(crate) mod zynqmp_rtc;
+pub(crate) mod zynqmp_qspi;
 pub(crate) mod xilinx_gpio;
 mod snapshot;
 
