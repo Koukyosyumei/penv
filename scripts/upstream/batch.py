@@ -89,6 +89,27 @@ def assess(test, endpoint):
                 measurements=endpoint.measurements[:])
 
 
+def gdb_observations(node, record):
+    server = next((call.get("monitor", {}) for call in record.get("remote_calls", [])
+                   if call.get("status") == "ok" and call.get("monitor", {}).get("reply") == "OK"
+                   and call.get("monitor", {}).get("operation", "").startswith("machine StartGdbServer ")), None)
+    if server is None:
+        return []
+    commands = []
+    connected = False
+    for keyword in node.iter("kw"):
+        if (keyword.get("library") != "gdb_library"
+                or keyword.get("name", "").lower() != "command gdb"
+                or keyword.find("status").get("status") != "PASS"):
+            continue
+        argument = keyword.findtext("arg", default="")
+        if argument.startswith("target remote "):
+            connected = True
+        elif connected:
+            commands.append(dict(operation=argument, engine="gdb", evidence=record["evidence"]))
+    return commands
+
+
 class SuiteListener:
     ROBOT_LISTENER_API_VERSION = 3
 
@@ -265,6 +286,13 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
                         if monitor.is_file() else [],
                     )
                 record = records[name]
+                if (path.startswith("tests/unit-tests/gdb/") and record["robot_status"] == "PASS"
+                        and record["category"] == "no_measurement"):
+                    observations = gdb_observations(node, record)
+                    if observations:
+                        record.update(status="pass", category="passed",
+                                      reason="Robot verified GDB commands against the penv server",
+                                      measurements=observations)
                 if (record["status"] == "not_run" and record["robot_status"] == "PASS"
                         and record.get("measurements") and verifies_expected_monitor_errors(node, record.get("remote_calls", []))):
                     record.update(status="pass", category="passed",

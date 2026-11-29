@@ -304,7 +304,12 @@ impl Client {
                     return Some(self.stop_reply(slot, harts));
                 }
                 match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
-                    Ok((crate::machine::Stop::Limit, count)) => progressed |= count != 0,
+                    Ok((crate::machine::Stop::Limit, count)) => {
+                        progressed |= count != 0;
+                        if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
+                            return Some(self.stop_reply(slot, harts));
+                        }
+                    }
                     Ok(_) => return Some(self.stop_reply(slot, harts)),
                     Err(_) => return Some("E01".into()),
                 }
