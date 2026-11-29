@@ -505,6 +505,9 @@ pub struct Bus {
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
+    arm_gic_slots: Vec<usize>,
+    arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
+    arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
     miv_gpios: Vec<crate::miv::Gpio>,
     miv_timers: Vec<crate::miv::Timer>,
@@ -3580,7 +3583,9 @@ impl Bus {
             || self.pl011_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::pl011::Pl011::SIZE)
             })
-            || self.arm_gic_windows.iter().any(|window| overlaps_range(start, end, window.base, window.size))
+            || self.arm_gic_windows.iter()
+                .chain(self.arm_extra_gics.iter().flat_map(|(_, windows, _)| windows))
+                .any(|window| overlaps_range(start, end, window.base, window.size))
             || self.litex_uart.as_ref().is_some_and(|uart| {
                 uart.bases
                     .iter()
@@ -4000,11 +4005,11 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn map_arm_gic(
-        &mut self, gic: crate::arm_gic::Gic, windows: Vec<crate::arm_gic::Window>,
+    pub(crate) fn map_arm_gic_for_cpus(
+        &mut self, gic: crate::arm_gic::Gic, windows: Vec<crate::arm_gic::Window>, slots: Vec<usize>,
     ) -> Result<(), String> {
-        if self.arm_gic.is_some() || windows.is_empty() {
-            return Err("ARM GIC requires a unique instance with bus windows".into());
+        if slots.is_empty() || windows.is_empty() || slots.iter().any(|&slot| self.arm_gic_for_cpu(slot).is_some()) {
+            return Err("ARM GIC requires distinct CPUs and bus windows".into());
         }
         for (index, window) in windows.iter().enumerate() {
             self.check_peripheral_range(window.base, window.size)?;
@@ -4014,9 +4019,47 @@ impl Bus {
                 return Err("invalid or overlapping ARM GIC windows".into());
             }
         }
-        self.arm_gic = Some(gic);
-        self.arm_gic_windows = windows;
+        if self.arm_gic.is_none() {
+            self.arm_gic = Some(gic);
+            self.arm_gic_windows = windows;
+            self.arm_gic_slots = slots;
+        } else {
+            self.arm_extra_gics.push((gic, windows, slots));
+        }
         Ok(())
+    }
+
+    pub(crate) fn arm_gic_for_cpu(&self, slot: usize) -> Option<(&crate::arm_gic::Gic, usize)> {
+        if let Some(index) = self.arm_gic_slots.iter().position(|&cpu| cpu == slot) {
+            return self.arm_gic.as_ref().map(|gic| (gic, index));
+        }
+        self.arm_extra_gics.iter().find_map(|(gic, _, slots)| {
+            slots.iter().position(|&cpu| cpu == slot).map(|index| (gic, index))
+        })
+    }
+
+    pub(crate) fn arm_gic_for_cpu_mut(&mut self, slot: usize) -> Option<(&mut crate::arm_gic::Gic, usize)> {
+        if let Some(index) = self.arm_gic_slots.iter().position(|&cpu| cpu == slot) {
+            return self.arm_gic.as_mut().map(|gic| (gic, index));
+        }
+        self.arm_extra_gics.iter_mut().find_map(|(gic, _, slots)| {
+            slots.iter().position(|&cpu| cpu == slot).map(|index| (gic, index))
+        })
+    }
+
+    fn arm_gic_mmio(&mut self, address: u32) -> Option<(&mut crate::arm_gic::Gic, usize, crate::arm_gic::WindowKind, u32)> {
+        let slot = self.guest_access.map(|(slot, _)| slot);
+        let primary = self.arm_gic.as_mut().into_iter()
+            .map(|gic| (gic, self.arm_gic_windows.as_slice(), self.arm_gic_slots.as_slice()));
+        primary.chain(self.arm_extra_gics.iter_mut().map(|(gic, windows, slots)| {
+            (gic, windows.as_slice(), slots.as_slice())
+        })).find_map(|(gic, windows, slots)| {
+            let (kind, offset) = windows.iter().find_map(|window| {
+                window.offset(address).map(|offset| (window.kind, offset))
+            })?;
+            let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
+            Some((gic, cpu, kind, offset))
+        })
     }
 
     pub(crate) fn map_arm_private_timer(
@@ -4037,22 +4080,34 @@ impl Bus {
         self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
     }
 
+    pub(crate) fn assign_uart_gic(&mut self, base: u32, cpu: usize) {
+        self.arm_uart_gic_cpu.insert(base, cpu);
+    }
+
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
         let now = if self.arm_private_timers.is_empty() { 0 } else {
             self.monitor_time_ns(self.uart_clock_step)
         };
-        if let Some(gic) = &mut self.arm_gic {
+        let controllers = self.arm_gic.iter_mut().map(|gic| (gic, &self.arm_gic_slots))
+            .chain(self.arm_extra_gics.iter_mut().map(|(gic, _, slots)| (gic, &*slots)));
+        for (index, (gic, slots)) in controllers.enumerate() {
             for timer in &mut self.arm_private_timers {
-                timer.advance(now);
-                gic.set_private(timer.slot, timer.interrupt, timer.irq());
+                if let Some(local) = slots.iter().position(|&slot| slot == timer.slot) {
+                    timer.advance(now);
+                    gic.set_private(local, timer.interrupt, timer.irq());
+                }
             }
+            let owns_uart = |base| self.arm_uart_gic_cpu.get(&base)
+                .map_or(index == 0, |slot| slots.contains(slot));
             for uart in &self.cadence_uarts {
-                if let Some(input) = uart.gic_input {
+                if let Some(input) = uart.gic_input.filter(|_| owns_uart(uart.base)) {
                     gic.set_shared(input, uart.registers.irq());
                 }
             }
             for uart in &self.pl011_uarts {
-                if let Some(crate::pl011::InterruptRoute::Gic(input)) = uart.irq {
+                if let Some(crate::pl011::InterruptRoute::Gic(input)) = uart.irq
+                    && owns_uart(uart.base)
+                {
                     gic.set_shared(usize::from(input), uart.interrupt());
                 }
             }
@@ -7542,7 +7597,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_gic.is_some()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8712,11 +8767,8 @@ impl Bus {
             }
         }
         if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
-            && let Some((kind, offset)) = self.arm_gic_windows.iter()
-                .find_map(|window| window.offset(address).map(|offset| (window.kind, offset)))
-            && let Some(gic) = &mut self.arm_gic
+            && let Some((gic, cpu, kind, offset)) = self.arm_gic_mmio(address)
         {
-            let cpu = self.guest_access.map_or(0, |(slot, _)| slot);
             let value = gic.read_window(cpu, kind, offset & !3);
             return Ok((value >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
         }
@@ -9770,11 +9822,8 @@ impl Bus {
             return Ok(());
         }
         if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
-            && let Some((kind, offset)) = self.arm_gic_windows.iter()
-                .find_map(|window| window.offset(address).map(|offset| (window.kind, offset)))
-            && let Some(gic) = &mut self.arm_gic
+            && let Some((gic, cpu, kind, offset)) = self.arm_gic_mmio(address)
         {
-            let cpu = self.guest_access.map_or(0, |(slot, _)| slot);
             let aligned = offset & !3;
             if width == 4 {
                 gic.write_window(cpu, kind, aligned, value);

@@ -802,7 +802,7 @@ impl Machine {
         if canonical == "icc_bpr0" || canonical == "icc_bpr1" {
             let key = if canonical == "icc_bpr0" { 0x000c_0068 } else { 0x000c_006c };
             let value = value.map(u32::try_from).transpose().map_err(|_| "system register value exceeds 32 bits")?;
-            return self.bus.arm_gic.as_mut().and_then(|gic| gic.access_aarch32(slot, key, value))
+            return self.bus.arm_gic_for_cpu_mut(slot).and_then(|(gic, local)| gic.access_aarch32(local, key, value))
                 .map(|value| value.map(u64::from)).ok_or_else(|| format!("invalid access to {register:?}"));
         }
         let key = match canonical.as_str() {

@@ -47,6 +47,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         .iter()
         .find(|entry| entry.model == "IRQControllers.ARM_GenericInterruptController");
     let mut affinities = Vec::new();
+    let mut cpu_controllers = Vec::new();
     let mut tcm = Vec::new();
     for (hart, entry) in cpus.iter().enumerate() {
         let cluster = cluster_path(entries, entry)?;
@@ -63,6 +64,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 "genericInterruptController",
             ],
         )?;
+        let mut cpu_controller = controller.map(|entry| entry.name.as_str());
         let mut affinity = hart as u32;
         let mut regions = 16;
         let mut hypervisor_regions = 16;
@@ -76,18 +78,22 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                     hypervisor_regions =
                         number(value).map_err(|error| entry.error(&error))? as usize
                 }
-                "genericInterruptController"
-                    if !controller.is_some_and(|gic| gic.name == value) =>
-                {
-                    return Err(entry.error("unknown ARM interrupt controller"));
+                "genericInterruptController" => {
+                    if !entries.iter().any(|entry| entry.name == value
+                        && entry.model == "IRQControllers.ARM_GenericInterruptController")
+                    {
+                        return Err(entry.error("unknown ARM interrupt controller"));
+                    }
+                    cpu_controller = Some(value);
                 }
                 _ => {}
             }
         }
-        if affinities.contains(&affinity) {
+        if affinities.iter().zip(&cpu_controllers).any(|(&existing, &owner)| existing == affinity && owner == cpu_controller) {
             return Err(entry.error("duplicate ARM CPU affinity"));
         }
         affinities.push(affinity);
+        cpu_controllers.push(cpu_controller);
         let model = fields
             .iter()
             .find(|(key, _)| *key == "cpuType")
@@ -144,25 +150,46 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         }
         machine.bus.guest_cpu_names.push(entry.name.clone());
     }
+    for entry in entries.iter().filter(|entry| entry.model == "CPU.Cluster") {
+        let parent = cluster_path(entries, entry)?;
+        let path = parent.map_or_else(|| entry.name.clone(), |parent| format!("{parent}.{}", entry.name));
+        machine.monitor_cpu_clusters.push(path);
+    }
     let mut mapped = false;
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
-            "CPU.Cluster" => {
-                let parent = cluster_path(entries, entry)?;
-                let path = parent.map_or_else(|| entry.name.clone(), |parent| format!("{parent}.{}", entry.name));
-                machine.monitor_cpu_clusters.push(path);
-            }
+            "CPU.Cluster" => {}
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
                 map_memory(&mut machine, entry, &mut tcm)?;
                 mapped = true;
             }
-            "UART.PL011" => map_pl011(entry, controller, &mut machine.bus)?,
-            "UART.Cadence_UART" => map_cadence_uart(entry, controller, &mut machine.bus)?,
-            "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, controller, &affinities)?,
-            "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, controller, &affinities)?,
+            "UART.PL011" | "UART.Cadence_UART" => {
+                let target = entry.body.iter().find_map(|(_, line)| {
+                    let (_, destination) = line.split_once("->")?;
+                    destination.split_once('@').map(|(target, _)| target.trim())
+                });
+                let uart_controller = target.and_then(|name| entries.iter().find(|entry| {
+                    entry.name == name && entry.model == "IRQControllers.ARM_GenericInterruptController"
+                }));
+                if entry.model == "UART.PL011" {
+                    map_pl011(entry, uart_controller, &mut machine.bus)?;
+                } else {
+                    map_cadence_uart(entry, uart_controller, &mut machine.bus)?;
+                }
+                if let Some(controller) = uart_controller {
+                    let slot = cpu_controllers.iter().position(|&name| name == Some(controller.name.as_str()))
+                        .ok_or_else(|| entry.error("UART interrupt controller has no CPU"))?;
+                    machine.bus.assign_uart_gic(entry.address()?, slot);
+                }
+            }
+            "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
+            "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
-                map_gic(&mut machine, entry, &affinities)?
+                let slots = cpu_controllers.iter().enumerate()
+                    .filter_map(|(slot, &owner)| (owner == Some(entry.name.as_str())).then_some(slot))
+                    .collect();
+                map_gic(&mut machine, entry, &affinities, slots)?
             }
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
@@ -233,7 +260,7 @@ fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::
 }
 
 fn map_private_timer(
-    machine: &mut Machine, entry: &Entry, controller: Option<&Entry>, affinities: &[u32],
+    machine: &mut Machine, entry: &Entry, controllers: &[Option<&str>], affinities: &[u32],
 ) -> Result<(), String> {
     let registrations = entry.registration_list().ok_or_else(|| entry.error("ARM private timer requires a CPU-scoped registration"))?;
     let [registration] = registrations.as_slice() else {
@@ -262,7 +289,7 @@ fn map_private_timer(
             let (target, affinity) = target.trim().split_once('#').ok_or_else(|| entry.error("expected a CPU affinity for the ARM private timer"))?;
             let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
             let affinity = number(affinity.trim()).map_err(|error| entry.error(&error))?;
-            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target)
+            if !matches!(source.trim(), "" | "IRQ") || controllers[slot] != Some(target)
                 || affinities.get(slot) != Some(&affinity) || !(16..32).contains(&pin)
                 || interrupt.replace(pin as usize).is_some()
             {
@@ -285,7 +312,7 @@ fn map_private_timer(
 fn map_timer(
     machine: &mut Machine,
     entry: &Entry,
-    controller: Option<&Entry>,
+    controllers: &[Option<&str>],
     affinities: &[u32],
 ) -> Result<(), String> {
     let parent = entry
@@ -316,7 +343,7 @@ fn map_timer(
                 .ok_or_else(|| entry.error("timer interrupt requires a CPU affinity"))?;
             let affinity = number(affinity.trim()).map_err(|error| entry.error(&error))?;
             let input = number(input.trim()).map_err(|error| entry.error(&error))?;
-            if !controller.is_some_and(|controller| controller.name == name.trim())
+            if controllers[slot] != Some(name.trim())
                 || affinities.get(slot) != Some(&affinity)
                 || !(16..32).contains(&input)
                 || interrupts[channel].replace(input as usize).is_some()
@@ -355,7 +382,7 @@ fn map_timer(
     Ok(())
 }
 
-fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(), String> {
+fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<usize>) -> Result<(), String> {
     let mut version = Version::V3;
     let mut shared = 960;
     let properties: Vec<_> = entry
@@ -400,6 +427,9 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(
             .bus
             .scoped_cpu_index(cpu.trim())
             .map_err(|error| entry.error(&error))?;
+        if !slots.contains(&slot) {
+            return Err(entry.error("interrupt output connects to a CPU assigned to another GIC"));
+        }
         let affinity = affinities[slot];
         let first = affinity * 4;
         if source.trim() != format!("[{first}-{}]", first + 1) || input.trim() != "[0-1]" {
@@ -449,18 +479,20 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(
         windows.push(Window {
             base,
             size: 0x2_0000,
-            kind: WindowKind::Redistributor(cpu),
+            kind: WindowKind::Redistributor(slots.iter().position(|&slot| slot == cpu)
+                .ok_or_else(|| entry.error("redistributor CPU is assigned to another GIC"))?),
         });
     }
-    for slot in 0..affinities.len() {
+    for &slot in &slots {
         if let Some(cpu) = machine.hart_mut(slot).arm32.as_mut() {
             cpu.set_gic_system_registers(version == Version::V3);
         }
     }
-    let gic = Gic::new(version, shared, affinities).map_err(|error| entry.error(&error))?;
+    let local_affinities: Vec<_> = slots.iter().map(|&slot| affinities[slot]).collect();
+    let gic = Gic::new(version, shared, &local_affinities).map_err(|error| entry.error(&error))?;
     machine
         .bus
-        .map_arm_gic(gic, windows)
+        .map_arm_gic_for_cpus(gic, windows, slots)
         .map_err(|error| entry.error(&error))
 }
 
@@ -493,7 +525,7 @@ fn map_memory(
             .and_then(|fields| fields.strip_suffix('}'))
         {
             let mut address = None;
-            let mut hart = None;
+            let mut scope = None;
             for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
                 match key {
                     "address" if address.is_none() => {
@@ -501,34 +533,45 @@ fn map_memory(
                             crate::parse_address64(value).map_err(|error| entry.error(&error))?,
                         )
                     }
-                    "cpu" if hart.is_none() => {
-                        hart = Some(
-                            machine
-                                .bus
-                                .scoped_cpu_index(value)
-                                .map_err(|error| entry.error(&error))?,
-                        )
+                    "cpu" if scope.is_none() => {
+                        let slot = machine.bus.scoped_cpu_index(value).map_err(|error| entry.error(&error))?;
+                        scope = Some((1 << slot, false));
+                    }
+                    "cluster" if scope.is_none() => {
+                        let members = machine.monitor_cluster_members(value).map_err(|error| entry.error(&error))?;
+                        let mut mask = 0;
+                        for member in members {
+                            let slot = machine.bus.scoped_cpu_index(&member).map_err(|error| entry.error(&error))?;
+                            mask |= 1 << slot;
+                        }
+                        if mask == 0 {
+                            return Err(entry.error("memory cluster has no CPU"));
+                        }
+                        scope = Some((mask, true));
                     }
                     _ => return Err(entry.error("invalid ARMv7 bus registration field")),
                 }
             }
+            let (mask, cluster) = scope.unwrap_or((0, false));
             windows.push((
                 address.ok_or_else(|| entry.error("missing address"))?,
-                hart.map_or(0, |hart| 1 << hart),
+                mask,
+                cluster,
             ));
         } else {
             windows.push((
                 crate::parse_address64(point).map_err(|error| entry.error(&error))?,
                 0,
+                false,
             ));
         }
     }
     if windows.is_empty() || size == 0 {
         return Err(entry.error("empty ARMv7 memory registration"));
     }
-    let primary = windows.iter().position(|(_, mask)| *mask == 0);
+    let primary = windows.iter().position(|(_, mask, _)| *mask == 0);
     let backing = if let Some(index) = primary {
-        let (base, _) = windows.remove(index);
+        let (base, _, _) = windows.remove(index);
         if let (Ok(address), Ok(length)) = (u32::try_from(base), u32::try_from(size)) {
             machine
                 .bus
@@ -552,14 +595,14 @@ fn map_memory(
             .map_err(|error| entry.error(&error))?;
         machine.bus.fill_arm_memory(backing, &bytes);
     }
-    for (address, mask) in windows {
+    for (address, mask, cluster) in windows {
         machine
             .bus
-            .map_alias64(backing, address, size, 0, mask, false)
+            .map_alias64(backing, address, size, 0, mask, cluster)
             .map_err(|error| entry.error(&error))?;
         if let Some(request) = tcm
             .iter()
-            .position(|(slot, memory, _)| *memory == entry.name && mask == 1 << slot)
+            .position(|(slot, memory, _)| !cluster && *memory == entry.name && mask == 1 << slot)
         {
             let (slot, _, index) = tcm.remove(request);
             machine

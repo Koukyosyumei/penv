@@ -41,6 +41,23 @@ mod tests {
     use crate::arm_gic::{Gic, Version, Window, WindowKind};
 
     #[test]
+    fn gic_distributors_and_local_cpu_indices_are_independent() {
+        let mut bus = Bus::default();
+        for (base, slot) in [(0x1000, 0), (0x3000, 3)] {
+            bus.map_arm_gic_for_cpus(
+                Gic::new(Version::V2, 32, &[0]).unwrap(),
+                vec![Window { base, size: 0x1000, kind: WindowKind::Distributor }],
+                vec![slot],
+            ).unwrap();
+        }
+        assert_eq!(bus.arm_gic_for_cpu(3).unwrap().1, 0);
+        assert!(bus.arm_gic_for_cpu(1).is_none());
+        bus.write(0x3000, 4, 1, &mut std::io::sink()).unwrap();
+        assert_eq!(bus.read::<4>(0x3000).unwrap(), 1);
+        assert_eq!(bus.read::<4>(0x1000).unwrap(), 0);
+    }
+
+    #[test]
     fn arm_guest_irq_mask_cannot_block_an_irq_routed_to_hyp() {
         let mut cpu = Cpu::new(Profile::RealTimeV8);
         let mut bus = Bus::default();
@@ -295,7 +312,7 @@ mod tests {
         let mut output = Vec::new();
         let mut registers = [0; 32];
         let mut pc = 0;
-        bus.map_arm_gic(
+        bus.map_arm_gic_for_cpus(
             Gic::new(Version::V2, 32, &[0]).unwrap(),
             vec![
                 Window {
@@ -309,6 +326,7 @@ mod tests {
                     kind: WindowKind::CpuInterface,
                 },
             ],
+            vec![0],
         )
         .unwrap();
         for (address, value) in [
@@ -632,8 +650,8 @@ impl Cpu {
         if !self.is_v8r() || self.cpsr & 31 == 0x1a {
             return (false, false);
         }
-        let (gic_irq, gic_fiq) = bus.arm_gic.as_ref()
-            .map_or((false, false), |gic| gic.virtual_cpu_inputs(slot));
+        let (gic_irq, gic_fiq) = bus.arm_gic_for_cpu(slot)
+            .map_or((false, false), |(gic, cpu)| gic.virtual_cpu_inputs(cpu));
         (software_irq || gic_irq && self.hcr & (1 << 4) != 0,
             software_fiq || gic_fiq && self.hcr & (1 << 3) != 0)
     }
@@ -644,7 +662,7 @@ impl Cpu {
             || self.sleep == Sleep::Event && bus.arm_events & (1 << slot) != 0
             || self.interrupt_inputs.into_iter().any(|asserted| asserted)
             || self.virtual_interrupt_inputs(bus, slot) != (false, false)
-            || bus.arm_gic.as_ref().is_some_and(|gic| gic.cpu_inputs(slot) != (false, false))
+            || bus.arm_gic_for_cpu(slot).is_some_and(|(gic, cpu)| gic.cpu_inputs(cpu) != (false, false))
         {
             return 0;
         }
@@ -1746,7 +1764,7 @@ impl Cpu {
                         .flatten()
                 })
                 .or_else(|| {
-                    let gic = bus.arm_gic.as_mut()?;
+                    let (gic, slot) = bus.arm_gic_for_cpu_mut(slot)?;
                     let value = write.then_some(registers[rd]);
                     if self.is_v8r() && self.cpsr & 31 != 0x1a
                         && let Some(reply) = gic.access_virtual_aarch32(
@@ -1797,11 +1815,11 @@ impl Cpu {
             .timer
             .as_ref()
             .map(|_| bus.monitor_time_ns(bus.uart_clock_step));
-        if let (Some(timer), Some(now), Some(gic)) = (&self.timer, timer_now, &mut bus.arm_gic) {
+        if let (Some(timer), Some(now), Some((gic, local))) = (&self.timer, timer_now, bus.arm_gic_for_cpu_mut(slot)) {
             for (index, channel) in timer.channels.iter().enumerate() {
                 if let Some(interrupt) = channel.interrupt {
                     gic.set_private(
-                        slot,
+                        local,
                         interrupt,
                         channel.control == 1 && channel.expired(timer.count(now, index)),
                     );
@@ -1809,9 +1827,8 @@ impl Cpu {
             }
         }
         let (gic_irq, gic_fiq) = bus
-            .arm_gic
-            .as_ref()
-            .map_or((false, false), |gic| gic.cpu_inputs(slot));
+            .arm_gic_for_cpu(slot)
+            .map_or((false, false), |(gic, local)| gic.cpu_inputs(local));
         let (virtual_irq, virtual_fiq) = self.virtual_interrupt_inputs(bus, slot);
         let fiq = self.interrupt_inputs[1] || gic_fiq;
         let irq = self.interrupt_inputs[0] || gic_irq;
@@ -2263,9 +2280,8 @@ impl Cpu {
                     let value = u64::from(registers[rd]) | (u64::from(registers[rn]) << 32);
                     if !valid
                         || !bus
-                            .arm_gic
-                            .as_mut()
-                            .is_some_and(|gic| gic.send_aarch32_sgi(slot, operation, value))
+                            .arm_gic_for_cpu_mut(slot)
+                            .is_some_and(|(gic, local)| gic.send_aarch32_sgi(local, operation, value))
                     {
                         next = self.undefined(next, registers);
                     }
