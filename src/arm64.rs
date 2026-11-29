@@ -614,6 +614,9 @@ impl Cpu {
                     return Err(self.unsupported(word));
                 }
             }
+            word if word & 0xbf20_0000 == 0x0c00_0000 => {
+                self.vector_structure(bus, slot, word)?;
+            }
             word if word & 0x3f00_0000 == 0x1c00_0000 && word >> 30 != 3 => {
                 let offset = sign_extend((word >> 5) & 0x7ffff, 19) << 2;
                 let address = self.pc.wrapping_add_signed(offset);
@@ -1116,6 +1119,68 @@ impl Cpu {
         } else {
             let value = self.vector[target as usize].to_le_bytes();
             self.store_ram(bus, slot, address, &value[..width])?;
+        }
+        Ok(())
+    }
+
+    fn vector_structure(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
+        let (repetitions, structures) = match (word >> 12) & 15 {
+            0 => (1, 4),
+            2 => (4, 1),
+            4 => (1, 3),
+            6 => (3, 1),
+            7 => (1, 1),
+            8 => (1, 2),
+            10 => (2, 1),
+            _ => return Err(self.unsupported(word)),
+        };
+        let load = word & (1 << 22) != 0;
+        let post_index = word & (1 << 23) != 0;
+        let first = word as usize & 31;
+        let base = (word >> 5) & 31;
+        let index = (word >> 16) & 31;
+        let width = if word & (1 << 30) != 0 { 16 } else { 8 };
+        let element = 1 << ((word >> 10) & 3);
+        if !post_index && index != 0 || structures > 1 && element == width {
+            return Err(self.unsupported(word));
+        }
+        let address = self.read(base, true);
+        let mut bytes = [0; 64];
+        let data = &mut bytes[..width * repetitions * structures];
+        if load {
+            self.load_ram(bus, slot, address, data)?;
+        }
+        let mut lanes = [[0; 16]; 4];
+        for (register, packed) in lanes[..repetitions * structures].iter_mut().enumerate() {
+            if !load {
+                *packed = self.vector[(first + register) & 31].to_le_bytes();
+            }
+        }
+        let mut offset = 0;
+        for group in lanes[..repetitions * structures].chunks_exact_mut(structures) {
+            for lane in (0..width).step_by(element) {
+                for register in &mut *group {
+                    let register = &mut register[lane..lane + element];
+                    let memory = &mut data[offset..offset + element];
+                    if load {
+                        register.copy_from_slice(memory);
+                    } else {
+                        memory.copy_from_slice(register);
+                    }
+                    offset += element;
+                }
+            }
+        }
+        if load {
+            for (register, value) in lanes[..repetitions * structures].iter().enumerate() {
+                self.vector[(first + register) & 31] = u128::from_le_bytes(*value);
+            }
+        } else {
+            self.store_ram(bus, slot, address, data)?;
+        }
+        if post_index {
+            let increment = if index == 31 { data.len() as u64 } else { self.read(index, false) };
+            self.write(base, address.wrapping_add(increment), true, true);
         }
         Ok(())
     }
