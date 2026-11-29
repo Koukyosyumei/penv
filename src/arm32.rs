@@ -2133,7 +2133,7 @@ impl Cpu {
             self.thumb.arm_branch_taken = false;
             let hypervisor = self.cpsr & 31 == 0x1a;
             let control = if hypervisor { self.hsctlr } else { self.sctlr };
-            self.thumb.arm_unaligned_context = (control & 2 == 0).then_some((slot, hypervisor));
+            self.thumb.arm_memory_context = Some((slot, hypervisor, control & 2 == 0));
             let address = *pc;
             bus.arm_v7_thumb_mpu = self.pmsa_v7.take().map(|mpu| (mpu, self.cpsr & 31 == 0x10, self.sctlr));
             let result = self.thumb.step(pc, registers, bus, output);

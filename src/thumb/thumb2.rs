@@ -186,17 +186,17 @@ impl Thumb {
             0xe8d0..=0xe8df if low & 0xffe0 == 0xf000 && !matches!(rm, 13 | 15) && rn != 13 => {
                 let base = if rn == 15 { *next } else { r[rn] };
                 let offset = if low & 0x10 == 0 {
-                    bus.thumb_read::<1>(base.wrapping_add(r[rm]))?
+                    self.data_read::<1>(bus, base.wrapping_add(r[rm]))?
                 } else {
-                    bus.thumb_read::<2>(base.wrapping_add(r[rm].wrapping_mul(2)))?
+                    self.data_read::<2>(bus, base.wrapping_add(r[rm].wrapping_mul(2)))?
                 };
                 *next = next.wrapping_add(offset * 2);
             }
             0xe8d0..=0xe8de if matches!(low & 0xfff, 0xf4f | 0xf5f) && !matches!(rt, 13 | 15) => {
                 r[rt] = if low & 0x10 == 0 {
-                    bus.thumb_load_exclusive::<1>(r[rn])?
+                    self.load_exclusive::<1>(bus, r[rn])?
                 } else {
-                    bus.thumb_load_exclusive::<2>(r[rn])?
+                    self.load_exclusive::<2>(bus, r[rn])?
                 };
             }
             0xe8c0..=0xe8ce
@@ -207,20 +207,20 @@ impl Thumb {
                     && rm != rt =>
             {
                 r[rm] = if low & 0x10 == 0 {
-                    bus.thumb_store_exclusive::<1>(r[rn], r[rt], output)?
+                    self.store_exclusive::<1>(bus, r[rn], r[rt], output)?
                 } else {
-                    bus.thumb_store_exclusive::<2>(r[rn], r[rt], output)?
+                    self.store_exclusive::<2>(bus, r[rn], r[rt], output)?
                 };
             }
             0xe850..=0xe85e if low & 0xf00 == 0xf00 && !matches!(rt, 13 | 15) => {
                 let address = r[rn].wrapping_add((low & 0xff) * 4);
-                r[rt] = bus.thumb_load_exclusive::<4>(address)?;
+                r[rt] = self.load_exclusive::<4>(bus, address)?;
             }
             0xe840..=0xe84e
                 if !matches!(rt, 13 | 15) && !matches!(rd, 13 | 15) && rd != rt && rd != rn =>
             {
                 let address = r[rn].wrapping_add((low & 0xff) * 4);
-                r[rd] = bus.thumb_store_exclusive::<4>(address, r[rt], output)?;
+                r[rd] = self.store_exclusive::<4>(bus, address, r[rt], output)?;
             }
             0xe880..=0xe8be | 0xe900..=0xe93e
                 if low.count_ones() >= 2 && low & 0xa000 == 0 && rn < 15 =>
@@ -242,9 +242,9 @@ impl Thumb {
                 let mut values = *r;
                 for register in (0..15).filter(|register| low & (1 << register) != 0) {
                     if load {
-                        values[register] = bus.thumb_read::<4>(address)?;
+                        values[register] = self.data_read::<4>(bus, address)?;
                     } else {
-                        bus.thumb_write(address, 4, r[register], output)?;
+                        self.data_write(bus, address, 4, r[register], output)?;
                     }
                     address = address.wrapping_add(4);
                 }
@@ -272,13 +272,13 @@ impl Thumb {
                 }
                 let second = address.wrapping_add(4);
                 if high & 0x10 != 0 {
-                    let first = bus.thumb_read::<4>(address)?;
-                    let second = bus.thumb_read::<4>(second)?;
+                    let first = self.data_read::<4>(bus, address)?;
+                    let second = self.data_read::<4>(bus, second)?;
                     r[rt] = first;
                     r[rd] = second;
                 } else {
-                    bus.thumb_write(address, 4, r[rt], output)?;
-                    bus.thumb_write(second, 4, r[rd], output)?;
+                    self.data_write(bus, address, 4, r[rt], output)?;
+                    self.data_write(bus, second, 4, r[rd], output)?;
                 }
                 if high & 0x20 != 0 {
                     r[rn] = indexed;
@@ -662,7 +662,7 @@ impl Thumb {
                 } else {
                     base.wrapping_sub(offset)
                 };
-                r[rt] = bus.thumb_read::<4>(address)?;
+                r[rt] = self.data_read::<4>(bus, address)?;
             }
             0xfb90..=0xfb9e | 0xfbb0..=0xfbbe
                 if rn != 13
@@ -707,7 +707,7 @@ impl Thumb {
             }
             0xf850..=0xf85e if rt == 15 && low & 0x0fc0 == 0 && !matches!(rm, 13 | 15) => {
                 let address = r[rn].wrapping_add(r[rm] << ((low >> 4) & 3));
-                *next = self.branch(bus.thumb_read::<4>(address)?, r, bus)?;
+                *next = self.branch(self.data_read::<4>(bus, address)?, r, bus)?;
             }
             0xf800..=0xf85e | 0xf910..=0xf91e | 0xf930..=0xf93e
                 if high & 15 != 15
@@ -742,7 +742,7 @@ impl Thumb {
                     self.data_write(bus, address, width, r[rt], output)?;
                 } else {
                     let data = match width {
-                        4 if rt == 15 => bus.thumb_read::<4>(address),
+                        4 if rt == 15 => self.data_read::<4>(bus, address),
                         1 => self.data_read::<1>(bus, address),
                         2 => self.data_read::<2>(bus, address),
                         _ => self.data_read::<4>(bus, address),

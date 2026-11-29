@@ -89,7 +89,7 @@ pub struct Thumb {
     secure_fp_active: bool,
     secure_fp_lazy_transfer: bool,
     pub(crate) arm_interworking: bool,
-    pub(crate) arm_unaligned_context: Option<(usize, bool)>,
+    pub(crate) arm_memory_context: Option<(usize, bool, bool)>,
     pub(crate) arm_branch_taken: bool,
     fp_active: bool,
     active_exception: u8,
@@ -1640,6 +1640,43 @@ impl Thumb {
         if sp & 3 != 0 {
             return Err(format!("unaligned stack pointer {sp:#010x}"));
         }
+        if let Some((slot, _, _)) = self.arm_memory_context {
+            let width = bytes as usize;
+            if pop {
+                bus.check_arm_v7_thumb_mpu(sp, width, crate::arm32::pmsa::Access::Read)?;
+                let memory = bus.cpu_ram64(slot, u64::from(sp), width)
+                    .ok_or_else(|| format!("unmapped ARM stack read at {sp:#010x} ({width} bytes)"))?;
+                let mut target = None;
+                for word in memory.chunks_exact(4) {
+                    let register = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let value = u32::from_le_bytes(word.try_into().unwrap());
+                    if register == 15 {
+                        target = Some(value);
+                    } else {
+                        r[register] = value;
+                    }
+                }
+                r[13] = sp.wrapping_add(bytes);
+                bus.observe_gdb_access(u64::from(sp), width, false);
+                if let Some(target) = target {
+                    *next = self.branch(target, r, bus)?;
+                }
+            } else {
+                let new_sp = sp.wrapping_sub(bytes);
+                bus.check_arm_v7_thumb_mpu(new_sp, width, crate::arm32::pmsa::Access::Write)?;
+                let memory = bus.cpu_memory64(slot, u64::from(new_sp), width)
+                    .ok_or_else(|| format!("unmapped ARM stack write at {new_sp:#010x} ({width} bytes)"))?;
+                for word in memory.as_chunks_mut::<4>().0 {
+                    let register = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    *word = r[register].to_le_bytes();
+                }
+                r[13] = new_sp;
+                bus.observe_gdb_access(u64::from(new_sp), width, true);
+            }
+            return Ok(());
+        }
         if pop {
             bus.check_thumb_access(sp, bytes as usize, false, false)?;
             let mut restored = *r;
@@ -2389,7 +2426,13 @@ impl Thumb {
                     next = architectural_pc;
                     let sysm = low & 0xff;
                     match (inst, low) {
-                        (0xf3bf, 0x8f2f) if self.thumb2 => bus.clear_reservation(0),
+                        (0xf3bf, 0x8f2f) if self.thumb2 => {
+                            if let Some((slot, _, _)) = self.arm_memory_context {
+                                bus.take_reservation64(slot);
+                            } else {
+                                bus.clear_reservation(0);
+                            }
+                        }
                         (0xf3bf, 0x8f4f | 0x8f5f | 0x8f6f) => {}
                         (0xf3bf, 0x8f40..=0x8f5f)
                             if self.thumb2 && matches!(low & 15, 2 | 3 | 6 | 7 | 10 | 11 | 14) =>
@@ -2524,14 +2567,15 @@ impl Thumb {
 
 impl Thumb {
     fn data_read<const N: usize>(&self, bus: &mut Bus, address: u32) -> Result<u32, String> {
-        if !address.is_multiple_of(N as u32)
-            && let Some((slot, hypervisor)) = self.arm_unaligned_context
+        if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
+            && (address.is_multiple_of(N as u32) || unaligned)
             && bus.arm_tcm_permits(slot, address, hypervisor)
             && let Some(memory) = bus.cpu_ram64(slot, u64::from(address), N)
         {
             let mut word = [0; 4];
             word[..N].copy_from_slice(memory);
             bus.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Read)?;
+            bus.observe_gdb_access(u64::from(address), N, false);
             return Ok(u32::from_le_bytes(word));
         }
         bus.thumb_read::<N>(address)
@@ -2545,8 +2589,8 @@ impl Thumb {
         value: u32,
         output: &mut impl Write,
     ) -> Result<(), String> {
-        if !address.is_multiple_of(width as u32)
-            && let Some((slot, hypervisor)) = self.arm_unaligned_context
+        if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
+            && (address.is_multiple_of(width as u32) || unaligned)
             && bus.arm_tcm_permits(slot, address, hypervisor)
             && bus.cpu_ram64(slot, u64::from(address), width).is_some()
         {
@@ -2554,9 +2598,41 @@ impl Thumb {
             let memory = bus.cpu_memory64(slot, u64::from(address), width).expect("verified writable RAM");
             memory.copy_from_slice(&value.to_le_bytes()[..width]);
             bus.observe_memory_store(u64::from(address), width, u64::from(value));
+            bus.observe_gdb_access(u64::from(address), width, true);
             return Ok(());
         }
         bus.thumb_write(address, width, value, output)
+    }
+
+    fn load_exclusive<const N: usize>(&self, bus: &mut Bus, address: u32) -> Result<u32, String> {
+        let Some((slot, _, _)) = self.arm_memory_context else {
+            return bus.thumb_load_exclusive::<N>(address);
+        };
+        if !address.is_multiple_of(N as u32) {
+            return Err(BusError::Misaligned(address, N).to_string());
+        }
+        let value = self.data_read::<N>(bus, address)?;
+        let address = u64::from(address);
+        bus.reserve64(slot, address, address, N);
+        Ok(value)
+    }
+
+    fn store_exclusive<const N: usize>(
+        &self, bus: &mut Bus, address: u32, value: u32, output: &mut impl Write,
+    ) -> Result<u32, String> {
+        let Some((slot, _, _)) = self.arm_memory_context else {
+            return bus.thumb_store_exclusive::<N>(address, value, output);
+        };
+        if !address.is_multiple_of(N as u32) {
+            return Err(BusError::Misaligned(address, N).to_string());
+        }
+        bus.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Write)?;
+        let reserved = bus.take_reservation64(slot);
+        if !bus.matches_reservation64(slot, reserved, u64::from(address), u64::from(address), N) {
+            return Ok(1);
+        }
+        self.data_write(bus, address, N, value, output)?;
+        Ok(0)
     }
 
     fn instruction_read<const N: usize>(
