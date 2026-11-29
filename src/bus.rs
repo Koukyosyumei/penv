@@ -11747,6 +11747,22 @@ mod unhandled_access_cases {
 
 #[cfg(test)]
 mod memory_segment_cases {
+    #[test]
+    fn redirects_share_ram_and_respect_window_boundaries() {
+        let mut bus = super::Bus::default();
+        bus.map_ram(0x1000, 0x1000).unwrap();
+        bus.add_redirect(0x3000, 0x1000, 0x1000).unwrap();
+        bus.add_redirect(0x5000, 0x3000, 0x1000).unwrap();
+        assert!(bus.add_redirect(0x3004, 0x2000, 4).is_err());
+        assert!(bus.add_redirect(0x7000, 0x1000, 0).is_err());
+
+        bus.write(0x5004, 4, 0x1234_5678, &mut std::io::sink()).unwrap();
+        assert_eq!(bus.read::<4>(0x1004).unwrap(), 0x1234_5678);
+        bus.memory64(0x3005, 1).unwrap()[0] = 0xa5;
+        assert_eq!(bus.read::<4>(0x5004).unwrap(), 0x1234_a578);
+        assert!(bus.ram64(0x3fff, 2).is_none());
+    }
+
     use super::*;
 
     const BYTES: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
