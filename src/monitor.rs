@@ -23,6 +23,7 @@ use crate::{
 #[derive(Default)]
 pub struct Boot {
     pub binaries: Vec<(Asset, u64)>,
+    pub bus_redirects: Vec<(u64, u64, u64)>,
     pub network: Network,
     pub video_analyzers: Vec<String>,
     pub pcm_inputs: Vec<(String, Asset)>,
@@ -1076,6 +1077,7 @@ enum Action {
     SetMachineCleared(bool),
     FindBytes(FindBytes),
     BusScalar(BusScalar),
+    BusRedirect(u64, u64, u64),
     ContextBusScalar(BusScalar, String),
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf),
@@ -1801,6 +1803,9 @@ fn run_commands<'a>(
                 let high = machine.bus.monitor_nvic_signal(target, signal, machine.cortex_m_sleeping())?;
                 writeln!(output.reply(), "{}", if high { "True" } else { "False" })
                     .map(|()| None).map_err(|error| error.to_string())
+            }
+            Action::BusRedirect(source, target, size) => {
+                machine.bus.add_redirect(*source, *target, *size).map(|()| None)
             }
             Action::BusScalar(access) => {
                 if access.value.is_none() {
@@ -4533,7 +4538,7 @@ fn is_monitor_snapshot_action(action: &Action) -> bool {
 
 fn is_empty_machine_action(action: &Action) -> bool {
     is_console_action(action) || is_monitor_snapshot_action(action) || matches!(action,
-        Action::BusScalar(_) | Action::MonitorLog(_) | Action::UnhandledAccess(_)
+        Action::BusScalar(_) | Action::BusRedirect(..) | Action::MonitorLog(_) | Action::UnhandledAccess(_)
         | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::RunFor(_) | Action::RunUntil(_)
         | Action::RunToSyncPoint | Action::SetEmulationPaused(_)
         | Action::ClearMemory | Action::DescribeSnapshotPlatform | Action::InvalidPythonSource(..)
@@ -6174,6 +6179,18 @@ fn execute(
                 None => Action::BusScalar(access),
             })
         }
+        ["sysbus", "Redirect", source, target, size] => {
+            let source = crate::parse_address64(resolve(source)?)?;
+            let target = crate::parse_address64(resolve(target)?)?;
+            let size = crate::parse_address64(resolve(size)?)?;
+            if !boot.started && !boot.multiple_machines && boot.has_platform() && boot.image.is_none()
+                && boot.binaries.is_empty() && boot.runtime.is_empty()
+            {
+                boot.bus_redirects.push((source, target, size));
+                return Ok(());
+            }
+            Some(Action::BusRedirect(source, target, size))
+        }
         ["sysbus", "FindBytes", ..] => Some(Action::FindBytes(FindBytes::parse(text, resolve)?)),
         ["machine", verb @ ("RecordTo" | "PlayFrom"), path, mode @ ..] => {
             let path = resolve(path)?
@@ -7268,7 +7285,7 @@ fn execute(
                 && boot.binaries.is_empty()
                 && !matches!(
                     action,
-                    Action::BusScalar(_) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
+                    Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
                         | Action::DisassembleBlock(..) | Action::BusEndianness | Action::BusWhatIsAt(..) | Action::ExecutePython(..) | Action::PythonHook(..)
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)

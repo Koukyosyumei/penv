@@ -2133,6 +2133,9 @@ impl Machine {
     }
 
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
+        if self.bus.has_redirects() {
+            return Err("unsupported snapshot platform with bus redirects".into());
+        }
         if self.boot_memory_cleared {
             return Err("Load a boot snapshot after Clear".into());
         }

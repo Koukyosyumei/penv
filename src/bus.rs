@@ -445,6 +445,7 @@ pub struct Bus {
     silencers: Vec<(u32, u32)>,
     tags: Vec<(u32, u32)>,
     aliases: Vec<RamAlias>,
+    redirects: Vec<(std::ops::Range<u64>, u64)>,
     pub rv64_devices: crate::rv64_devices::Devices,
     rv64_reservations: [Option<Reservation64>; crate::machine::MAX_HARTS],
     constant_mmio: Vec<ConstantMmio>,
@@ -7882,6 +7883,45 @@ impl Bus {
         self.aliases.iter().any(|alias| alias.harts != 0)
     }
 
+    pub(crate) fn add_redirect(&mut self, source: u64, target: u64, size: u64) -> Result<(), String> {
+        let end = source.checked_add(size).ok_or("redirect source range overflows")?;
+        target.checked_add(size).ok_or("redirect target range overflows")?;
+        if size == 0 {
+            return Err("redirect size must be positive".into());
+        }
+        if self.redirects.iter().any(|(range, _)| source < range.end && range.start < end)
+            || self.mapped_ram_ranges64().any(|range| source < range.end && range.start < end)
+        {
+            return Err("redirect overlaps a registered memory range".into());
+        }
+        self.redirects.push((source..end, target));
+        Ok(())
+    }
+
+    fn redirect_address(&self, mut address: u64, width: usize) -> Option<u64> {
+        if self.redirects.is_empty() {
+            return Some(address);
+        }
+        for _ in 0..=self.redirects.len() {
+            let end = address.checked_add(width as u64)?;
+            let Some((range, target)) = self.redirects.iter()
+                .find(|(range, _)| range.contains(&address) || (address < range.start && range.start < end))
+            else {
+                return Some(address);
+            };
+            if address < range.start || end > range.end {
+                return None;
+            }
+            address = target + (address - range.start);
+        }
+        // Bound traversal even when a script registers a cycle.
+        None
+    }
+
+    pub(crate) fn has_redirects(&self) -> bool {
+        !self.redirects.is_empty()
+    }
+
     pub fn ram_location64(&self, address: u64, width: usize) -> Option<(usize, usize)> {
         self.ram_location(address, width, None)
     }
@@ -7892,6 +7932,7 @@ impl Bus {
         width: usize,
         hart: Option<usize>,
     ) -> Option<(usize, usize)> {
+        let address = self.redirect_address(address, width)?;
         if let Some(hart) = hart {
             let end = address.checked_add(width as u64)?;
             if let Some(alias) = self.aliases.iter().find(|alias| {
@@ -8509,6 +8550,10 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        let address = self.redirect_address(u64::from(address), N)
+            .and_then(|translated| u32::try_from(translated).ok())
+            .ok_or(BusError::Unmapped(address, N))?;
+
         if N == 4 && let Some((_, _, value)) = self.subobject_testers.iter().find(|(base, _, _)| *base == address) {
             return Ok(*value);
         }
@@ -9493,6 +9538,9 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        let address = self.redirect_address(u64::from(address), width)
+            .and_then(|translated| u32::try_from(translated).ok())
+            .ok_or(BusError::Unmapped(address, width))?;
         if width == 4 && let Some((_, name, register)) = self.subobject_testers.iter_mut().find(|(base, _, _)| *base == address) {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));

@@ -1448,6 +1448,7 @@ fn run() -> Result<ExitCode, String> {
         return Err("--raw and --hex are mutually exclusive".into());
     }
     let mut binaries = Vec::new();
+    let mut bus_redirects = Vec::new();
     let mut prior_elf_images = Vec::new();
     let mut boot_pcs = Vec::new();
     let mut vector_tables = Vec::new();
@@ -1657,6 +1658,7 @@ fn run() -> Result<ExitCode, String> {
         {
             path = Some(image.input_path(root, asset_dir.as_deref())?);
         }
+        bus_redirects = boot.bus_redirects;
         for (value, address) in boot.binaries {
             let path = value.input_path(root, asset_dir.as_deref())?;
             binaries.push((path, address, value.fdt_bootargs));
@@ -2011,6 +2013,9 @@ fn run() -> Result<ExitCode, String> {
         }
         if log_function_names {
             machine.enable_function_logging()?;
+        }
+        for &(source, target, size) in &bus_redirects {
+            machine.bus.add_redirect(source, target, size)?;
         }
         for (path, virtual_addresses) in &prior_elf_images {
             let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
