@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -13,6 +13,52 @@ pub(crate) struct Server {
     auto_snapshot_enabled: bool,
     client: Option<Client>,
     architecture: Architecture,
+    processes: Vec<Process>,
+    machine_name: String,
+}
+
+#[derive(Clone)]
+struct Process {
+    threads: std::ops::Range<usize>,
+    architecture: Architecture,
+}
+
+struct Multiprocess {
+    processes: Vec<Process>,
+    attached: Vec<bool>,
+    machine_name: String,
+    breakpoints: BTreeSet<(usize, u64)>,
+    watchpoints: BTreeMap<usize, Vec<Watchpoint>>,
+    resume: Option<BTreeSet<usize>>,
+}
+
+impl Multiprocess {
+    fn pid(&self, slot: usize) -> usize {
+        self.processes.iter().position(|process| process.threads.contains(&slot)).unwrap()
+    }
+
+    fn thread_id(&self, slot: usize) -> String {
+        format!("p{:x}.{:x}", self.pid(slot) + 1, slot + 1)
+    }
+
+    fn parse_pid(&self, value: &str) -> Result<usize, ()> {
+        let pid = thread_slot(value)?;
+        self.processes.get(pid).ok_or(())?;
+        Ok(pid)
+    }
+
+    fn thread(&self, value: &str) -> Result<usize, ()> {
+        let (pid, slot) = value.strip_prefix('p').ok_or(())?.split_once('.').ok_or(())?;
+        let pid = self.parse_pid(pid)?;
+        if !self.attached[pid] {
+            return Err(());
+        }
+        if matches!(slot, "0" | "-1") {
+            return Ok(self.processes[pid].threads.start);
+        }
+        let slot = thread_slot(slot)?;
+        self.processes[pid].threads.contains(&slot).then_some(slot).ok_or(())
+    }
 }
 
 struct Client {
@@ -28,6 +74,7 @@ struct Client {
     watchpoints: Vec<Watchpoint>,
     breakpoints: std::collections::BTreeSet<u64>,
     architecture: Architecture,
+    multiprocess: Option<Multiprocess>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -155,12 +202,30 @@ impl Server {
     pub(crate) fn bind(port: u16, architecture: Architecture, cpus: Vec<usize>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false, auto_snapshot_enabled: false })
+        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false, auto_snapshot_enabled: false, processes: Vec::new(), machine_name: String::new() })
+    }
+
+    pub(crate) fn bind_processes(port: u16, groups: Vec<(Architecture, Vec<usize>)>, machine_name: String) -> io::Result<Self> {
+        let mut cpus = Vec::new();
+        let mut processes = Vec::new();
+        for (architecture, group) in groups {
+            if group.is_empty() || group.iter().any(|slot| cpus.contains(slot)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "duplicate or empty GDB process"));
+            }
+            let start = cpus.len();
+            cpus.extend(group);
+            processes.push(Process { threads: start..cpus.len(), architecture });
+        }
+        let architecture = processes.first().ok_or(io::ErrorKind::InvalidInput)?.architecture;
+        let mut server = Self::bind(port, architecture, cpus)?;
+        server.processes = processes;
+        server.machine_name = machine_name;
+        Ok(server)
     }
 
     pub(crate) fn add_cpus(&mut self, port: u16, architecture: Architecture, cpus: Vec<usize>) -> Result<(), String> {
         if self.listener.local_addr().map_err(|error| error.to_string())?.port() != port
-            || self.architecture != architecture || self.client.is_some()
+            || self.architecture != architecture || self.client.is_some() || !self.processes.is_empty()
         {
             return Err("adding GDB CPUs requires a matching server without a connected client".into());
         }
@@ -173,7 +238,7 @@ impl Server {
     }
 
     pub(crate) fn set_reverse_execution(&mut self, machine: &Machine, enabled: bool) -> Result<(), String> {
-        if enabled && (self.cpus.as_slice() != [0] || !machine.supports_rv32_reverse_execution()) {
+        if enabled && (!self.processes.is_empty() || self.cpus.as_slice() != [0] || !machine.supports_rv32_reverse_execution()) {
             return Err("reverse execution requires a supported single-core RV32 machine".into());
         }
         self.update_reverse_enabled(enabled, self.auto_snapshot_enabled);
@@ -206,7 +271,14 @@ impl Server {
     }
 
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
-        if machine.gdb_architecture(&self.cpus) != Some(self.architecture) {
+        let valid = if self.processes.is_empty() {
+            machine.gdb_architecture(&self.cpus) == Some(self.architecture)
+        } else {
+            self.processes.iter().all(|process| {
+                machine.gdb_architecture(&self.cpus[process.threads.clone()]) == Some(process.architecture)
+            })
+        };
+        if !valid {
             self.client = None;
             return;
         }
@@ -219,7 +291,12 @@ impl Server {
                 stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
                 watchpoints: Vec::new(),
                 history: (self.reverse_enabled || self.auto_snapshot_enabled).then(VecDeque::new),
-                breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
+                breakpoints: BTreeSet::new(), architecture: self.architecture,
+                multiprocess: (!self.processes.is_empty()).then(|| Multiprocess {
+                    processes: self.processes.clone(), machine_name: self.machine_name.clone(),
+                    attached: (0..self.processes.len()).map(|index| index == 0).collect(),
+                    breakpoints: BTreeSet::new(), watchpoints: BTreeMap::new(), resume: None,
+                }),
             });
         }
         if self.client.as_mut().is_some_and(|client| client.poll(machine).is_err()) {
@@ -229,6 +306,18 @@ impl Server {
 }
 
 impl Client {
+    fn architecture(&self, slot: usize) -> Architecture {
+        self.multiprocess.as_ref().map_or(self.architecture, |multi| multi.processes[multi.pid(slot)].architecture)
+    }
+
+    fn thread_slot(&self, id: &str) -> Result<usize, ()> {
+        self.multiprocess.as_ref().map_or_else(|| thread_slot(id), |multi| multi.thread(id))
+    }
+
+    fn thread_id(&self, slot: usize) -> String {
+        self.multiprocess.as_ref().map_or_else(|| format!("{:x}", slot + 1), |multi| multi.thread_id(slot))
+    }
+
     fn poll(&mut self, machine: &mut Machine) -> io::Result<()> {
         let mut block = [0; MAX_PACKET];
         match self.stream.read(&mut block) {
@@ -243,7 +332,11 @@ impl Client {
                 if first == 3 {
                     self.running = false;
                     machine.set_monitor_active(false);
-                    self.reply("S02");
+                    if self.multiprocess.is_some() {
+                        self.reply(&format!("T02thread:{};", self.thread_id(self.selected)));
+                    } else {
+                        self.reply("S02");
+                    }
                 }
                 continue;
             }
@@ -293,15 +386,61 @@ impl Client {
     }
 
     fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if let Some(multi) = &mut self.multiprocess {
+            if body.starts_with("qSupported") {
+                return Ok(Some("PacketSize=1000;qXfer:features:read+;qXfer:threads:read+;vContSupported+;multiprocess+".into()));
+            }
+            if let Some(range) = body.strip_prefix("qXfer:threads:read::") {
+                let mut xml = String::from("<?xml version=\"1.0\"?><threads>");
+                for (slot, &machine_slot) in self.cpus.iter().enumerate() {
+                    if multi.attached[multi.pid(slot)] {
+                        let name = machine.gdb_cpu_name(machine_slot).ok_or(())?;
+                        let name = format!("{}.{name}", multi.machine_name)
+                            .replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+                        write!(xml, "<thread id=\"{}\" name=\"{name}\"/>", multi.thread_id(slot)).map_err(|_| ())?;
+                    }
+                }
+                xml.push_str("</threads>");
+                return read_xml_chunk(&xml, range).map(Some);
+            }
+            if body == "!" {
+                return Ok(Some("OK".into()));
+            }
+            if body == "?" {
+                return Ok(Some(self.stop_reply(self.selected, self.cpus.len())));
+            }
+            if let Some(process) = body.strip_prefix("vAttach;") {
+                let pid = multi.parse_pid(process)?;
+                multi.attached[pid] = true;
+                let slot = multi.processes[pid].threads.start;
+                return Ok(Some(self.stop_reply(slot, self.cpus.len())));
+            }
+            if let Some(process) = body.strip_prefix("D;") {
+                let pid = multi.parse_pid(process)?;
+                multi.attached[pid] = false;
+                multi.breakpoints.retain(|&(process, _)| process != pid);
+                multi.watchpoints.remove(&pid);
+                if multi.pid(self.selected) == pid
+                    && let Some(index) = multi.attached.iter().position(|&attached| attached)
+                {
+                    self.selected = multi.processes[index].threads.start;
+                }
+                return Ok(Some("OK".into()));
+            }
+            if let Some(process) = body.strip_prefix("qAttached:") {
+                multi.parse_pid(process)?;
+                return Ok(Some("1".into()));
+            }
+        }
         if let Some(encoded) = body.strip_prefix("qRcmd,")
             && hex_bytes(encoded.as_bytes())? == b"start"
         {
-            if self.architecture.is_cortex_m() {
+            if self.architecture(self.selected).is_cortex_m() {
                 machine.prepare_monitor_cortex_run().map_err(|_| ())?;
             }
             return Ok(Some("OK".into()));
         }
-        if matches!(body, "bs" | "bc") && self.architecture == Architecture::Rv32 {
+        if matches!(body, "bs" | "bc") && self.multiprocess.is_none() && self.architecture == Architecture::Rv32 {
             let stop_at_breakpoint = body == "bc";
             let mut found = false;
             if let Some(history) = &mut self.history {
@@ -326,6 +465,9 @@ impl Client {
             return Ok(Some("vCont;c;C;s;S".into()));
         }
         if let Some(actions) = body.strip_prefix("vCont;") {
+            if self.multiprocess.is_some() {
+                return self.run_multiprocess_actions(machine, actions);
+            }
             let mut steps = Vec::new();
             let mut resume = None;
             for action in actions.split(';') {
@@ -365,23 +507,24 @@ impl Client {
         }
         if let Some(thread) = body.strip_prefix("Hg").or_else(|| body.strip_prefix("Hc")) {
             let slot = if matches!(thread, "-1" | "0") { None } else {
-                let slot = thread_slot(thread)?;
+                let slot = self.thread_slot(thread)?;
                 machine.gdb_cpu_name(*self.cpus.get(slot).ok_or(())?).ok_or(())?;
                 Some(slot)
             };
             if body.starts_with("Hg") {
-                self.selected = slot.unwrap_or(0);
+                self.selected = slot.unwrap_or(self.selected);
             } else {
                 self.continue_cpu = slot;
             }
             return Ok(Some("OK".into()));
         }
         if let Some(thread) = body.strip_prefix("qThreadExtraInfo,") {
-            let name = machine.gdb_cpu_name(*self.cpus.get(thread_slot(thread)?).ok_or(())?).ok_or(())?;
+            let name = machine.gdb_cpu_name(*self.cpus.get(self.thread_slot(thread)?).ok_or(())?).ok_or(())?;
+            let name = self.multiprocess.as_ref().map_or_else(|| name.into(), |multi| format!("{}.{name}", multi.machine_name));
             return Ok(Some(name.bytes().map(|byte| format!("{byte:02x}")).collect()));
         }
         if let Some(thread) = body.strip_prefix('T') {
-            machine.gdb_cpu_name(*self.cpus.get(thread_slot(thread)?).ok_or(())?).ok_or(())?;
+            machine.gdb_cpu_name(*self.cpus.get(self.thread_slot(thread)?).ok_or(())?).ok_or(())?;
             return Ok(Some("OK".into()));
         }
         if let Some(address) = body.strip_prefix('s') {
@@ -402,6 +545,9 @@ impl Client {
             if !address.is_empty() {
                 machine.monitor_named_register(&cpu, "pc", Some(hex_address(address)?)).map_err(|_| ())?;
             }
+            if let Some(multi) = &mut self.multiprocess {
+                multi.resume = self.continue_cpu.map(|slot| BTreeSet::from([slot]));
+            }
             self.running = true;
             return Ok(None);
         }
@@ -417,12 +563,18 @@ impl Client {
                     return Err(());
                 }
                 let watchpoint = Watchpoint { address, width, kind: kind.as_bytes()[0] - b'0' };
+                let points = if let Some(multi) = &mut self.multiprocess {
+                    let pid = multi.pid(self.selected);
+                    multi.watchpoints.entry(pid).or_default()
+                } else {
+                    &mut self.watchpoints
+                };
                 if insert {
-                    if !self.watchpoints.contains(&watchpoint) {
-                        self.watchpoints.push(watchpoint);
+                    if !points.contains(&watchpoint) {
+                        points.push(watchpoint);
                     }
                 } else {
-                    self.watchpoints.retain(|point| *point != watchpoint);
+                    points.retain(|point| *point != watchpoint);
                 }
                 return Ok(Some("OK".into()));
             }
@@ -432,7 +584,10 @@ impl Client {
             if !matches!(width, 2 | 4) {
                 return Err(());
             }
-            if insert {
+            if let Some(multi) = &mut self.multiprocess {
+                let key = (multi.pid(self.selected), address);
+                if insert { multi.breakpoints.insert(key); } else { multi.breakpoints.remove(&key); }
+            } else if insert {
                 self.breakpoints.insert(address);
             } else {
                 self.breakpoints.remove(&address);
@@ -440,29 +595,91 @@ impl Client {
             return Ok(Some("OK".into()));
         }
         if body == "qC" {
-            return Ok(Some(format!("QC{:x}", self.selected + 1)));
+            return Ok(Some(format!("QC{}", self.thread_id(self.selected))));
         }
         if body == "qfThreadInfo" {
-            let ids = (1..=self.cpus.len()).map(|id| format!("{id:x}")).collect::<Vec<_>>().join(",");
-            return Ok(Some(format!("m{ids}")));
+            let ids = (0..self.cpus.len())
+                .filter(|&slot| self.multiprocess.as_ref().is_none_or(|multi| multi.attached[multi.pid(slot)]))
+                .map(|slot| self.thread_id(slot)).collect::<Vec<_>>().join(",");
+            return Ok(Some(if ids.is_empty() { "l".into() } else { format!("m{ids}") }));
         }
-        command(machine, self.architecture, self.cpus[self.selected], body).map(Some)
+        command(machine, self.architecture(self.selected), self.cpus[self.selected], body).map(Some)
+    }
+
+    fn run_multiprocess_actions(&mut self, machine: &mut Machine, actions: &str) -> Result<Option<String>, ()> {
+        let multi = self.multiprocess.as_ref().unwrap();
+        let mut steps = BTreeSet::new();
+        let mut resumes = BTreeSet::new();
+        for action in actions.split(';') {
+            let (verb, target) = action.split_once(':').map_or((action, "-1"), |(verb, target)| (verb, target));
+            let is_step = matches!(verb.as_bytes(), [b's'] | [b'S', _, _]);
+            if !is_step && !matches!(verb.as_bytes(), [b'c'] | [b'C', _, _]) {
+                return Err(());
+            }
+            let destination = if is_step { &mut steps } else { &mut resumes };
+            if matches!(target, "-1" | "0" | "p-1.-1") {
+                if is_step {
+                    destination.insert(self.selected);
+                } else {
+                    for (index, process) in multi.processes.iter().enumerate() {
+                        if multi.attached[index] {
+                            destination.extend(process.threads.clone());
+                        }
+                    }
+                }
+            } else if let Some(pid) = target.strip_prefix('p').and_then(|value| value.strip_suffix(".-1")) {
+                let pid = multi.parse_pid(pid)?;
+                if !multi.attached[pid] {
+                    return Err(());
+                }
+                destination.extend(multi.processes[pid].threads.clone());
+            } else {
+                destination.insert(multi.thread(target)?);
+            }
+        }
+        if let Some(&first) = steps.first() {
+            for slot in steps {
+                let (result, hit) = self.run_cpu(machine, slot, 1);
+                result.map_err(|_| ())?;
+                if let Some(hit) = hit {
+                    return Ok(Some(self.watch_reply(slot, hit)));
+                }
+            }
+            return Ok(Some(self.stop_reply(first, self.cpus.len())));
+        }
+        if resumes.is_empty() {
+            return Err(());
+        }
+        self.multiprocess.as_mut().unwrap().resume = Some(resumes);
+        self.running = true;
+        Ok(None)
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
-        let batch = if self.history.is_none() && self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
+        let has_multi_points = self.multiprocess.as_ref().is_some_and(|multi| {
+            !multi.breakpoints.is_empty() || multi.watchpoints.values().any(|points| !points.is_empty())
+        });
+        let batch = if !has_multi_points && self.history.is_none() && self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
         let harts = self.cpus.len();
         for _ in 0..(1024 / batch) {
             let mut progressed = false;
             for offset in 0..harts {
                 let slot = (self.selected + offset) % harts;
-                if self.continue_cpu.is_some_and(|selected| selected != slot) {
+                if let Some(multi) = &self.multiprocess {
+                    if !multi.attached[multi.pid(slot)] || multi.resume.as_ref().is_some_and(|slots| !slots.contains(&slot)) {
+                        continue;
+                    }
+                } else if self.continue_cpu.is_some_and(|selected| selected != slot) {
                     continue;
                 }
                 if machine.hart_mut(self.cpus[slot]).monitor_halted {
                     continue;
                 }
-                if self.breakpoints.contains(&machine.hart_mut(self.cpus[slot]).program_counter()) {
+                let pc = machine.hart_mut(self.cpus[slot]).program_counter();
+                if self.multiprocess.as_ref().map_or_else(
+                    || self.breakpoints.contains(&pc),
+                    |multi| multi.breakpoints.contains(&(multi.pid(slot), pc)),
+                ) {
                     return Some(self.stop_reply(slot, harts));
                 }
                 let elapsed = machine.elapsed_steps();
@@ -506,8 +723,15 @@ impl Client {
         if reverse_step.is_some() {
             crate::monitor_log::record(-1, &format!("{cpu}: Stepping {steps} step(s)"));
         }
-        machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
-        let result = if self.architecture.is_cortex_m() {
+        let architecture = self.architecture(slot);
+        let points = if let Some(multi) = &mut self.multiprocess {
+            let pid = multi.pid(slot);
+            multi.watchpoints.entry(pid).or_default()
+        } else {
+            &mut self.watchpoints
+        };
+        machine.bus.gdb_watchpoints = std::mem::take(points);
+        let result = if architecture.is_cortex_m() {
             machine.monitor_step_debug_cortex_m(steps, &mut io::sink())
         } else {
             machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink())
@@ -521,7 +745,7 @@ impl Client {
                 history.push_back(state);
             }
         }
-        self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
+        *points = std::mem::take(&mut machine.bus.gdb_watchpoints);
         let result = result.and_then(|stop| machine.record_auto_snapshot().map(|()| stop));
         (result, machine.bus.gdb_watch_hit.take())
     }
@@ -529,16 +753,26 @@ impl Client {
     fn watch_reply(&mut self, slot: usize, (address, kind): (u64, u8)) -> String {
         self.selected = slot;
         let cause = match kind { 2 => "watch", 3 => "rwatch", _ => "awatch" };
-        format!("T05thread:{:x};{cause}:{address:x};", slot + 1)
+        format!("T05thread:{};{cause}:{address:x};", self.thread_id(slot))
     }
 
     fn stop_reply(&mut self, slot: usize, harts: usize) -> String {
         self.selected = slot;
-        if harts == 1 { "S05".into() } else { format!("T05thread:{:x};", slot + 1) }
+        if harts == 1 && self.multiprocess.is_none() { "S05".into() } else { format!("T05thread:{};", self.thread_id(slot)) }
     }
 
     fn reply(&mut self, body: &str) {
-        self.output.extend_from_slice(format!("${body}#{:02x}", checksum(body.as_bytes())).as_bytes());
+        let start = self.output.len();
+        self.output.push(b'$');
+        for byte in body.bytes() {
+            if matches!(byte, b'$' | b'#' | b'}' | b'*') {
+                self.output.extend_from_slice(&[b'}', byte ^ 0x20]);
+            } else {
+                self.output.push(byte);
+            }
+        }
+        let sum = checksum(&self.output[start + 1..]);
+        self.output.extend_from_slice(format!("#{sum:02x}").as_bytes());
     }
 }
 
@@ -625,15 +859,25 @@ fn read_register_bytes(bytes: &[u8], width: usize) -> Result<u128, ()> {
     Ok(u128::from_le_bytes(data))
 }
 
+fn read_xml_chunk(xml: &str, range: &str) -> Result<String, ()> {
+    let (offset, count) = range.split_once(',').ok_or(())?;
+    let offset = hex_number(offset.as_bytes())? as usize;
+    let count = (hex_number(count.as_bytes())? as usize).min(MAX_PACKET - 1);
+    let end = offset.saturating_add(count).min(xml.len());
+    if offset >= xml.len() {
+        return Ok("l".into());
+    }
+    // RSP reports byte offsets. XML normally uses ASCII identifiers.
+    let chunk = xml.get(offset..end).ok_or(())?;
+    Ok(format!("{}{chunk}", if end == xml.len() { 'l' } else { 'm' }))
+}
+
 fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
         let features = "PacketSize=1000;qXfer:features:read+;vContSupported+";
         return Ok(if arch == Architecture::Rv32 { format!("{features};ReverseContinue+;ReverseStep+") } else { features.into() });
     }
     if let Some(range) = body.strip_prefix("qXfer:features:read:target.xml:") {
-        let (offset, count) = range.split_once(',').ok_or(())?;
-        let offset = hex_number(offset.as_bytes())? as usize;
-        let count = (hex_number(count.as_bytes())? as usize).min(MAX_PACKET - 1);
         let (architecture, feature) = arch.description();
         let mut xml = format!("<?xml version=\"1.0\"?><target><architecture>{architecture}</architecture><feature name=\"{feature}\">");
         for (index, name) in arch.registers().iter().enumerate() {
@@ -672,12 +916,7 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
             xml.push_str("</feature>");
         }
         xml.push_str("</target>");
-        let end = offset.saturating_add(count).min(xml.len());
-        return Ok(if offset >= xml.len() {
-            "l".into()
-        } else {
-            format!("{}{}", if end == xml.len() { 'l' } else { 'm' }, &xml[offset..end])
-        });
+        return read_xml_chunk(&xml, range);
     }
     match body {
         "?" => return Ok("S05".into()),

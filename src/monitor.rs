@@ -1132,6 +1132,7 @@ enum Action {
     ClusterHalted(String, bool),
     CpuUsing(Option<String>),
     StartGdbServer(u16, Option<String>),
+    StartMultiprocessGdbServer(u16, Vec<String>),
     GdbLogging(u16, bool),
     GdbReverseExecution(bool),
     AutoSnapshot(Option<u64>),
@@ -2169,6 +2170,22 @@ fn run_commands<'a>(
                     server.set_automatic_snapshot_history(machine.auto_snapshot_enabled());
                     session.gdb_server = Some(server);
                 }
+                Ok(None)
+            }
+            Action::StartMultiprocessGdbServer(port, targets) => {
+                if session.gdb_server.is_some() || !session.named_machines.detached.is_empty() {
+                    return Err("multiprocess GDB requires a single machine without an existing GDB server".into());
+                }
+                let mut groups = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let cpus = machine.gdb_cpu_slots(Some(target))?;
+                    let architecture = machine.gdb_architecture(&cpus)
+                        .ok_or_else(|| format!("GDB process {target:?} requires CPUs of one architecture"))?;
+                    groups.push((architecture, cpus));
+                }
+                let name = session.machine.clone().unwrap_or_else(|| "machine-0".into());
+                session.gdb_server = Some(crate::gdb_remote::Server::bind_processes(*port, groups, name)
+                    .map_err(|error| format!("could not start multiprocess GDB server on port {port}: {error}"))?);
                 Ok(None)
             }
             Action::GdbReverseExecution(enabled) => {
@@ -6098,6 +6115,18 @@ fn execute(
             }
             Some(Action::LastLog(count))
         }
+        ["machine", "StartMultiprocessGdbServer", port, targets @ ..] => {
+            let port = u16::try_from(crate::parse_address(resolve(port)?)?).map_err(|_| "GDB server port out of range")?;
+            let targets = targets.join(" ");
+            let targets = targets.strip_prefix('[').and_then(|targets| targets.strip_suffix(']'))
+                .ok_or("expected a list of CPU and cluster names")?;
+            let targets = targets.split(',').map(|target| {
+                let target = unquote(self::resolve(variables, target.trim())?);
+                if target.is_empty() { return Err("empty GDB process target".into()); }
+                Ok(target.to_owned())
+            }).collect::<Result<Vec<_>, String>>()?;
+            Some(Action::StartMultiprocessGdbServer(port, targets))
+        }
         ["machine", "StartGdbServer", port, options @ ..] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
                 .map_err(|_| "GDB server port out of range")?;
@@ -7595,7 +7624,7 @@ fn execute(
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
-                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(..) | Action::StopGdbServer | Action::GdbLogging(..) | Action::CpuPaused(..) | Action::CpuWait(..)
+                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(..) | Action::StartMultiprocessGdbServer(..) | Action::StopGdbServer | Action::GdbLogging(..) | Action::CpuPaused(..) | Action::CpuWait(..)
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
