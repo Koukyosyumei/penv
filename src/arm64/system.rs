@@ -142,6 +142,8 @@ pub(super) struct System {
     mpidr: u64,
     virtual_ids: [u64; 2],
     kernel_registers: [u64; 6],
+    debug_breakpoints: [[u64; 2]; 16],
+    debug_watchpoints: [[u64; 2]; 16],
     el2: bool,
     el3: bool,
     pstate: u32,
@@ -174,6 +176,8 @@ impl Default for System {
             mpidr: 0x8000_0000,
             virtual_ids: [0x410f_d034, 0x8000_0000],
             kernel_registers: [0; 6],
+            debug_breakpoints: [[0; 2]; 16],
+            debug_watchpoints: [[0; 2]; 16],
             el2: true,
             el3: true,
             pstate: 0x3cd,
@@ -248,7 +252,11 @@ impl System {
         write_words(output, &self.implementation_control)?;
         write_words(output, &self.auxiliary_registers)?;
         write_words(output, &self.virtual_ids)?;
-        write_words(output, &self.kernel_registers)
+        write_words(output, &self.kernel_registers)?;
+        for registers in self.debug_breakpoints.iter().chain(&self.debug_watchpoints) {
+            write_words(output, registers)?;
+        }
+        Ok(())
     }
 
     pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
@@ -308,6 +316,9 @@ impl System {
         self.auxiliary_registers = if version >= 5 { read_words(input)? } else { [0; 16] };
         self.virtual_ids = if version >= 6 { read_words(input)? } else { [self.midr, self.mpidr] };
         self.kernel_registers = if version >= 7 { read_words(input)? } else { [0; 6] };
+        for registers in self.debug_breakpoints.iter_mut().chain(&mut self.debug_watchpoints) {
+            *registers = if version >= 8 { read_words(input)? } else { [0; 2] };
+        }
         Ok(())
     }
 
@@ -562,6 +573,19 @@ impl System {
         value: Option<u64>,
         flags: &mut u8,
     ) -> Option<Result<Option<u64>, &'static str>> {
+        if key & 0xffff_f080 == 0xd530_0080 {
+            let index = ((key >> 8) & 15) as usize;
+            let control = ((key >> 5) & 1) as usize;
+            let registers = if key & 0x40 == 0 {
+                &mut self.debug_breakpoints[index]
+            } else {
+                &mut self.debug_watchpoints[index]
+            };
+            if let Some(value) = value {
+                registers[control] = value & if control == 0 { !3 } else { u32::MAX.into() };
+            }
+            return Some(Ok(value.is_none().then_some(registers[control])));
+        }
         let cortex_a53 = self.part_number() == 0xd03;
         let cortex_a75_family = matches!(self.part_number(), 0xd0a | 0xd0b | 0xd41);
         let virtualize_id = self.el2 && self.level() <= 1 && !self.secure();

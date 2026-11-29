@@ -613,7 +613,7 @@ pub(super) fn construct(
     if require_ram && !mapped {
         return Err("ARMv7 platform has no mapped RAM".into());
     }
-    if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv8R" | "CPU.ARMv8A")) {
+    if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv7A" | "CPU.ARMv8R" | "CPU.ARMv8A")) {
         machine.set_monitor_cpu_rate(100)?;
     }
     if entries.iter().any(|entry| matches!(entry.model.as_str(),
