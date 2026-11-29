@@ -59,11 +59,12 @@ impl Stage1 {
         } else {
             address
         };
-        if !(16..=48).contains(&bits)
-            || (address >> bits) != if high { u64::MAX >> bits } else { 0 }
-        {
+        if !(16..=48).contains(&bits) {
             return Err(fault(0));
         }
+        // Renode's stage-one walker selects the region with bit 55 and uses
+        // TnSZ to limit the table indices without rejecting upper address bits.
+        let address = address & ((1u64 << bits) - 1);
         if el == 1 && tcr & (1 << if high { 23 } else { 7 }) != 0 {
             return Err(fault(4));
         }
@@ -238,6 +239,19 @@ mod tests {
         assert_eq!(
             stage.translate(&bus, 0, 0x4000_0234, Access::Read, false, 3).ok(),
             Some(0x8000_0234),
+        );
+    }
+
+    #[test]
+    fn stage_one_uses_configured_width_for_table_indices() {
+        let mut bus = Bus::default();
+        bus.map_ram64(0x1000, 0x1000).unwrap();
+        let descriptor = 0x8000_0401u64;
+        bus.memory64(0x13c8, 8).unwrap().copy_from_slice(&descriptor.to_le_bytes());
+        let stage = Stage1 { control: 32, ttbr: [0x13c0, 0], memory_attributes: 0 };
+        assert_eq!(
+            stage.translate(&bus, 0, 0x0001_0000_4000_0234, Access::Read, false, 2).ok(),
+            Some(0x8000_0234)
         );
     }
 
