@@ -119,6 +119,22 @@ impl Timer {
             })
     }
 
+    pub(super) fn quiet_steps(&self, now: u128, scheduler_hz: u64, limit: u64) -> u64 {
+        self.outputs.iter().enumerate()
+            .filter(|(index, output)| output.is_some() && self.channels[*index].control == 1)
+            .fold(limit, |quiet, (index, _)| {
+                let count = self.count(now, matches!(index, 1 | 4));
+                let compare = self.channels[index].compare;
+                if timer_due(count, compare) {
+                    return 0;
+                }
+                // Leave a full timer tick for the next regular scheduler cycle.
+                let ticks = compare.wrapping_sub(count).saturating_sub(1);
+                let steps = u128::from(ticks) * u128::from(scheduler_hz) / u128::from(self.frequency);
+                quiet.min(u64::try_from(steps).unwrap_or(u64::MAX))
+            })
+    }
+
     pub(crate) fn access(
         &mut self,
         key: u32,

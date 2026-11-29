@@ -140,6 +140,16 @@ impl Cpu {
         }
     }
 
+    pub(crate) fn quiet_steps(&self, bus: &Bus, slot: usize, now: u128, limit: u64) -> u64 {
+        if self.wait == Wait::None
+            || self.wait == Wait::Event && bus.arm_events & (1 << slot) != 0
+            || bus.arm_gic_for_cpu(slot).is_some_and(|(gic, local)| gic.cpu_inputs(local) != (false, false))
+        {
+            return 0;
+        }
+        self.timer.as_ref().map_or(limit, |timer| timer.quiet_steps(now, bus.monitor_step_hz(), limit))
+    }
+
     pub(crate) fn validate(&self, bus: &Bus, slot: usize) -> Result<(), String> {
         let physical = self
             .translate_address(bus, slot, self.pc, mmu::Access::Fetch)

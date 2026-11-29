@@ -3236,7 +3236,7 @@ impl Machine {
     }
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
-        if remaining <= 1 || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
+        if remaining <= 1 || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping()) && self.primary.arm64.is_none()
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
             || self.cpu_paused || self.cpu_halted || self.cpu_clock_stopped
             || self.profile.is_some() || self.pc_trace.is_some() || self.recorder.is_some()
@@ -3251,7 +3251,11 @@ impl Machine {
             if hart.monitor_single_step || hart.monitor_paused || hart.monitor_halted || hart.reset_held {
                 0
             } else {
-                hart.arm32.as_ref().map_or(0, |cpu| cpu.quiet_steps(&self.bus, hart.slot, now, quiet))
+                if let Some(cpu) = &hart.arm64 {
+                    cpu.quiet_steps(&self.bus, hart.slot, now, quiet)
+                } else {
+                    hart.arm32.as_ref().map_or(0, |cpu| cpu.quiet_steps(&self.bus, hart.slot, now, quiet))
+                }
             }
         })
     }
