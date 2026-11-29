@@ -884,7 +884,7 @@ impl Rv64 {
             0x2f if self.isa.cas && instruction >> 27 == 5 => {
                 self.compare_swap(fields, bus, lhs, rhs)?
             }
-            0x2f if self.isa.atomic => Some(self.atomic(fields, bus, hart, lhs, rhs)?),
+            0x2f if self.isa.atomic => Some(self.atomic(fields, bus, hart, lhs, rhs, output)?),
             0x73 if fields.funct3() != 0 => Some(self.csr(bus, fields, lhs, hart).ok_or(illegal)?),
             0x73 => {
                 let epc_mask = if self.isa.compressed { !1 } else { !3 };
@@ -1260,6 +1260,7 @@ impl Rv64 {
         hart: usize,
         address: u64,
         rhs: u64,
+        output: &mut impl Write,
     ) -> Result<u64, Fault> {
         let illegal = || Fault::new(2, u64::from(inst.0));
         let width = match inst.funct3() {
@@ -1305,6 +1306,17 @@ impl Rv64 {
             && let Some(previous) = device.swap(low, width, rhs)
         {
             return Ok(sign(previous, width as u32 * 8));
+        }
+        if permission == READ | WRITE && width == 4
+            && let Ok(low) = u32::try_from(physical)
+            && bus.rv64_devices.is_sifive_txdata(self.hart_id, low)
+        {
+            let previous = bus.rv64_devices.read_for_hart(self.hart_id, low, width).ok_or_else(fault)?;
+            let previous = sign(u64::from(previous), 32);
+            let result = atomic_result(operation, previous, sign(rhs, 32));
+            bus.write_rv64_peripheral(self.hart_id, low, width, result as u32, output).ok_or_else(fault)?
+                .map_err(|error| Fault { cause: 7, value: address, output: Some(error), illegal_physical: false })?;
+            return Ok(previous);
         }
         let previous = ram_read(bus, Some(self.hart_id), physical, width).ok_or_else(fault)?;
         if operation == 2 {

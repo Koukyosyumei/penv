@@ -1551,7 +1551,7 @@ fn run() -> Result<ExitCode, String> {
         } else {
             monitor::load(script, root)
         };
-        let boot = match parsed {
+        let mut boot = match parsed {
             Ok(boot) if uart_log_dir.is_none() => boot,
             result if from_stdin => result?,
             result => {
@@ -1629,7 +1629,7 @@ fn run() -> Result<ExitCode, String> {
         empty_monitor_machine = boot.empty_machine;
         initial_monitor_start = boot.initial_start;
         sd_setup_only = boot.is_sd_setup_only() && boot.image.is_none() && boot.binaries.is_empty();
-        if let Some(server) = boot.network.into_tftp()? {
+        if let Some(server) = boot.prepare_network()? {
             let file = server.file.input_path(root, asset_dir.as_deref())?;
             let data = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             tftp = Some((

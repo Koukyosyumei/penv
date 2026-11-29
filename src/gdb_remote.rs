@@ -280,6 +280,10 @@ impl Server {
         Ok(())
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.client.as_ref().is_some_and(|client| client.running)
+    }
+
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
         let valid = if self.processes.is_empty() {
             self.cpus.iter().zip(&self.cpu_architectures).all(|(&slot, &arch)| {
@@ -344,7 +348,7 @@ impl Client {
                 if first == 3 {
                     self.running = false;
                     machine.set_monitor_active(false);
-                    if self.multiprocess.is_some() {
+                    if self.multiprocess.is_some() || self.cpus.len() > 1 {
                         self.reply(&format!("T02thread:{};", self.thread_id(self.selected)));
                     } else {
                         self.reply("S02");
@@ -398,6 +402,9 @@ impl Client {
     }
 
     fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if body == "?" {
+            return Ok(Some(self.stop_reply(self.selected, self.cpus.len())));
+        }
         if let Some(range) = body.strip_prefix("qXfer:threads:read::") {
             let mut xml = String::from("<?xml version=\"1.0\"?><threads>");
             for (slot, &machine_slot) in self.cpus.iter().enumerate() {
@@ -417,9 +424,6 @@ impl Client {
             }
             if body == "!" {
                 return Ok(Some("OK".into()));
-            }
-            if body == "?" {
-                return Ok(Some(self.stop_reply(self.selected, self.cpus.len())));
             }
             if let Some(process) = body.strip_prefix("vAttach;") {
                 let pid = multi.parse_pid(process)?;

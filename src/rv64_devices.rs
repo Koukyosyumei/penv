@@ -250,6 +250,14 @@ impl Devices {
         })
     }
 
+    pub(crate) fn is_sifive_txdata(&self, hart: usize, address: u32) -> bool {
+        self.uart_for_hart(hart, address).is_some_and(|index| {
+            let uart = &self.uarts[index];
+            matches!(uart.kind, UartKind::SiFive { .. })
+                && uart.translated_address(hart, address) == Some(uart.base)
+        })
+    }
+
     pub(crate) fn scoped_uart_covers(&self, address: u32) -> bool {
         self.uarts.iter().any(|uart| uart.harts != 0 && (uart.contains(address)
             || uart.scoped_bases.iter().flatten().any(|base| u64::from(address.wrapping_sub(*base)) < uart.size())))

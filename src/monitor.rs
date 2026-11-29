@@ -1479,6 +1479,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
+                    | Action::CreateRv64Switch(..) | Action::ConnectRv64Switch(..)
                     | Action::PythonAssignment(..) | Action::ExecutePython(..)
                     | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                     | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..) | Action::PythonAddressHook(..) | Action::WaitForTesterLines(..)
@@ -3680,7 +3681,12 @@ pub fn serve(
             server.poll(machine);
         }
         let command = if machine.monitor_is_active() || session.gdb_server.is_some() {
-            match commands.recv_timeout(Duration::from_millis(5)) {
+            let poll_interval = if session.gdb_server.as_ref().is_some_and(crate::gdb_remote::Server::is_running) {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(5)
+            };
+            match commands.recv_timeout(poll_interval) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) if !machine.monitor_is_active() => continue,
@@ -4631,6 +4637,19 @@ impl SdAttachment {
 impl Boot {
     pub(crate) fn is_sd_setup_only(&self) -> bool {
         !self.sd_cards.is_empty() && self.runtime.is_empty() && !self.started
+    }
+
+    pub(crate) fn prepare_network(&mut self) -> Result<Option<TftpBoot>, String> {
+        let mut network = std::mem::take(&mut self.network);
+        if network.server.is_none() && let Some(switch) = network.switch.take() {
+            let actions = std::iter::once(Action::CreateRv64Switch(switch.clone()))
+                .chain(network.links.into_iter().map(|device| Action::ConnectRv64Switch(device, switch.clone(), None)));
+            self.runtime.splice(..0, actions.map(|action| RuntimeCommand {
+                line: 1, source: PathBuf::from("<network configuration>"), action,
+            }));
+            return Ok(None);
+        }
+        network.into_tftp()
     }
 }
 

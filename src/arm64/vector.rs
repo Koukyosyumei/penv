@@ -12,6 +12,14 @@ pub(super) fn integer(word: u32, left: u128, right: u128, prior: u128) -> Option
         0x2e60_1c00 => left & prior | right & !prior,
         0x2ea0_1c00 => prior & !right | left & right,
         0x2ee0_1c00 => prior & right | left & !right,
+        0x2e20_9c00 => {
+            const LANES: u128 = u128::from_le_bytes([1; 16]);
+            (0..8).fold(0, |result, bit| {
+                let lane_mask = ((right >> bit) & LANES) * 0xff;
+                let shifted_mask = u128::from_le_bytes([0xff << bit; 16]);
+                result ^ ((left << bit) & shifted_mask & lane_mask)
+            })
+        }
         _ => {
             if word & 0xbfe0_8400 == 0x2e00_0000 {
                 let bits = ((word >> 11) & 15) * 8;

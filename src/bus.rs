@@ -575,6 +575,7 @@ pub struct Bus {
     versatile_vics: Vec<crate::arm32::versatile_irq::Vic>,
     versatile_sics: Vec<crate::arm32::versatile_irq::Sic>,
     smc91x: Vec<crate::arm32::smc91x::Smc91x>,
+    versatile_pci: Vec<crate::arm32::versatile_pci::VersatilePci>,
     pub(crate) arm_sysctl_reset_requested: bool,
     arm_pl110: Vec<crate::arm32::pl110::Pl110>,
     arm_isp1761: Vec<crate::arm32::isp1761::Isp1761>,
@@ -3872,6 +3873,8 @@ impl Bus {
                 overlaps_range(start, end, window.base, timer.size())
             }))
             || self.versatile_vics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Vic::SIZE))
+            || self.versatile_pci.iter().any(|controller| controller.windows.iter()
+                .any(|&(base, size, _)| overlaps_range(start, end, base, size)))
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
@@ -4562,10 +4565,13 @@ impl Bus {
             return (false, false);
         }
         for sic in &mut self.versatile_sics {
-            for device in &self.arm_pl050 {
-                for &(base, pin) in &device.routes {
+            let kmi_routes = self.arm_pl050.iter().map(|device| (&device.routes, device.irq()));
+            let usb_routes = self.versatile_pci.iter().flat_map(|controller| controller.devices())
+                .map(|device| (&device.routes, device.irq()));
+            for (routes, level) in kmi_routes.chain(usb_routes) {
+                for &(base, pin) in routes {
                     if base == sic.base as usize {
-                        sic.set_line(pin as u32, device.irq());
+                        sic.set_line(pin as u32, level);
                     }
                 }
             }
@@ -4636,15 +4642,33 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn map_versatile_pci(&mut self, controller: crate::arm32::versatile_pci::VersatilePci) -> Result<(), String> {
+        for (index, &(base, size, _)) in controller.windows.iter().enumerate() {
+            self.check_peripheral_range(base, size)?;
+            if controller.windows[..index].iter().any(|&(other, length, _)| {
+                overlaps_range(u64::from(base), u64::from(base) + u64::from(size), other, length)
+            }) {
+                return Err("overlapping Versatile PCI windows".into());
+            }
+        }
+        self.versatile_pci.push(controller);
+        Ok(())
+    }
+
+    fn isp1761_by_name(&mut self, name: &str) -> Option<&mut crate::arm32::isp1761::Isp1761> {
+        self.arm_isp1761.iter_mut().chain(self.versatile_pci.iter_mut().flat_map(|controller| controller.devices_mut()))
+            .find(|device| device.name == name)
+    }
+
     pub(crate) fn attach_isp1761_hub(&mut self, controller: &str, port: u8, ports: u8) -> Result<(), String> {
-        self.arm_isp1761.iter_mut().find(|device| device.name == controller)
+        self.isp1761_by_name(controller)
             .ok_or("unknown ISP1761 controller")?.attach_hub(port, ports)
     }
 
     pub(crate) fn attach_isp1761_input(
         &mut self, controller: &str, port: u8, input: crate::arm32::isp1761::UsbInput,
     ) -> Result<(), String> {
-        self.arm_isp1761.iter_mut().find(|device| device.name == controller)
+        self.isp1761_by_name(controller)
             .ok_or("unknown ISP1761 controller")?.attach_input(port, input)
     }
 
@@ -9403,7 +9427,7 @@ impl Bus {
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.virtual_consoles.is_empty() && self.rzg_dmacs.is_empty() && self.rzg_iics.is_empty() && self.rzg_spis.is_empty() && self.rzg_gpios.is_empty() && self.rzg_irq_controllers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.virtual_consoles.is_empty() && self.rzg_dmacs.is_empty() && self.rzg_iics.is_empty() && self.rzg_spis.is_empty() && self.rzg_gpios.is_empty() && self.rzg_irq_controllers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty() && self.versatile_pci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -10899,6 +10923,11 @@ impl Bus {
             return Ok(device.read(offset));
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some(value) = self.versatile_pci.iter_mut().find_map(|controller| controller.read(address))
+        {
+            return Ok(value);
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_isp1761.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
@@ -12304,6 +12333,11 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && self.versatile_pci.iter_mut().any(|controller| controller.write(address, value).is_some())
+        {
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

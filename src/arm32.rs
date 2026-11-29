@@ -73,6 +73,7 @@ pub(crate) mod rzg_irq;
 pub(crate) mod spi_nor;
 pub(crate) mod sysctl;
 pub(crate) mod versatile_irq;
+pub(crate) mod versatile_pci;
 pub(crate) mod vmsa;
 pub(crate) mod smc91x;
 pub(crate) mod pmu;

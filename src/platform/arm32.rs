@@ -529,6 +529,11 @@ pub(super) fn construct(
                 machine.bus.map_emulator_controller(crate::arm32::emulator_controller::Controller::new(entry.address()?))?;
             }
             "USBDeprecated.ISP1761" => {
+                if entry.registration.as_deref().and_then(|value| value.split_once(' '))
+                    .is_some_and(|(parent, _)| entries.iter().any(|entry| entry.name == parent && entry.model == "PCI.VersatilePCI"))
+                {
+                    continue;
+                }
                 let (base, aperture) = super::sysbus_range(entry, 0x10000)?;
                 let routes = arm_irq_routes(entry, &cpu_controllers)?;
                 machine.bus.map_arm_isp1761(crate::arm32::isp1761::Isp1761::new(entry.name.clone(), base, aperture, routes))?;
@@ -560,47 +565,41 @@ pub(super) fn construct(
             "Timers.ARM_GlobalTimer" => map_global_timer(entry, &cpu_controllers, &affinities, &mut machine.bus)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "PCI.VersatilePCI" => {
+                use crate::arm32::{isp1761::Isp1761, versatile_pci::{VersatilePci, Window}};
                 super::keys(entry, &[])?;
-                if entries.iter().any(|device| device.registration.as_deref().is_some_and(|registration| {
-                    registration.split_ascii_whitespace().next() == Some(entry.name.as_str())
-                })) {
-                    return Err(entry.error("Versatile PCI peripheral registration is unsupported"));
-                }
-                let registrations = entry.registration.as_deref().and_then(|registration| {
-                    registration.strip_prefix('{')?.strip_suffix('}')
-                }).ok_or_else(|| entry.error("expected Versatile PCI bus windows"))?;
-                let mut start = 0;
-                let mut level = 0;
+                let registrations = entry.registration_list().ok_or_else(|| entry.error("expected Versatile PCI bus windows"))?;
                 let mut windows = Vec::new();
-                for (end, separator) in registrations.char_indices().chain([(registrations.len(), ';')]) {
-                    match separator {
-                        '{' => level += 1,
-                        '}' => level -= 1,
-                        ';' if level == 0 => {
-                            let window = registrations[start..end].trim();
-                            if !window.is_empty() {
-                                windows.push(window);
-                            }
-                            start = end + 1;
-                        }
-                        _ => {}
-                    }
-                }
-                for window in windows {
-                    let mmio = match multi_registration(entry, window)? {
-                        Some((base, size, "config")) => crate::constant_mmio::ConstantMmio::versatile_pci_host(base, size)?,
-                        Some((base, size, "io")) => crate::constant_mmio::ConstantMmio::zeroed(base, size),
+                for registration in registrations {
+                    let window = match multi_registration(entry, registration)? {
+                        Some((base, size, "config")) => (base, size, Window::Host),
+                        Some((base, size, "io")) => (base, size, Window::Io),
                         None => {
-                            let range = window.strip_prefix("sysbus ").ok_or_else(|| entry.error("expected PCI sysbus range"))?;
+                            let range = registration.strip_prefix("sysbus ").ok_or_else(|| entry.error("expected PCI sysbus range"))?;
                             let (base, size) = crate::repl_parser::range_value(range.trim())?;
                             let base = u32::try_from(base).map_err(|_| entry.error("PCI base exceeds 32 bits"))?;
                             let size = u32::try_from(size).map_err(|_| entry.error("PCI range exceeds 32 bits"))?;
-                            crate::constant_mmio::ConstantMmio::zeroed(base, size)
+                            (base, size, Window::Devices)
                         }
                         _ => return Err(entry.error("unknown Versatile PCI window")),
                     };
-                    machine.bus.map_constant_mmio(mmio)?;
+                    windows.push(window);
                 }
+                let mut controller = VersatilePci::new(windows);
+                for device in entries {
+                    let Some((parent, slot)) = device.registration.as_deref().and_then(|value| value.split_once(' '))
+                        .filter(|(parent, _)| *parent == entry.name) else { continue };
+                    if device.model != "USBDeprecated.ISP1761" {
+                        return Err(device.error(&format!("unsupported peripheral on Versatile PCI {parent:?}")));
+                    }
+                    let [(_, wire)] = device.body.as_slice() else {
+                        return Err(device.error("expected one ISP1761 interrupt route"));
+                    };
+                    let route = legacy_interrupt_route(device, entries, wire, "IRQControllers.SIC")?
+                        .ok_or_else(|| device.error("expected ISP1761 interrupt wired to SIC"))?;
+                    controller.attach(number(slot.trim())? as usize,
+                        Isp1761::new(device.name.clone(), 0, 0x10000, vec![route]))?;
+                }
+                machine.bus.map_versatile_pci(controller)?;
             }
             "Network.SMC91X" => {
                 let [(_, wire)] = entry.body.as_slice() else {
