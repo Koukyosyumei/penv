@@ -3197,7 +3197,7 @@ impl Cpu {
                         next = self.undefined(next, registers);
                     }
                 }
-                _ if self.model == "arm926" && instruction & 0x0000_0e00 == 0x0000_0a00
+                _ if self.model == "arm926ej-s" && instruction & 0x0000_0e00 == 0x0000_0a00
                     && instruction & 0x0c00_0000 == 0x0c00_0000 =>
                 {
                     next = self.undefined(next, registers);
