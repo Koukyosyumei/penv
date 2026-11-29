@@ -334,7 +334,25 @@ pub(super) fn construct(
                 let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
                 machine.bus.map_cadence_watchdog(crate::arm32::cadence_wdt::Watchdog::new(base, routes, u64::from(frequency)))?;
             }
-            "Timers.RenesasRZG_GTM" | "Timers.RenesasRZG_SYC" => {
+            "SCI.RenesasRZG_SCIFA" => {
+                let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned()
+                    .partition(|(_, line)| !line.contains("->"));
+                let fields = keys_in(entry, &properties, &["frequency"])?;
+                let [("frequency", frequency)] = fields.as_slice() else {
+                    return Err(entry.error("SCIFA requires a frequency"));
+                };
+                if number(frequency)? == 0 {
+                    return Err(entry.error("SCIFA frequency must be positive"));
+                }
+                let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                    .map(|registration| {
+                        let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                        Ok(crate::arm32::rzg_timer::Window { base, harts })
+                    }).collect::<Result<Vec<_>, String>>()?;
+                let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, wires, 5)?;
+                machine.bus.map_rzg_scifa(crate::arm32::rzg_scifa::Scifa::new(entry.name.clone(), windows, routes))?;
+            }
+            "Timers.RenesasRZG_GTM" | "Timers.RenesasRZG_SYC" | "Timers.RenesasRZG_GPT" => {
                 map_rzg_timer(&mut machine, entry, &cpu_controllers)?;
             }
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
@@ -1196,13 +1214,17 @@ fn map_timer(
 }
 
 fn map_rzg_timer(machine: &mut Machine, entry: &Entry, controllers: &[Option<&str>]) -> Result<(), String> {
-    use crate::arm32::rzg_timer::{IrqRoute, Timer, Window};
+    use crate::arm32::rzg_timer::{Timer, Window};
     let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
-    let fields = keys_in(entry, &properties, &["frequency"])?;
-    let [("frequency", frequency)] = fields.as_slice() else {
-        return Err(entry.error("RZ/G timer requires a frequency"));
-    };
-    let frequency = number(frequency)?;
+    let gpt = entry.model == "Timers.RenesasRZG_GPT";
+    let fields = keys_in(entry, &properties, if gpt {
+        &["numberOf32BitChannels", "peripheralClockDFrequency"]
+    } else {
+        &["frequency"]
+    })?;
+    let property = |key| fields.iter().find_map(|&(name, value)| (name == key).then_some(value))
+        .ok_or_else(|| entry.error(&format!("RZ/G timer requires {key}"))).and_then(number);
+    let frequency = property(if gpt { "peripheralClockDFrequency" } else { "frequency" })?;
     if frequency == 0 {
         return Err(entry.error("RZ/G timer frequency must be positive"));
     }
@@ -1211,7 +1233,14 @@ fn map_rzg_timer(machine: &mut Machine, entry: &Entry, controllers: &[Option<&st
         let (address, harts) = parse_arm_peripheral_point(machine, entry, registration)?;
         windows.push(Window { base: address, harts });
     }
-    let device = if entry.model == "Timers.RenesasRZG_SYC" {
+    let device = if gpt {
+        let channels = property("numberOf32BitChannels")? as usize;
+        if !(1..=12).contains(&channels) {
+            return Err(entry.error("invalid GPT channel count"));
+        }
+        let routes = rzg_timer_numbered_routes(machine, entry, controllers, wires, channels * 10)?;
+        Timer::gpt(entry.name.clone(), windows, frequency, channels, routes)
+    } else if entry.model == "Timers.RenesasRZG_SYC" {
         if !wires.is_empty() {
             return Err(entry.error("timestamp generator has no interrupt output"));
         }
@@ -1226,17 +1255,67 @@ fn map_rzg_timer(machine: &mut Machine, entry: &Entry, controllers: &[Option<&st
         for target in destinations.split('|') {
             let (name, line) = target.trim().split_once('@').ok_or_else(|| entry.error("invalid GTM route"))?;
             let line = number(line.trim())? as usize;
-            if let Some(slot) = machine.bus.scoped_nvic_slot(name) && line < crate::nvic::IRQ_LINES {
-                routes.push(IrqRoute::Nvic { slot, line: line as u8 });
-            } else if let Some(slot) = controllers.iter().position(|controller| *controller == Some(name)) && line < 988 {
-                routes.push(IrqRoute::Gic { slot, line });
-            } else {
-                return Err(entry.error("unknown GTM interrupt destination or line"));
-            }
+            routes.push(rzg_timer_irq_route(machine, entry, controllers, name, line)?);
         }
         Timer::general(entry.name.clone(), windows, frequency, routes)
     };
     machine.bus.map_rzg_timer(device).map_err(|error| entry.error(&error))
+}
+
+fn rzg_timer_numbered_routes(
+    machine: &Machine, entry: &Entry, controllers: &[Option<&str>],
+    wires: Vec<(usize, String)>, outputs: usize,
+) -> Result<Vec<(usize, crate::arm32::rzg_timer::IrqRoute)>, String> {
+    let mut routes = Vec::new();
+    for (_, wire) in wires {
+        let connection = crate::repl_parser::irq_connection(&wire)?;
+        let sources = rzg_timer_irq_numbers(entry, connection.sources.as_deref().unwrap_or_default(), outputs)?;
+        for destination in connection.destinations {
+            if destination.local.is_some() {
+                return Err(entry.error("expected a shared interrupt destination"));
+            }
+            let lines = rzg_timer_irq_numbers(entry, &destination.groups, 988)?;
+            if lines.len() != sources.len() {
+                return Err(entry.error("interrupt routing has mismatched signal counts"));
+            }
+            for (&signal, line) in sources.iter().zip(lines) {
+                routes.push((signal, rzg_timer_irq_route(machine, entry, controllers, destination.name, line)?));
+            }
+        }
+    }
+    Ok(routes)
+}
+
+fn rzg_timer_irq_numbers(
+    entry: &Entry, groups: &[crate::repl_parser::IrqEnd<'_>], limit: usize,
+) -> Result<Vec<usize>, String> {
+    use crate::repl_parser::{IrqEnd, irq_range};
+    let mut result = Vec::new();
+    for group in groups {
+        let (start, end) = match *group {
+            IrqEnd::Number(number) => (number, number),
+            IrqEnd::Range(start, end) => (start, end),
+            IrqEnd::Property(_) => return Err(entry.error("expected a numbered GPT interrupt")),
+        };
+        if start as usize >= limit || end as usize >= limit {
+            return Err(entry.error("GPT interrupt is outside the controller range"));
+        }
+        result.extend(irq_range(start, end).map(|line| line as usize));
+    }
+    Ok(result)
+}
+
+fn rzg_timer_irq_route(
+    machine: &Machine, entry: &Entry, controllers: &[Option<&str>], name: &str, line: usize,
+) -> Result<crate::arm32::rzg_timer::IrqRoute, String> {
+    use crate::arm32::rzg_timer::IrqRoute;
+    if let Some(slot) = machine.bus.scoped_nvic_slot(name) && line < crate::nvic::MAX_IRQ_LINES {
+        Ok(IrqRoute::Nvic { slot, line: line as u16 })
+    } else if let Some(slot) = controllers.iter().position(|controller| *controller == Some(name)) && line < 988 {
+        Ok(IrqRoute::Gic { slot, line })
+    } else {
+        Err(entry.error("unknown RZ/G timer interrupt destination or line"))
+    }
 }
 
 fn parse_arm_peripheral_point(machine: &Machine, entry: &Entry, registration: &str) -> Result<(u32, u64), String> {
@@ -1309,7 +1388,8 @@ fn map_mixed_cortex_m(
     if trustzone {
         nvic.enable_trustzone();
     }
-    nvic.set_external_lines(crate::nvic::IRQ_LINES);
+    let wide_exceptions = matches!(kind.as_str(), "cortex-m33" | "cortex-m55");
+    nvic.set_external_lines(if wide_exceptions { crate::nvic::MAX_IRQ_LINES } else { crate::nvic::IRQ_LINES });
     let identity = PeripheralHandle::default();
     machine.bus.register_cpu_identity(&identity, &kind, Some(CpuRegistrationPoint { slot: Some(slot) }))
         .map_err(|error| entry.error(&format!("register mixed Cortex-M CPU: {error:?}")))?;
@@ -1326,6 +1406,9 @@ fn map_mixed_cortex_m(
         "cortex-m33" => hart.mark_cortex_m33(trustzone)?,
         "cortex-m55" => hart.configure_armv81m(trustzone)?,
         _ => {}
+    }
+    if wide_exceptions {
+        hart.enable_wide_cortex_m_exceptions();
     }
     for (_, command) in init {
         match command.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {

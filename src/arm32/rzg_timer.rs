@@ -1,7 +1,7 @@
 #[derive(Clone, Copy)]
 pub(crate) enum IrqRoute {
     Gic { slot: usize, line: usize },
-    Nvic { slot: usize, line: u8 },
+    Nvic { slot: usize, line: u16 },
 }
 
 #[derive(Clone, Copy)]
@@ -12,7 +12,7 @@ pub(crate) struct Window {
 
 pub(crate) struct Timer {
     pub(crate) windows: Vec<Window>,
-    pub(crate) routes: Vec<IrqRoute>,
+    pub(crate) routes: Vec<(usize, IrqRoute)>,
     pub(crate) name: String,
     state: TimerState,
 }
@@ -20,6 +20,7 @@ pub(crate) struct Timer {
 enum TimerState {
     General(GeneralTimer),
     Timestamp(Timestamp),
+    Gpt(Gpt),
 }
 
 impl Timer {
@@ -32,7 +33,7 @@ impl Timer {
         Self {
             name,
             windows,
-            routes,
+            routes: routes.into_iter().map(|route| (0, route)).collect(),
             state: TimerState::General(GeneralTimer::new(frequency)),
         }
     }
@@ -46,10 +47,25 @@ impl Timer {
         }
     }
 
+    pub(crate) fn gpt(
+        name: String, windows: Vec<Window>, frequency: u32, channels: usize, routes: Vec<(usize, IrqRoute)>,
+    ) -> Self {
+        Self {
+            name,
+            windows,
+            routes,
+            state: TimerState::Gpt(Gpt {
+                frequency,
+                channels: (0..channels).map(|_| GptChannel::default()).collect(),
+            }),
+        }
+    }
+
     pub(crate) fn size(&self) -> u32 {
-        match self.state {
+        match &self.state {
             TimerState::General(_) => 0x24,
             TimerState::Timestamp(_) => 0x10000,
+            TimerState::Gpt(timer) => (timer.channels.len() as u32) * 0x100,
         }
     }
 
@@ -63,13 +79,18 @@ impl Timer {
     }
 
     pub(crate) fn clocked(&self) -> bool {
-        matches!(&self.state, TimerState::General(timer) if timer.enabled)
+        match &self.state {
+            TimerState::General(timer) => timer.enabled,
+            TimerState::Timestamp(_) => false,
+            TimerState::Gpt(timer) => timer.channels.iter().any(|channel| channel.enabled),
+        }
     }
 
-    pub(crate) fn advance(&mut self, now: u128) -> bool {
+    pub(crate) fn advance(&mut self, now: u128) -> u128 {
         match &mut self.state {
-            TimerState::General(timer) => timer.advance(now),
-            TimerState::Timestamp(_) => false,
+            TimerState::General(timer) => u128::from(timer.advance(now)),
+            TimerState::Timestamp(_) => 0,
+            TimerState::Gpt(timer) => timer.advance(now),
         }
     }
 
@@ -77,16 +98,18 @@ impl Timer {
         match &self.state {
             TimerState::General(timer) => timer.read(offset),
             TimerState::Timestamp(timer) => timer.read(offset, now),
+            TimerState::Gpt(timer) => timer.read(offset),
         }
     }
 
-    pub(crate) fn write(&mut self, offset: u32, value: u32, now: u128) -> bool {
+    pub(crate) fn write(&mut self, offset: u32, value: u32, now: u128) -> u128 {
         match &mut self.state {
-            TimerState::General(timer) => timer.write(offset, value, now),
+            TimerState::General(timer) => u128::from(timer.write(offset, value, now)),
             TimerState::Timestamp(timer) => {
                 timer.write(offset, value, now);
-                false
+                0
             }
+            TimerState::Gpt(timer) => timer.write(offset, value, now),
         }
     }
 }
@@ -157,6 +180,113 @@ impl GeneralTimer {
             _ => {}
         }
         false
+    }
+}
+
+struct Gpt {
+    frequency: u32,
+    channels: Vec<GptChannel>,
+}
+
+#[derive(Clone)]
+struct GptChannel {
+    registers: [u32; 41],
+    tick: u128,
+    count: u32,
+    cycle: u32,
+    enabled: bool,
+    overflow: bool,
+    underflow: bool,
+}
+
+impl Default for GptChannel {
+    fn default() -> Self {
+        Self { registers: [0; 41], tick: 0, count: u32::MAX, cycle: u32::MAX,
+            enabled: false, overflow: false, underflow: false }
+    }
+}
+
+impl Gpt {
+    fn advance(&mut self, now: u128) -> u128 {
+        let tick = ticks(now, self.frequency);
+        let mut irqs = 0;
+        for (index, channel) in self.channels.iter_mut().enumerate().filter(|(_, channel)| channel.enabled) {
+            let elapsed = tick.saturating_sub(channel.tick);
+            channel.tick = tick;
+            let up = channel.registers[0x30 / 4] & 1 != 0;
+            let count = u128::from(channel.count.min(channel.cycle));
+            let period = u128::from(channel.cycle).max(1);
+            let distance = if up { period - count } else { count }.max(1);
+            if elapsed >= distance {
+                let remaining = ((elapsed - distance) % period) as u32;
+                if up {
+                    channel.overflow = true;
+                    channel.count = remaining;
+                } else {
+                    channel.underflow = true;
+                    channel.count = channel.cycle - remaining;
+                }
+                irqs |= 1 << (index * 10 + if up { 8 } else { 9 });
+            } else if up {
+                channel.count = channel.count.saturating_add(elapsed as u32);
+            } else {
+                channel.count = channel.count.saturating_sub(elapsed as u32);
+            }
+        }
+        irqs
+    }
+
+    fn read(&self, offset: u32) -> u32 {
+        let index = (offset / 0x100) as usize;
+        let register = offset % 0x100;
+        let channel = &self.channels[index];
+        match register {
+            0x04 | 0x08 => self.channels.iter().enumerate().fold(0, |bits, (i, channel)| {
+                bits | (u32::from(channel.enabled == (register == 0x04)) << i)
+            }),
+            0x3c => (u32::from(channel.overflow) << 6) | (u32::from(channel.underflow) << 7),
+            0x48 => channel.count,
+            0x64 => channel.cycle,
+            _ => channel.registers.get(register as usize / 4).copied().unwrap_or(0),
+        }
+    }
+
+    fn write(&mut self, offset: u32, value: u32, now: u128) -> u128 {
+        let irqs = self.advance(now);
+        let index = (offset / 0x100) as usize;
+        let register = offset % 0x100;
+        if matches!(register, 0x04 | 0x08) {
+            let tick = ticks(now, self.frequency);
+            for (_, channel) in self.channels.iter_mut().enumerate().filter(|(i, _)| value & (1 << i) != 0) {
+                if !channel.enabled {
+                    channel.tick = tick;
+                }
+                channel.enabled = register == 0x04;
+            }
+            return irqs;
+        }
+        let channel = &mut self.channels[index];
+        match register {
+            0x2c => channel.registers[0x2c / 4] = value & 0x0780_0001,
+            0x3c => {
+                channel.overflow &= value & (1 << 6) != 0;
+                channel.underflow &= value & (1 << 7) != 0;
+            }
+            0x48 if !channel.enabled => {
+                if value >= channel.cycle {
+                    channel.overflow = true;
+                    channel.count = channel.cycle;
+                    return irqs | (1 << (index * 10 + 8));
+                }
+                channel.overflow = false;
+                channel.count = value;
+            }
+            0x48 => {}
+            0x64 => channel.cycle = value,
+            _ if let Some(state) = channel.registers.get_mut(register as usize / 4) => *state = value,
+            _ => {}
+        }
+        irqs
     }
 }
 

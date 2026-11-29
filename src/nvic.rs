@@ -1,10 +1,13 @@
 mod mpu;
 
 pub const BASE: u32 = 0xe000_e000;
-pub const HARDFAULT: u8 = 3;
+pub const HARDFAULT: u16 = 3;
 pub const VTOR: u32 = BASE + 0xd08;
 pub const IRQ_LINES: usize = 240;
-const BANKS: usize = IRQ_LINES.div_ceil(32);
+pub const MAX_IRQ_LINES: usize = 480;
+pub const MAX_EXCEPTION: u16 = 15 + MAX_IRQ_LINES as u16;
+const BANKS: usize = MAX_IRQ_LINES.div_ceil(32);
+const LEGACY_BANKS: usize = IRQ_LINES.div_ceil(32);
 const AIRCR: u32 = BASE + 0xd0c;
 const NS_SCS_OFFSET: u32 = 0x20000;
 const ITNS: u32 = BASE + 0x380;
@@ -24,21 +27,21 @@ pub const DHCSR: u32 = 0xe000_edf0;
 const CPACR: u32 = BASE + 0xd88;
 const SYSTEM_PRIORITY: u32 = BASE + 0xd18;
 const SYSTEM_PRIORITY_END: u32 = SYSTEM_PRIORITY + 11;
-const PRIORITY_END: u32 = PRIORITY + IRQ_LINES as u32 - 1;
+const PRIORITY_END: u32 = PRIORITY + MAX_IRQ_LINES as u32 - 1;
 
 #[derive(Clone, Copy, Default)]
-pub struct ActiveExceptions(pub(crate) [u32; 8]);
+pub struct ActiveExceptions(pub(crate) [u32; BANKS + 1]);
 
 impl ActiveExceptions {
-    pub fn contains(&self, exception: u8) -> bool {
-        self.0[usize::from(exception / 32)] & (1 << (exception % 32)) != 0
+    pub fn contains(&self, exception: u16) -> bool {
+        self.0.get(usize::from(exception / 32)).is_some_and(|bank| bank & (1 << (exception % 32)) != 0)
     }
 
-    pub fn insert(&mut self, exception: u8) {
+    pub fn insert(&mut self, exception: u16) {
         self.0[usize::from(exception / 32)] |= 1 << (exception % 32);
     }
 
-    pub fn remove(&mut self, exception: u8) {
+    pub fn remove(&mut self, exception: u16) {
         self.0[usize::from(exception / 32)] &= !(1 << (exception % 32));
     }
 
@@ -104,7 +107,7 @@ pub struct Nvic {
     external_lines: usize,
     enabled: [u32; BANKS],
     pending: [u32; BANKS],
-    priority: [u8; IRQ_LINES],
+    priority: [u8; MAX_IRQ_LINES],
     system_priority: [u8; 12],
     priority_mask: u8,
     priority_group: u8,
@@ -245,7 +248,7 @@ impl Nvic {
             external_lines: IRQ_LINES,
             enabled: [0; BANKS],
             pending: [0; BANKS],
-            priority: [0; IRQ_LINES],
+            priority: [0; MAX_IRQ_LINES],
             system_priority: [0; 12],
             priority_mask,
             priority_group: 0,
@@ -323,10 +326,13 @@ impl Nvic {
             u64::from(self.fault_enables), u64::from(self.cfsr) | (u64::from(self.memory_fault_address) << 32), u64::from(self.hfsr),
             u64::from(self.cache_selector), u64::from(self.demcr), u64::from(self.mpu.is_some()), u64::from(self.nrf_mpu.is_some()),
         ])?;
-        write_words(output, &self.enabled.map(u64::from))?;
-        write_words(output, &self.pending.map(u64::from))?;
-        write_words(output, &self.active.0.map(u64::from))?;
-        output.write_all(&self.priority)?;
+        let (banks, active_banks, priorities) = self.snapshot_widths();
+        for bank in [&self.enabled[..banks], &self.pending[..banks], &self.active.0[..active_banks]] {
+            for &entry in bank {
+                write_words(output, &[u64::from(entry)])?;
+            }
+        }
+        output.write_all(&self.priority[..priorities])?;
         output.write_all(&self.system_priority)?;
         if let Some(mpu) = &self.mpu {
             write_words(output, &[u64::from(mpu.count), u64::from(mpu.enabled), u64::from(mpu.selected)])?;
@@ -377,13 +383,14 @@ impl Nvic {
         self.hfsr = word(hfsr)?;
         self.cache_selector = word(cache)?;
         self.demcr = word(demcr)?;
-        for bank in [&mut self.enabled, &mut self.pending, &mut self.active.0] {
+        let (banks, active_banks, priorities) = self.snapshot_widths();
+        for bank in [&mut self.enabled[..banks], &mut self.pending[..banks], &mut self.active.0[..active_banks]] {
             for entry in bank {
                 let [value] = read_words(input)?;
                 *entry = word(value)?;
             }
         }
-        input.read_exact(&mut self.priority)?;
+        input.read_exact(&mut self.priority[..priorities])?;
         input.read_exact(&mut self.system_priority)?;
         if let Some(mpu) = &mut self.mpu {
             let [count, enabled, selected] = read_words(input)?;
@@ -443,7 +450,7 @@ impl Nvic {
         self.security.as_ref().is_some_and(|security| security.bfhfnmins)
     }
 
-    pub fn exception_targets_nonsecure(&self, exception: u8, source_secure: bool) -> bool {
+    pub fn exception_targets_nonsecure(&self, exception: u16, source_secure: bool) -> bool {
         let Some(security) = &self.security else { return false };
         match exception {
             2 | 5 => security.bfhfnmins,
@@ -682,20 +689,32 @@ impl Nvic {
         }
     }
 
+    fn snapshot_widths(&self) -> (usize, usize, usize) {
+        if self.external_lines <= IRQ_LINES {
+            (LEGACY_BANKS, LEGACY_BANKS, IRQ_LINES)
+        } else {
+            (BANKS, BANKS + 1, MAX_IRQ_LINES)
+        }
+    }
+
     pub fn set_external_lines(&mut self, lines: usize) {
-        self.external_lines = lines.min(IRQ_LINES);
+        self.external_lines = lines.min(MAX_IRQ_LINES);
     }
 
     pub fn enable_extended_lines(&mut self) {
         self.set_external_lines(48);
     }
 
-    pub(crate) fn set_external_line(&mut self, line: u8, high: bool) {
+    pub(crate) fn set_external_line(&mut self, line: u16, high: bool) {
         let active = self.active.clone();
-        self.set_line(line, high, &active);
+        self.set_irq(line, high, &active);
     }
 
     pub fn set_line(&mut self, line: u8, high: bool, active: &ActiveExceptions) {
+        self.set_irq(u16::from(line), high, active);
+    }
+
+    fn set_irq(&mut self, line: u16, high: bool, active: &ActiveExceptions) {
         if high && usize::from(line) < self.external_lines && !active.contains(16 + line) {
             self.pend(usize::from(line / 32), 1 << (line % 32));
         }
@@ -715,25 +734,25 @@ impl Nvic {
         }
     }
 
-    pub fn force_hard_fault(&mut self) -> u8 {
+    pub fn force_hard_fault(&mut self) -> u16 {
         self.hfsr |= 1 << 30;
         3
     }
 
-    pub fn priority(&self, exception: u8) -> u8 {
+    pub fn priority(&self, exception: u16) -> u8 {
         match exception {
             4..=15 => self.system_priority[usize::from(exception - 4)],
-            16..=255 => self.priority[usize::from(exception - 16)],
+            16..=MAX_EXCEPTION => self.priority[usize::from(exception - 16)],
             _ => 0,
         }
     }
 
-    pub fn next_irq(&self, active: &ActiveExceptions) -> Option<(u8, u8)> {
+    pub fn next_irq(&self, active: &ActiveExceptions) -> Option<(u16, u8)> {
         let mut selected = None;
-        for bank in 0..BANKS {
+        for bank in 0..self.external_lines.div_ceil(32) {
             let mut candidates = self.enabled[bank] & self.pending[bank];
             while candidates != 0 {
-                let line = ((bank * 32) as u32 + candidates.trailing_zeros()) as u8;
+                let line = ((bank * 32) as u32 + candidates.trailing_zeros()) as u16;
                 candidates &= candidates - 1;
                 let priority = self.priority[usize::from(line)];
                 if !active.contains(16 + line) && selected.is_none_or(|(_, best)| priority < best) {
@@ -744,7 +763,7 @@ impl Nvic {
         selected
     }
 
-    pub fn acknowledge(&mut self, line: u8) {
+    pub fn acknowledge(&mut self, line: u16) {
         self.pending[usize::from(line / 32)] &= !(1 << (line % 32));
     }
 
@@ -857,7 +876,7 @@ impl Nvic {
         }
     }
 
-    pub fn fault_enabled(&self, exception: u8) -> bool {
+    pub fn fault_enabled(&self, exception: u16) -> bool {
         self.fault_enables & (1 << (exception + 12)) != 0
     }
 
@@ -981,7 +1000,7 @@ impl Nvic {
             {
                 let first_line = (active_offset / 4) as usize * 32;
                 return Some((first_line..(first_line + 32).min(self.external_lines))
-                    .fold(0, |value, line| value | (u32::from(self.active.contains(16 + line as u8)) << (line % 32))));
+                    .fold(0, |value, line| value | (u32::from(self.active.contains(16 + line as u16)) << (line % 32))));
             }
             if let Some((base, bank)) = Self::bank(address) {
                 if bank * 32 >= self.external_lines {
@@ -1168,6 +1187,22 @@ impl Nvic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acknowledges_interrupts_above_255_without_aliasing_low_lines() {
+        let mut nvic = Nvic::new(0xff, None);
+        nvic.set_external_lines(MAX_IRQ_LINES);
+        let line = 318u16;
+        let bit = 1 << (line % 32);
+        assert!(nvic.write(ENABLE + u32::from(line / 32) * 4, 4, bit));
+        nvic.set_external_line(line, true);
+        assert_eq!(nvic.next_irq(&ActiveExceptions::default()), Some((line, 0)));
+        let mut active = ActiveExceptions::default();
+        active.insert(16 + line);
+        assert_eq!(nvic.next_irq(&active), None);
+        nvic.acknowledge(line);
+        assert_eq!(nvic.next_irq(&ActiveExceptions::default()), None);
+    }
 
     #[test]
     fn aircr_requires_key_and_splits_preemption_from_subpriority() {

@@ -3,9 +3,9 @@ use crate::machine::VIRTUAL_STEPS_PER_SECOND;
 
 use crate::bus::CORTEX_M_STEP_HZ;
 
-pub const NMI: u8 = 2;
-pub const PENDSV: u8 = 14;
-pub const SYSTICK: u8 = 15;
+pub const NMI: u16 = 2;
+pub const PENDSV: u16 = 14;
+pub const SYSTICK: u16 = 15;
 const CSR: u32 = 0xe000_e010;
 const RELOAD: u32 = 0xe000_e014;
 const CURRENT: u32 = 0xe000_e018;
@@ -226,7 +226,7 @@ impl SysTick {
             | (u64::from(self.pendsv_pending) << PENDSV)
     }
 
-    pub fn pending(&self, exception: u8) -> bool {
+    pub fn pending(&self, exception: u16) -> bool {
         match exception {
             NMI => self.nmi_pending,
             PENDSV => self.pendsv_pending,
@@ -235,7 +235,7 @@ impl SysTick {
         }
     }
 
-    pub fn acknowledge(&mut self, exception: u8) {
+    pub fn acknowledge(&mut self, exception: u16) {
         match exception {
             NMI => self.nmi_pending = false,
             PENDSV => self.pendsv_pending = false,

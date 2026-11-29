@@ -8,7 +8,7 @@ use std::io::Write;
 
 use crate::{
     bus::{Bus, BusError},
-    nvic::{ActiveExceptions, HARDFAULT, IRQ_LINES, Nvic},
+    nvic::{ActiveExceptions, HARDFAULT, IRQ_LINES, MAX_EXCEPTION, MAX_IRQ_LINES, Nvic},
     systick::{NMI, PENDSV, SYSTICK, SysTick},
 };
 
@@ -31,7 +31,7 @@ pub(crate) struct ThumbBoundary {
     pub phase: InstructionBoundary,
     pub pc: u32,
     pub itstate: u8,
-    pub active_exception: u8,
+    pub active_exception: u16,
     pub exception_depth: u32,
 }
 
@@ -92,12 +92,13 @@ pub struct Thumb {
     pub(crate) arm_memory_context: Option<(usize, bool, bool)>,
     pub(crate) arm_branch_taken: bool,
     fp_active: bool,
-    active_exception: u8,
+    active_exception: u16,
     active_exceptions: ActiveExceptions,
     interrupts_masked: bool,
     sleep: Sleep,
     event: bool,
-    pending: [u32; IRQ_LINES.div_ceil(32)],
+    pending: [u32; MAX_IRQ_LINES.div_ceil(32)],
+    wide_exceptions: bool,
     system_pending: u64,
     invalid_thumb_state: bool,
     locked_up: bool,
@@ -171,8 +172,13 @@ impl Thumb {
             u64::from(self.msp), u64::from(self.psp),
         ])?;
         write_words(output, &self.fp.map(u64::from))?;
-        write_words(output, &self.pending.map(u64::from))?;
-        write_words(output, &self.active_exceptions.0.map(u64::from))
+        let (pending, active) = self.snapshot_exception_banks();
+        for bank in [&self.pending[..pending], &self.active_exceptions.0[..active]] {
+            for &entry in bank {
+                write_words(output, &[u64::from(entry)])?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn load_snapshot(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
@@ -196,7 +202,11 @@ impl Thumb {
         self.fpscr = fpscr as u32;
         self.fpdscr_ns = (fpscr >> 32) as u32;
         self.fp_active = read_bool(fp_active)?;
-        self.active_exception = byte(active)?;
+        let limit = if self.wide_exceptions { MAX_EXCEPTION } else { 255 };
+        if active > u64::from(limit) {
+            return Err(invalid("invalid active Cortex-M exception"));
+        }
+        self.active_exception = active as u16;
         self.interrupts_masked = read_bool(primask)?;
         self.sleep = match sleep {
             0 => Sleep::Running,
@@ -227,13 +237,26 @@ impl Thumb {
             let [value] = read_words(input)?;
             *state = word(value)?;
         }
-        for registers in [&mut self.pending, &mut self.active_exceptions.0] {
+        let (pending, active) = self.snapshot_exception_banks();
+        for registers in [&mut self.pending[..pending], &mut self.active_exceptions.0[..active]] {
             for register in registers {
                 let [value] = read_words(input)?;
                 *register = word(value)?;
             }
         }
         Ok(())
+    }
+
+    fn snapshot_exception_banks(&self) -> (usize, usize) {
+        if self.wide_exceptions {
+            (self.pending.len(), self.active_exceptions.0.len())
+        } else {
+            (IRQ_LINES.div_ceil(32), IRQ_LINES.div_ceil(32))
+        }
+    }
+
+    pub(crate) fn enable_wide_exceptions(&mut self) {
+        self.wide_exceptions = true;
     }
 
     pub(crate) fn enable_armv81m(&mut self) {
@@ -243,6 +266,7 @@ impl Thumb {
 
     pub fn reset_state(&mut self) {
         *self = Self {
+            wide_exceptions: self.wide_exceptions,
             vectors: self.vectors,
             thumb2: self.thumb2,
             cortex_m3: self.cortex_m3,
@@ -471,7 +495,7 @@ impl Thumb {
             | u32::from(self.active_exception)
     }
 
-    pub fn lockup_state(&self) -> (bool, u8, u8) {
+    pub fn lockup_state(&self) -> (bool, u8, u16) {
         (
             self.locked_up,
             (self.active_exceptions.depth() as u8).saturating_sub(u8::from(
@@ -615,7 +639,7 @@ impl Thumb {
 
     fn exception_entry_m0(
         &mut self,
-        mut exception: u8,
+        mut exception: u16,
         return_pc: u32,
         r: &mut [u32; 32],
         bus: &mut Bus,
@@ -679,13 +703,13 @@ impl Thumb {
         }
     }
 
-    fn take_exception_vector(&mut self, mut exception: u8, bus: &Bus) -> u32 {
+    fn take_exception_vector(&mut self, mut exception: u16, bus: &Bus) -> u32 {
         let vector_base = bus
             .nvic
             .as_ref()
             .and_then(Nvic::vector_base)
             .unwrap_or_else(|| self.vector_base());
-        let read_vector = |exception: u8| {
+        let read_vector = |exception: u16| {
             vector_base
                 .checked_add(u32::from(exception) * 4)
                 .and_then(|vector| bus.read_ram::<4>(vector).ok())
@@ -708,7 +732,7 @@ impl Thumb {
         }
     }
 
-    fn exception_priority(bus: &Bus, exception: u8) -> i16 {
+    fn exception_priority(bus: &Bus, exception: u16) -> i16 {
         match exception {
             0 => 256,
             NMI => -2,
@@ -721,14 +745,14 @@ impl Thumb {
         }
     }
 
-    fn active_handler(bus: &Bus, active: ActiveExceptions) -> u8 {
-        (NMI..=255)
+    fn active_handler(bus: &Bus, active: ActiveExceptions) -> u16 {
+        (NMI..=MAX_EXCEPTION)
             .filter(|number| active.contains(*number))
             .min_by_key(|&number| Self::exception_priority(bus, number))
             .unwrap_or(0)
     }
 
-    fn pending_configurable(bus: &Bus, active: ActiveExceptions, current: u8) -> Option<u8> {
+    fn pending_configurable(bus: &Bus, active: ActiveExceptions, current: u16) -> Option<u16> {
         let external = bus
             .nvic
             .as_ref()
@@ -749,7 +773,7 @@ impl Thumb {
             .min_by_key(|&exception| (Self::exception_priority(bus, exception), exception))
     }
 
-    fn acknowledge(&mut self, exception: u8, bus: &mut Bus) {
+    fn acknowledge(&mut self, exception: u16, bus: &mut Bus) {
         match exception {
             NMI | PENDSV | SYSTICK => bus.systick.as_mut().unwrap().acknowledge(exception),
             HARDFAULT => bus.nvic.as_mut().unwrap().set_hardfault_pending(false),
@@ -821,7 +845,7 @@ impl Thumb {
             let valid_mode = if target != 0xffff_fff1 {
                 previous == 0 && remaining.is_empty()
             } else {
-                previous != 0 && previous <= u8::MAX.into() && remaining.contains(previous as u8)
+                previous != 0 && previous <= u32::from(MAX_EXCEPTION) && remaining.contains(previous as u16)
             };
             if xpsr & (1 << 24) == 0 || !valid_mode || pc & 1 != 0 {
                 if self.active_exception == NMI && remaining.contains(HARDFAULT) {
@@ -845,7 +869,7 @@ impl Thumb {
             r[13] = stack.wrapping_add(32 + ((xpsr >> 7) & 4));
             r[14] = lr;
             self.set_apsr(xpsr);
-            self.active_exception = previous as u8;
+            self.active_exception = previous as u16;
             self.active_exceptions = remaining;
             self.invalid_thumb_state = false;
             return Ok(pc);
@@ -905,7 +929,7 @@ impl Thumb {
         }
     }
 
-    fn can_take_sync_exception(&self, exception: u8, nvic: &Nvic) -> bool {
+    fn can_take_sync_exception(&self, exception: u16, nvic: &Nvic) -> bool {
         let priority = |exception| nvic.preemption_priority(nvic.priority(exception));
         let candidate = priority(exception);
         !self.faultmask && !self.interrupts_masked
@@ -914,7 +938,7 @@ impl Thumb {
                 || (self.active_exception > HARDFAULT && candidate < priority(self.active_exception)))
     }
 
-    fn thumb2_exception_priority(&self, bus: &Bus, exception: u8) -> (i16, u8) {
+    fn thumb2_exception_priority(&self, bus: &Bus, exception: u16) -> (i16, u16) {
         let priority = match exception {
             NMI => -2,
             HARDFAULT => -1,
@@ -923,7 +947,7 @@ impl Thumb {
         (priority, exception)
     }
 
-    fn vector_address(&self, bus: &Bus, exception: u8, nonsecure: bool) -> Result<u32, String> {
+    fn vector_address(&self, bus: &Bus, exception: u16, nonsecure: bool) -> Result<u32, String> {
         let base = if nonsecure {
             bus.nvic.as_ref().and_then(Nvic::nonsecure_vector_base).unwrap_or(0)
         } else {
@@ -941,7 +965,7 @@ impl Thumb {
 
     fn exception_entry(
         &mut self,
-        exception: u8,
+        exception: u16,
         return_pc: u32,
         r: &mut [u32; 32],
         bus: &mut Bus,
@@ -1136,12 +1160,12 @@ impl Thumb {
         &mut self,
         token: u32,
         remaining: ActiveExceptions,
-        fault: u8,
+        fault: u16,
         r: &mut [u32; 32],
         bus: &mut Bus,
     ) -> Result<u32, String> {
         self.active_exceptions = remaining;
-        self.active_exception = (2..=u8::MAX).filter(|&number| remaining.contains(number))
+        self.active_exception = (2..=MAX_EXCEPTION).filter(|&number| remaining.contains(number))
             .min_by_key(|&number| self.thumb2_exception_priority(bus, number)).unwrap_or(0);
         let nvic = bus.nvic.as_mut().ok_or("exception return requires NVIC")?;
         nvic.set_active(remaining);
@@ -1226,7 +1250,10 @@ impl Thumb {
             r[13] = stack.wrapping_add(8);
             self.secure_fp_active = retpsr & (1 << 20) != 0;
             self.invalid_thumb_state = false;
-            let restored = (retpsr & 0x1ff) as u8;
+            let restored = (retpsr & 0x1ff) as u16;
+            if restored > MAX_EXCEPTION {
+                return self.exception_return_fault(target, self.active_exceptions, 6, r, bus);
+            }
             if self.active_exception != 0 {
                 self.active_exceptions.remove(self.active_exception);
             }
@@ -1327,7 +1354,7 @@ impl Thumb {
                 previous == 0 && remaining.is_empty()
             } else {
                 previous != 0
-                    && u8::try_from(previous).is_ok_and(|exception| remaining.contains(exception))
+                    && u16::try_from(previous).is_ok_and(|exception| remaining.contains(exception))
             };
             if !valid_mode && self.thumb2 {
                 return self.exception_return_fault(target, remaining, 6, r, bus);
@@ -1378,7 +1405,7 @@ impl Thumb {
             self.faultmask = false;
             self.set_apsr(xpsr);
             self.itstate = (((xpsr >> 25) & 3) | ((xpsr >> 8) & 0xfc)) as u8;
-            self.active_exception = previous as u8;
+            self.active_exception = previous as u16;
             self.active_exceptions = remaining;
             if let Some(nvic) = bus.nvic.as_mut() {
                 nvic.set_active(remaining);
@@ -1779,7 +1806,7 @@ impl Thumb {
         registers: &mut [u32; 32],
         bus: &mut Bus,
     ) -> Result<u32, String> {
-        const USAGEFAULT: u8 = 6;
+        const USAGEFAULT: u16 = 6;
         let nvic = bus.nvic.as_mut().ok_or("invalid Thumb state requires NVIC")?;
         nvic.record_instruction_fault(true);
         let exception = if nvic.fault_enabled(USAGEFAULT) && self.can_take_sync_exception(USAGEFAULT, nvic) {
@@ -1818,7 +1845,7 @@ impl Thumb {
             let step = bus.thumb_fetch(*pc).map_err(InstructionError::Host)
                 .and_then(|instruction| self.step_fetched(instruction, pc, r, bus, output));
             if let Some((address, execute)) = bus.take_thumb_mpu_fault() {
-                const MEMMANAGE: u8 = 4;
+                const MEMMANAGE: u16 = 4;
                 self.itstate = fault_itstate;
                 let nvic = bus.nvic.as_mut().ok_or("MPU fault requires NVIC")?;
                 nvic.record_memory_fault(address, execute);
@@ -1836,7 +1863,7 @@ impl Thumb {
                 return Ok(ThumbStep::Exception);
             }
             if let Some(address) = bus.take_thumb_data_fault() {
-                const BUSFAULT: u8 = 5;
+                const BUSFAULT: u16 = 5;
                 self.itstate = fault_itstate;
                 let nvic = bus.nvic.as_mut().ok_or("precise bus fault requires NVIC")?;
                 nvic.record_precise_bus_fault(address, false);
@@ -2515,7 +2542,7 @@ impl Thumb {
                         if (self.cortex_m3 || self.cortex_m33)
                             && let Some(nvic) = bus.nvic.as_mut().filter(|nvic| self.cortex_m3 || !nvic.fpu_access())
                         {
-                            const USAGEFAULT: u8 = 6;
+                            const USAGEFAULT: u16 = 6;
                             nvic.record_fault(None);
                             let exception = if nvic.fault_enabled(USAGEFAULT) && self.can_take_sync_exception(USAGEFAULT, nvic) {
                                 USAGEFAULT

@@ -4167,6 +4167,10 @@ impl Hart {
         self.monitor_halted || self.reset_held
     }
 
+    pub(crate) fn enable_wide_cortex_m_exceptions(&mut self) {
+        self.thumb.as_mut().expect("configured Cortex-M CPU").enable_wide_exceptions();
+    }
+
     pub fn configure_cortex_m(&mut self, vectors: Option<u32>, thumb2: bool) {
         let mut thumb = Thumb::new(vectors);
         thumb.thumb2 = thumb2;
@@ -6433,7 +6437,7 @@ mod tests {
         assert_eq!(machine.primary.registers[13], 0x100000);
         assert_eq!(
             machine.primary.thumb.as_ref().unwrap().lockup_state(),
-            (false, 0, handler)
+            (false, 0, u16::from(handler))
         );
         assert_eq!(machine.bus.read::<4>(0xe000_ed28).unwrap(), 1 << 12);
         assert_eq!(

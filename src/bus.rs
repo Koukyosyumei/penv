@@ -216,6 +216,7 @@ enum TesterPort {
     RenesasSci(usize),
     Samd5(usize),
     NxpFlexcomm(usize),
+    RzgScifa(usize),
 }
 
 #[derive(Clone)]
@@ -575,6 +576,7 @@ pub struct Bus {
     arm_global_timers: Vec<crate::arm32::global_timer::GlobalTimer>,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
     rzg_timers: Vec<crate::arm32::rzg_timer::Timer>,
+    rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
     pub(crate) arm_rtc_epoch: u32,
@@ -1382,6 +1384,7 @@ impl Bus {
             .chain(self.traceable_memory.iter().map(|(name, ..)| name.as_str()))
             .chain(self.rv64_devices.uarts.iter().map(|uart| uart.name()))
             .chain(self.cadence_uarts.iter().map(|uart| uart.name.as_str()))
+            .chain(self.rzg_scifas.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
             .chain(self.samd5_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_icu.iter().map(|icu| icu.name.as_str()))
@@ -2893,6 +2896,21 @@ impl Bus {
         Ok(())
     }
 
+    fn check_scoped_peripheral_range(&self, base: u32, size: u32, harts: u64) -> Result<(), String> {
+        if harts == 0 {
+            return self.check_peripheral_range(base, size);
+        }
+        let start = u64::from(base);
+        let end = start + u64::from(size);
+        if base & 3 != 0 || end > 1 << 32 || self.unscoped_overlaps(start, end)
+            || self.aliases.iter().any(|alias| alias.harts & harts != 0
+                && start < alias.base + alias.length as u64 && alias.base < end)
+        {
+            return Err(format!("invalid or overlapping scoped peripheral at {base:#010x}"));
+        }
+        Ok(())
+    }
+
     pub fn map_gpio_led(&mut self, name: String, gpio: u32, pin: u8) {
         self.f4_gpio_leds.push((name, gpio, pin));
     }
@@ -3794,6 +3812,9 @@ impl Bus {
             })
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.rzg_scifas.iter().any(|uart| uart.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_scifa::Scifa::SIZE)
+            }))
             || self.rzg_timers.iter().any(|timer| timer.windows.iter().any(|window| {
                 overlaps_range(start, end, window.base, timer.size())
             }))
@@ -4663,9 +4684,43 @@ impl Bus {
         }
     }
 
+    pub(crate) fn map_rzg_scifa(&mut self, uart: crate::arm32::rzg_scifa::Scifa) -> Result<(), String> {
+        for window in &uart.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_scifa::Scifa::SIZE, window.harts)?;
+        }
+        self.rzg_scifas.push(uart);
+        Ok(())
+    }
+
+    fn refresh_rzg_scifa_irq(&mut self, index: usize) {
+        let signals = self.rzg_scifas[index].irqs();
+        for i in 0..self.rzg_scifas[index].routes.len() {
+            let (signal, route) = self.rzg_scifas[index].routes[i];
+            self.route_rzg_interrupt(route, signals & (1 << signal) != 0);
+        }
+    }
+
+    fn route_rzg_interrupt(&mut self, route: crate::arm32::rzg_timer::IrqRoute, high: bool) {
+        use crate::arm32::rzg_timer::IrqRoute;
+        match route {
+            IrqRoute::Gic { slot, line } => {
+                if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                    gic.set_shared(line, high);
+                }
+            }
+            IrqRoute::Nvic { slot, line } => {
+                let controller = if self.active_scoped_nvic == Some(slot) { self.nvic.as_mut() }
+                    else { self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic) };
+                if let Some(nvic) = controller {
+                    nvic.set_external_line(line, high);
+                }
+            }
+        }
+    }
+
     pub(crate) fn map_rzg_timer(&mut self, timer: crate::arm32::rzg_timer::Timer) -> Result<(), String> {
         for window in &timer.windows {
-            self.check_peripheral_range(window.base, timer.size())?;
+            self.check_scoped_peripheral_range(window.base, timer.size(), window.harts)?;
         }
         self.rzg_timers.push(timer);
         Ok(())
@@ -4673,6 +4728,7 @@ impl Bus {
 
     pub(crate) fn rzg_timer_running(&self) -> bool {
         self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
+            || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
     }
 
     pub(crate) fn advance_rzg_timers(&mut self) {
@@ -4681,29 +4737,24 @@ impl Bus {
         }
         let now = self.monitor_time_ns(self.uart_clock_step);
         for index in 0..self.rzg_timers.len() {
-            if self.rzg_timers[index].advance(now) {
-                self.pulse_rzg_timer(index);
+            let signals = self.rzg_timers[index].advance(now);
+            if signals != 0 {
+                self.pulse_rzg_timer(index, signals);
+            }
+        }
+        for index in 0..self.rzg_scifas.len() {
+            if self.rzg_scifas[index].advance(now) {
+                self.refresh_rzg_scifa_irq(index);
             }
         }
     }
 
-    fn pulse_rzg_timer(&mut self, index: usize) {
-        use crate::arm32::rzg_timer::IrqRoute;
-        for route in 0..self.rzg_timers[index].routes.len() {
-            match self.rzg_timers[index].routes[route] {
-                IrqRoute::Gic { slot, line } => {
-                    if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
-                        gic.set_shared(line, true);
-                        gic.set_shared(line, false);
-                    }
-                }
-                IrqRoute::Nvic { slot, line } => {
-                    let controller = if self.active_scoped_nvic == Some(slot) { self.nvic.as_mut() }
-                        else { self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic) };
-                    if let Some(nvic) = controller {
-                        nvic.set_external_line(line, true);
-                    }
-                }
+    fn pulse_rzg_timer(&mut self, index: usize, signals: u128) {
+        for i in 0..self.rzg_timers[index].routes.len() {
+            let (signal, route) = self.rzg_timers[index].routes[i];
+            if signals & (1 << signal) != 0 {
+                self.route_rzg_interrupt(route, true);
+                self.route_rzg_interrupt(route, false);
             }
         }
     }
@@ -5441,7 +5492,7 @@ impl Bus {
                 self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic)
             };
             if let Some(nvic) = nvic {
-                nvic.set_external_line(irq, level);
+                nvic.set_external_line(irq.into(), level);
             }
         }
     }
@@ -5645,12 +5696,12 @@ impl Bus {
         use crate::systick::{ICSR, NMI, PENDSV, SYSTICK};
 
         self.validate_nvic_name(target)?;
-        let pending = match u8::try_from(exception) {
+        let pending = match u16::try_from(exception) {
             Ok(irq @ 16..=47) => {
                 self.nvic
                     .as_mut()
                     .unwrap()
-                    .set_line(irq - 16, true, &ActiveExceptions::default());
+                    .set_external_line(irq - 16, true);
                 return Ok(());
             }
             Ok(crate::nvic::HARDFAULT) => {
@@ -7810,6 +7861,11 @@ impl Bus {
             self.miv_uart.as_mut().unwrap().queue_input(bytes.collect());
             return Ok(());
         }
+        if let TesterPort::RzgScifa(index) = port {
+            self.rzg_scifas[index].queue(bytes);
+            self.refresh_rzg_scifa_irq(index);
+            return Ok(());
+        }
         if let TesterPort::NxpFlexcomm(index) = port {
             self.nxp_flexcomms[index].queue_input(bytes);
             self.refresh_nxp_flexcomm_irq(index);
@@ -7988,6 +8044,8 @@ impl Bus {
             Ok(TesterPort::Ns16550)
         } else if self.miv_uart.as_ref().is_some_and(|uart| uart.name == name) {
             Ok(TesterPort::MiV)
+        } else if let Some(index) = self.rzg_scifas.iter().position(|uart| uart.name == name) {
+            Ok(TesterPort::RzgScifa(index))
         } else if let Some(index) = self.nxp_flexcomms.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::NxpFlexcomm(index))
         } else if let Some(index) = self.samd5_uarts.iter().position(|uart| uart.name == name) {
@@ -8777,7 +8835,7 @@ impl Bus {
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9956,6 +10014,13 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if let Some((index, offset)) = self.rzg_scifas.iter().enumerate().find_map(|(index, uart)| {
+            uart.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let value = self.rzg_scifas[index].read(offset, N);
+            self.refresh_rzg_scifa_irq(index);
+            return Ok(value);
+        }
         let address = self.redirect_address(u64::from(address), N)
             .and_then(|translated| u32::try_from(translated).ok())
             .ok_or(BusError::Unmapped(address, N))?;
@@ -11165,6 +11230,18 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if let Some((index, offset)) = self.rzg_scifas.iter().enumerate().find_map(|(index, uart)| {
+            uart.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some(byte) = self.rzg_scifas[index].write(offset, width, value, now) {
+                uart.write_all(&[byte]).map_err(BusError::Output)?;
+                let console = self.monitor_log_enabled(1);
+                self.observe_uart_output(TesterPort::RzgScifa(index), &[byte], console);
+            }
+            self.refresh_rzg_scifa_irq(index);
+            return Ok(());
+        }
         let address = self.redirect_address(u64::from(address), width)
             .and_then(|translated| u32::try_from(translated).ok())
             .ok_or(BusError::Unmapped(address, width))?;
@@ -11381,8 +11458,9 @@ impl Bus {
             let (aligned, shift) = (offset & !3, (offset & 3) * 8);
             let value = if width == 4 { value }
                 else { (timer.read(aligned, now) & !(0xff << shift)) | ((value & 0xff) << shift) };
-            if timer.write(aligned, value, now) {
-                self.pulse_rzg_timer(index);
+            let signals = timer.write(aligned, value, now);
+            if signals != 0 {
+                self.pulse_rzg_timer(index, signals);
             }
             return Ok(());
         }
