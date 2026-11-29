@@ -18,6 +18,8 @@ pub(crate) mod cadence_wdt;
 pub(crate) mod sp804;
 pub(crate) mod spi_nor;
 pub(crate) mod sysctl;
+pub(crate) mod versatile_irq;
+pub(crate) mod smc91x;
 pub(crate) mod pmu;
 pub(crate) mod max30208;
 pub(crate) mod cadence_ttc;
@@ -2054,10 +2056,11 @@ impl Cpu {
         let (gic_irq, gic_fiq) = bus
             .arm_gic_for_cpu(slot)
             .map_or((false, false), |(gic, local)| gic.cpu_inputs(local));
+        let (vic_irq, vic_fiq) = bus.versatile_cpu_inputs(slot);
         let (virtual_irq, virtual_fiq) = self.virtual_interrupt_inputs(bus, slot);
         let debug_mode = self.debugger_attached && self.should_enter_debug_mode;
-        let fiq = !debug_mode && (self.interrupt_inputs[1] || gic_fiq);
-        let irq = !debug_mode && (self.interrupt_inputs[0] || gic_irq);
+        let fiq = !debug_mode && (self.interrupt_inputs[1] || gic_fiq || vic_fiq);
+        let irq = !debug_mode && (self.interrupt_inputs[0] || gic_irq || vic_irq);
         let (virtual_irq, virtual_fiq) = (virtual_irq && !debug_mode, virtual_fiq && !debug_mode);
         if debug_mode {
             self.sleep = Sleep::Awake;

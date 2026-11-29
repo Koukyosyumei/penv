@@ -472,6 +472,7 @@ impl Session {
         }
         self.named_machines.generated.extend(boot.generated_repl);
         *draft = boot.inline_repl;
+        next.capture_monitor_reset_harts();
         *machine = next;
         Ok(())
     }
@@ -1205,7 +1206,8 @@ enum Action {
     UartTransmitDelay(String, Option<u64>),
     BusFaultingProperty(String, String, String),
     AllowPrivates(bool),
-    MachineReset(Vec<ResetHook>),
+    MachineReset(PathBuf),
+    HostSleep(Duration),
     ReadScalar(u64, ScalarWidth),
     WriteScalar(u64, ScalarWidth, u32),
     Tag(u32, u32, u64, bool, String, bool),
@@ -1380,11 +1382,6 @@ pub(crate) fn is_static_memory_script(commands: &[RuntimeCommand]) -> bool {
         && commands
             .iter()
             .all(|command| matches!(command.action, Action::BusScalar(_) | Action::FindBytes(_)))
-}
-
-enum ResetHook {
-    Sleep(Duration),
-    Log(String),
 }
 
 #[derive(Clone, Copy)]
@@ -2347,6 +2344,8 @@ fn run_commands<'a>(
             Action::ClicGpio(name, id, asserted) => {
                 if let Some(result) = machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted) {
                     result.map(|()| None)
+                } else if let Some(result) = machine.bus.drive_versatile_irq(name, *id, *asserted) {
+                    result.map(|()| None)
                 } else if let Some(result) = machine.drive_arm_cpu_interrupt(name, *id, *asserted) {
                     result.map(|()| None)
                 } else {
@@ -2374,7 +2373,9 @@ fn run_commands<'a>(
                     _ => machine,
                 };
                 let controller = device.strip_prefix("sysbus.").unwrap_or(device);
-                if let Some(result) = target.bus.connect_arm_gem(controller, transport) {
+                if let Some(result) = target.bus.connect_arm_gem(controller, transport)
+                    .or_else(|| target.bus.connect_smc91x(controller, transport))
+                {
                     result?;
                 } else if controller == "ethernet" {
                     target.bus.connect_local_rv64_ethernet(transport)?;
@@ -2791,26 +2792,41 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::MachineReset(hooks) => (|| {
-                let mut live_hooks = Vec::new();
-                let hooks = if hooks.is_empty() && let Some(body) = session.macros.get("reset") {
-                    read_reset_hooks(body, &mut live_hooks)?;
-                    live_hooks.as_slice()
-                } else {
-                    hooks.as_slice()
-                };
-                machine.reset_cortex_m_machine()?;
-                for hook in hooks {
-                    match hook {
-                        ResetHook::Sleep(duration) => std::thread::sleep(*duration),
-                        ResetHook::Log(message) => {
-                            crate::monitor_log::record(1, message);
-                            writeln!(output.output, "{message}").map_err(|e| e.to_string())?;
+            Action::MachineReset(root) => (|| {
+                let reset = if let Some(body) = session.macros.get("reset") {
+                    let mut state = deferred_script_state(&body.script, session);
+                    expand_macro("reset", &mut state, root)?;
+                    validate_deferred_commands(&state.boot, depth, false)?;
+                    for entry in &state.boot.runtime {
+                        match &entry.action {
+                            Action::LoadMonitorElf(asset, _, root, _)
+                            | Action::LoadMonitorBinary(asset, _, root, _)
+                            | Action::LoadMonitorSymbols(asset, root, _)
+                            | Action::LoadScopedHex(asset, _, root) => {
+                                asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                            }
+                            _ => {}
                         }
                     }
+                    Some(state)
+                } else {
+                    None
+                };
+                machine.reset_from_monitor()?;
+                if let Some(state) = reset {
+                    let start = machine.elapsed_steps();
+                    let boot = apply_deferred_state(session, state);
+                    let (stop, count) = run_deferred_commands(machine, boot, budget, &mut output, session, depth)?;
+                    retired += count;
+                    budget = budget.saturating_sub(machine.elapsed_steps().wrapping_sub(start));
+                    return Ok((stop != Stop::ScriptComplete).then_some(stop));
                 }
                 Ok(None)
             })(),
+            Action::HostSleep(duration) => {
+                std::thread::sleep(*duration);
+                Ok(None)
+            }
             Action::ReadScalar(address, width) => width
                 .read(machine, *address)
                 .and_then(|value| {
@@ -2863,10 +2879,14 @@ fn run_commands<'a>(
                 .set_miv_button(name, crate::litex_panel::ButtonAction::Toggle)
                 .or_else(|_| machine.bus.set_litex_button(name, crate::litex_panel::ButtonAction::Toggle))
                 .map(|()| None),
-            Action::NvicGpio(target, line, high) => machine
-                .bus
-                .drive_nvic_line(target, *line, *high)
-                .map(|()| None),
+            Action::NvicGpio(target, line, high) => {
+                let name = target.trim_start_matches("sysbus.");
+                if let Some(result) = machine.bus.drive_versatile_irq(name, u32::from(*line), *high) {
+                    result.map(|()| None)
+                } else {
+                    machine.bus.drive_nvic_line(target, *line, *high).map(|()| None)
+                }
+            }
             Action::NvicPending(target, exception) => machine
                 .bus
                 .pend_nvic_exception(target, *exception)
@@ -3495,6 +3515,7 @@ pub fn serve(
 ) -> Result<(), String> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
+    machine.capture_monitor_reset_harts();
     let initial: Vec<_> = (0..machine.hart_count()).map(|id| machine.hart_mut(id).clone()).collect();
     let path = Path::new("<monitor>");
     let mut builtins = MonitorBuiltins::default();
@@ -3830,6 +3851,11 @@ pub fn serve(
                     Err(error) if (error.starts_with("<monitor>:1: PC ")
                         || error.starts_with("<monitor>:1: Register ")) && error.contains(" value assertion failed,") => {
                         frame(&mut output, "FAIL", error.as_bytes())
+                    }
+                    Err(error) if matches!(commands, [RuntimeCommand { action: Action::StartGdbServer(..), .. }])
+                        && error.contains("CPUs of different architectures are present in this platform.") =>
+                    {
+                        frame(&mut output, "REJECTED", error.as_bytes())
                     }
                     Err(error) if matches!(commands,
                         [RuntimeCommand { action: Action::ArmSystemRegister(..), .. }])
@@ -5328,16 +5354,6 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                 }
             }
         }
-        if let Some(RuntimeCommand {
-            line: command_line,
-            action: Action::MachineReset(hooks),
-            ..
-        }) = state.boot.runtime.last_mut()
-            && *command_line == line + 1
-            && let Some(body) = state.macros.get("reset")
-        {
-            read_reset_hooks(body, hooks)?;
-        }
     }
     if let Some(previous_origin) = previous_origin {
         state.variables.insert("global.ORIGIN".into(), previous_origin);
@@ -5673,53 +5689,6 @@ fn symbol_context(token: &str) -> Result<String, String> {
         return Err("expected a CPU name for symbol context".into());
     }
     Ok(name.to_owned())
-}
-
-fn read_reset_hooks(body: &Macro, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
-    for (index, command) in &body.commands {
-        parse_reset_hooks(command.trim(), hooks)
-            .map_err(|error| format!("{}:{}: {error}", body.script.display(), index + 1))?;
-    }
-    Ok(())
-}
-
-fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
-    while !commands.is_empty() && !commands.starts_with('#') {
-        let (verb, argument) = commands
-            .split_once(char::is_whitespace)
-            .ok_or("expected reset macro sleep or log")?;
-        let argument = argument.trim_start();
-        let rest = match verb {
-            "sleep" => {
-                let end = argument.find(';').unwrap_or(argument.len());
-                let seconds = argument[..end]
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| "expected reset macro sleep duration in seconds")?;
-                let duration = Duration::try_from_secs_f64(seconds)
-                    .map_err(|_| "invalid reset macro sleep duration")?;
-                hooks.push(ResetHook::Sleep(duration));
-                &argument[end..]
-            }
-            "log" => {
-                let (message, rest) = argument
-                    .strip_prefix('"')
-                    .and_then(|arg| arg.split_once('"'))
-                    .ok_or("expected quoted reset macro log message")?;
-                hooks.push(ResetHook::Log(message.into()));
-                rest
-            }
-            _ => return Err(format!("unsupported reset macro operation {verb:?}")),
-        };
-        commands = rest.trim_start();
-        if !commands.is_empty() {
-            commands = commands
-                .strip_prefix(';')
-                .ok_or("expected ';' between reset macro commands")?
-                .trim_start();
-        }
-    }
-    Ok(())
 }
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
@@ -7701,7 +7670,11 @@ fn execute(
             global: words[1] == "SetGlobalAdvanceImmediately",
         }),
         ["emulation", "RunToNearestSyncPoint"] => Some(Action::RunToSyncPoint),
-        ["machine" | "mach", "Reset"] => Some(Action::MachineReset(Vec::new())),
+        ["machine" | "mach", "Reset"] => Some(Action::MachineReset(root.to_owned())),
+        ["sleep", seconds] if boot.started => {
+            let seconds = resolve(seconds)?.parse::<f64>().map_err(|_| "invalid sleep duration")?;
+            Some(Action::HostSleep(Duration::try_from_secs_f64(seconds).map_err(|_| "invalid sleep duration")?))
+        }
         [target, property @ ("Reset" | "LowPercentage" | "HighPercentage")]
             if target.trim_start_matches("sysbus.").contains('.') =>
         {
@@ -7799,9 +7772,7 @@ fn execute(
             if line >= 32 {
                 return Err("expected NVIC IRQ line 0 through 31".into());
             }
-            let high = resolve(value)?
-                .parse()
-                .map_err(|_| "expected NVIC level true or false")?;
+            let high = parse_tester_bool(resolve(value)?)?;
             Some(Action::NvicGpio(
                 resolve(target)?.to_owned(),
                 line as u8,

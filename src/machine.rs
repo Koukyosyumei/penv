@@ -154,6 +154,7 @@ pub struct Machine {
     pub(crate) monitor_firmware_symbols: bool,
     pub(crate) monitor_scoped_symbols: BTreeMap<String, Vec<std::path::PathBuf>>,
     pub(crate) monitor_platform: Option<std::path::PathBuf>,
+    monitor_reset_harts: Box<[Hart]>,
     pub(crate) monitor_asset_dir: Option<std::path::PathBuf>,
     pub(crate) monitor_quantum: u64,
     monitor_wall_clock: Option<(std::time::Instant, u128)>,
@@ -492,6 +493,7 @@ impl Machine {
             monitor_firmware_symbols: true,
             monitor_scoped_symbols: BTreeMap::new(),
             monitor_platform: None,
+            monitor_reset_harts: Box::default(),
             monitor_asset_dir: None,
             monitor_quantum: DEFAULT_MONITOR_QUANTUM,
             monitor_wall_clock: None,
@@ -1980,6 +1982,17 @@ impl Machine {
     pub(crate) fn gdb_memory(
         &mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>,
     ) -> Result<Vec<u8>, ()> {
+        let previous = self.bus.select_scoped_nvic(slot);
+        let result = self.gdb_memory_scoped(slot, address, count, write);
+        if let Some(previous) = previous {
+            self.bus.select_scoped_nvic(previous);
+        }
+        result
+    }
+
+    fn gdb_memory_scoped(
+        &mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ()> {
         let hart = if slot == 0 { &mut self.primary } else { self.secondary.get_mut(slot - 1).ok_or(())? };
         let access = if write.is_some() { crate::pmp::WRITE } else { crate::pmp::READ };
         let mut ranges = Vec::new();
@@ -2200,6 +2213,36 @@ impl Machine {
         self.primary.reset_cortex_m(&mut self.bus)?;
         self.primary.monitor_paused = !self.primary.reset_held;
         Ok(())
+    }
+
+    pub(crate) fn capture_monitor_reset_harts(&mut self) {
+        if self.monitor_reset_harts.is_empty() && !self.cpu_less && !self.is_cortex_m() {
+            self.monitor_reset_harts = std::iter::once(&self.primary).chain(&self.secondary).cloned().collect();
+        }
+    }
+
+    pub(crate) fn reset_from_monitor(&mut self) -> Result<(), String> {
+        if self.is_cortex_m() {
+            return self.reset_cortex_m_machine();
+        }
+        let initial = std::mem::take(&mut self.monitor_reset_harts);
+        let result = (|| {
+            if initial.is_empty() {
+                return Err("no CPU state is available for machine reset".into());
+            }
+            for cpu in &initial {
+                let name = cpu.name.as_deref().ok_or("machine reset requires named CPUs")?;
+                self.monitor_reset_cpu(name, &initial)?;
+                self.bus.clear_reservation(cpu.slot);
+                self.bus.take_reservation64(cpu.slot);
+            }
+            self.halted = 0;
+            self.bus.rv64_devices.reset_requested = false;
+            self.bus.reset_arm_sysctl();
+            Ok(())
+        })();
+        self.monitor_reset_harts = initial;
+        result
     }
 
     pub fn reset_cortex_m_machine(&mut self) -> Result<(), String> {

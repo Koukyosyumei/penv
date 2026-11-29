@@ -7,6 +7,7 @@ const TX_INTERRUPT: u16 = 1 << 5;
 pub(crate) enum InterruptRoute {
     Nvic(u8),
     Gic(u16),
+    Vic { base: u32, pin: u8 },
 }
 
 #[derive(Clone)]

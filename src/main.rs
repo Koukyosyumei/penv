@@ -2385,6 +2385,7 @@ fn run() -> Result<ExitCode, String> {
         }
     }
     if monitor_stdio {
+        machine.capture_monitor_reset_harts();
         if !post_run.is_empty() {
             return Err("unsupported command: post-run actions in a monitor session".into());
         }

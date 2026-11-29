@@ -78,6 +78,15 @@ impl ConstantMmio {
         })
     }
 
+    pub(crate) fn versatile_pci_host(base: u32, size: u32) -> Result<Self, String> {
+        let mut host = Self::doubleword(base, size, 0x0300_10ee)?;
+        if size < 12 {
+            return Err("Versatile PCI host registration is too small for its configuration header".into());
+        }
+        host.values.push((8, 0x0b40_0000));
+        Ok(host)
+    }
+
     pub fn offset(&self, address: u32, width: usize) -> Option<u32> {
         if self.doubleword_only && width != 4 {
             return None;

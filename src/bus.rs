@@ -554,6 +554,9 @@ pub struct Bus {
     pub(crate) cadence_watchdog_reset_requested: bool,
     arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
     arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
+    versatile_vics: Vec<crate::arm32::versatile_irq::Vic>,
+    versatile_sics: Vec<crate::arm32::versatile_irq::Sic>,
+    smc91x: Vec<crate::arm32::smc91x::Smc91x>,
     pub(crate) arm_sysctl_reset_requested: bool,
     arm_pl110: Vec<crate::arm32::pl110::Pl110>,
     arm_isp1761: Vec<crate::arm32::isp1761::Isp1761>,
@@ -3761,6 +3764,9 @@ impl Bus {
             })
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.versatile_vics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Vic::SIZE))
+            || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
+            || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.nxp_flexcomms.iter().any(|device| device.windows.iter().any(|&(base, _)| {
                 overlaps_range(start, end, base, crate::nxp_flexcomm::Flexcomm::SIZE)
@@ -4373,6 +4379,91 @@ impl Bus {
                 gic.set_shared(pin, level);
             }
         }
+    }
+
+    pub(crate) fn map_smc91x(&mut self, device: crate::arm32::smc91x::Smc91x) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::smc91x::Smc91x::SIZE)?;
+        self.smc91x.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn connect_smc91x(&mut self, name: &str, switch: &crate::rv64_ethernet::LocalSwitch) -> Option<Result<(), String>> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        self.smc91x.iter_mut().find(|device| device.name == name)?.connect(switch);
+        Some(Ok(()))
+    }
+
+    pub(crate) fn map_versatile_vic(&mut self, vic: crate::arm32::versatile_irq::Vic) -> Result<(), String> {
+        self.check_peripheral_range(vic.base, crate::arm32::versatile_irq::Vic::SIZE)?;
+        self.versatile_vics.push(vic);
+        Ok(())
+    }
+
+    pub(crate) fn map_versatile_sic(&mut self, sic: crate::arm32::versatile_irq::Sic) -> Result<(), String> {
+        self.check_peripheral_range(sic.base, crate::arm32::versatile_irq::Sic::SIZE)?;
+        self.versatile_sics.push(sic);
+        Ok(())
+    }
+
+    pub(crate) fn drive_versatile_irq(&mut self, name: &str, pin: u32, level: bool) -> Option<Result<(), String>> {
+        if let Some(vic) = self.versatile_vics.iter_mut().find(|vic| vic.name == name) {
+            let mask = 1u32.checked_shl(pin);
+            return Some(mask.ok_or_else(|| "expected a PL190 line from 0 through 31".into())
+                .map(|mask| vic.set_lines(mask, if level { mask } else { 0 })));
+        }
+        let sic = self.versatile_sics.iter_mut().find(|sic| sic.name == name)?;
+        if pin >= 32 {
+            return Some(Err("expected a SIC line from 0 through 31".into()));
+        }
+        sic.set_line(pin, level);
+        Some(Ok(()))
+    }
+
+    pub(crate) fn versatile_cpu_inputs(&mut self, slot: usize) -> (bool, bool) {
+        if self.versatile_vics.is_empty() {
+            return (false, false);
+        }
+        for sic in &mut self.versatile_sics {
+            for device in &self.arm_pl050 {
+                for &(base, pin) in &device.routes {
+                    if base == sic.base as usize {
+                        sic.set_line(pin as u32, device.irq());
+                    }
+                }
+            }
+        }
+        for device in &mut self.smc91x {
+            device.poll();
+        }
+        let mut outputs = (false, false);
+        for vic in self.versatile_vics.iter_mut().filter(|vic| vic.slot == slot) {
+            vic.wired = 0;
+            for sic in self.versatile_sics.iter().filter(|sic| sic.parent == vic.name) {
+                vic.wired |= sic.output().1;
+            }
+            for uart in &self.pl011_uarts {
+                if let Some(crate::pl011::InterruptRoute::Vic { base, pin }) = uart.irq
+                    && base == vic.base && uart.interrupt()
+                {
+                    vic.wired |= 1 << pin;
+                }
+            }
+            for timer in &self.arm_sp804 {
+                for &(base, pin) in &timer.routes {
+                    if base == vic.base as usize && timer.irq() {
+                        vic.wired |= 1 << pin;
+                    }
+                }
+            }
+            for device in &self.smc91x {
+                if device.vic_base == vic.base && device.irq() {
+                    vic.wired |= 1 << device.pin;
+                }
+            }
+            let (irq, fiq) = vic.outputs();
+            outputs = (outputs.0 || irq, outputs.1 || fiq);
+        }
+        outputs
     }
 
     pub(crate) fn map_arm_sysctl(&mut self, device: crate::arm32::sysctl::SysCtl) -> Result<(), String> {
@@ -5103,6 +5194,15 @@ impl Bus {
             return Some(address);
         }
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.smc91x.iter().find(|device| device.name == name) {
+            return (offset < crate::arm32::smc91x::Smc91x::SIZE).then(|| device.base + offset);
+        }
+        if let Some(vic) = self.versatile_vics.iter().find(|vic| vic.name == name) {
+            return (offset < crate::arm32::versatile_irq::Vic::SIZE).then(|| vic.base + offset);
+        }
+        if let Some(sic) = self.versatile_sics.iter().find(|sic| sic.name == name) {
+            return (offset < crate::arm32::versatile_irq::Sic::SIZE).then(|| sic.base + offset);
+        }
         if let Some(ipi) = self.zynq_ipis.iter().find(|ipi| ipi.name == name) {
             return (offset < crate::arm32::zynqmp_ipi::Ipi::SIZE).then(|| ipi.base + offset);
         }
@@ -8575,7 +8675,7 @@ impl Bus {
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty()
+            && self.arm_ehci.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9858,6 +9958,31 @@ impl Bus {
             self.refresh_cadence_spi_irq(index);
             return Ok((value >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
         }
+        if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
+            && let Some(device) = self.smc91x.iter_mut().find(|device| {
+                address.wrapping_sub(device.base) < crate::arm32::smc91x::Smc91x::SIZE
+            })
+        {
+            let offset = address - device.base;
+            device.poll();
+            let lo = u32::from(device.read(offset & !1));
+            return Ok(match N {
+                1 => (lo >> ((offset & 1) * 8)) & 0xff,
+                2 => lo,
+                _ => lo | (u32::from(device.read(offset + 2)) << 16),
+            });
+        }
+        if N == 4 && address.is_multiple_of(4) {
+            if let Some(index) = self.versatile_vics.iter().position(|vic| address.wrapping_sub(vic.base) < crate::arm32::versatile_irq::Vic::SIZE) {
+                let slot = self.versatile_vics[index].slot;
+                self.versatile_cpu_inputs(slot);
+                let vic = &mut self.versatile_vics[index];
+                return Ok(vic.read(address - vic.base));
+            }
+            if let Some(sic) = self.versatile_sics.iter().find(|sic| address.wrapping_sub(sic.base) < crate::arm32::versatile_irq::Sic::SIZE) {
+                return Ok(sic.read(address - sic.base));
+            }
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((device, offset)) = self.arm_sysctl.iter()
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
@@ -11071,6 +11196,33 @@ impl Bus {
             self.arm_cadence_spi[index].write(offset & !3, value << ((offset & 3) * 8));
             self.refresh_cadence_spi_irq(index);
             return Ok(());
+        }
+        if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
+            && let Some(device) = self.smc91x.iter_mut().find(|device| {
+                address.wrapping_sub(device.base) < crate::arm32::smc91x::Smc91x::SIZE
+            })
+        {
+            let offset = address - device.base;
+            if width == 1 {
+                let shift = (offset & 1) * 8;
+                device.write(offset & !1, (value as u16) << shift, 0xff << shift);
+            } else {
+                device.write(offset, value as u16, u16::MAX);
+                if width == 4 {
+                    device.write(offset + 2, (value >> 16) as u16, u16::MAX);
+                }
+            }
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4) {
+            if let Some(vic) = self.versatile_vics.iter_mut().find(|vic| address.wrapping_sub(vic.base) < crate::arm32::versatile_irq::Vic::SIZE) {
+                vic.write(address - vic.base, value);
+                return Ok(());
+            }
+            if let Some(sic) = self.versatile_sics.iter_mut().find(|sic| address.wrapping_sub(sic.base) < crate::arm32::versatile_irq::Sic::SIZE) {
+                sic.write(address - sic.base, value);
+                return Ok(());
+            }
         }
         if width == 4 && address.is_multiple_of(4)
             && let Some((device, offset)) = self.arm_sysctl.iter_mut()

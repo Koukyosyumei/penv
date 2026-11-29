@@ -137,7 +137,7 @@ pub(super) fn construct(
             .and_then(|(_, value)| crate::repl_syntax::quoted_string(value))
             .ok_or_else(|| entry.error("missing quoted ARMv7 cpuType"))?;
         let profile = match (entry.model.as_str(), model.as_str()) {
-            ("CPU.ARMv7A", "cortex-a7" | "cortex-a9" | "cortex-a15") => Profile::Application,
+            ("CPU.ARMv7A", "arm926ej-s" | "cortex-a7" | "cortex-a9" | "cortex-a15") => Profile::Application,
             ("CPU.ARMv7R", "cortex-r4" | "cortex-r5" | "cortex-r5f" | "cortex-r7" | "cortex-r8") => {
                 Profile::RealTime
             }
@@ -250,10 +250,10 @@ pub(super) fn construct(
                     destination.split_once('@').map(|(target, _)| target.trim())
                 });
                 let uart_controller = target.and_then(|name| entries.iter().find(|entry| {
-                    entry.name == name && entry.model == "IRQControllers.ARM_GenericInterruptController"
+                    entry.name == name && matches!(entry.model.as_str(), "IRQControllers.ARM_GenericInterruptController" | "IRQControllers.PL190_VIC")
                 }));
                 map_pl011(entry, uart_controller, &mut machine.bus)?;
-                if let Some(controller) = uart_controller {
+                if let Some(controller) = uart_controller.filter(|entry| entry.model == "IRQControllers.ARM_GenericInterruptController") {
                     let slot = cpu_controllers.iter().position(|&name| name == Some(controller.name.as_str()))
                         .ok_or_else(|| entry.error("UART interrupt controller has no CPU"))?;
                     machine.bus.assign_uart_gic(entry.address()?, slot);
@@ -331,7 +331,14 @@ pub(super) fn construct(
                 let fields = keys_in(entry, &properties, &["frequency"])?;
                 let frequency = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(1_000_000);
                 let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
-                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                let mut wire = wires.clone();
+                let legacy = if let Some(first) = wire.next() && wire.next().is_none() {
+                    legacy_interrupt_route(entry, entries, first, "IRQControllers.PL190_VIC")?
+                } else {
+                    None
+                };
+                let routes = if let Some(route) = legacy { vec![route] }
+                    else { arm_irq_routes_from(entry, &cpu_controllers, wires)? };
                 let (base, _) = super::sysbus_range(entry, crate::arm32::sp804::Sp804::SIZE)?;
                 machine.bus.map_sp804(crate::arm32::sp804::Sp804::new(base, u64::from(frequency), routes))?;
             }
@@ -415,7 +422,14 @@ pub(super) fn construct(
                 let size = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(0x1000);
                 let (base, aperture) = super::sysbus_range(entry, size)?;
                 let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
-                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                let mut wire = wires.clone();
+                let legacy = if let Some(first) = wire.next() && wire.next().is_none() {
+                    legacy_interrupt_route(entry, entries, first, "IRQControllers.SIC")?
+                } else {
+                    None
+                };
+                let routes = if let Some(route) = legacy { vec![route] }
+                    else { arm_irq_routes_from(entry, &cpu_controllers, wires)? };
                 machine.bus.map_arm_pl050(crate::arm32::pl050::Pl050::new(entry.name.clone(), base, aperture, routes))?;
             }
             "Input.PS2Keyboard" | "Input.PS2Mouse" => {}
@@ -427,6 +441,86 @@ pub(super) fn construct(
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_GlobalTimer" => map_global_timer(entry, &cpu_controllers, &affinities, &mut machine.bus)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
+            "PCI.VersatilePCI" => {
+                super::keys(entry, &[])?;
+                if entries.iter().any(|device| device.registration.as_deref().is_some_and(|registration| {
+                    registration.split_ascii_whitespace().next() == Some(entry.name.as_str())
+                })) {
+                    return Err(entry.error("Versatile PCI peripheral registration is unsupported"));
+                }
+                let registrations = entry.registration.as_deref().and_then(|registration| {
+                    registration.strip_prefix('{')?.strip_suffix('}')
+                }).ok_or_else(|| entry.error("expected Versatile PCI bus windows"))?;
+                let mut start = 0;
+                let mut level = 0;
+                let mut windows = Vec::new();
+                for (end, separator) in registrations.char_indices().chain([(registrations.len(), ';')]) {
+                    match separator {
+                        '{' => level += 1,
+                        '}' => level -= 1,
+                        ';' if level == 0 => {
+                            let window = registrations[start..end].trim();
+                            if !window.is_empty() {
+                                windows.push(window);
+                            }
+                            start = end + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                for window in windows {
+                    let mmio = match multi_registration(entry, window)? {
+                        Some((base, size, "config")) => crate::constant_mmio::ConstantMmio::versatile_pci_host(base, size)?,
+                        Some((base, size, "io")) => crate::constant_mmio::ConstantMmio::zeroed(base, size),
+                        None => {
+                            let range = window.strip_prefix("sysbus ").ok_or_else(|| entry.error("expected PCI sysbus range"))?;
+                            let (base, size) = crate::repl_parser::range_value(range.trim())?;
+                            let base = u32::try_from(base).map_err(|_| entry.error("PCI base exceeds 32 bits"))?;
+                            let size = u32::try_from(size).map_err(|_| entry.error("PCI range exceeds 32 bits"))?;
+                            crate::constant_mmio::ConstantMmio::zeroed(base, size)
+                        }
+                        _ => return Err(entry.error("unknown Versatile PCI window")),
+                    };
+                    machine.bus.map_constant_mmio(mmio)?;
+                }
+            }
+            "Network.SMC91X" => {
+                let [(_, wire)] = entry.body.as_slice() else {
+                    return Err(entry.error("expected SMC91X interrupt route"));
+                };
+                let (vic, pin) = legacy_interrupt_route(entry, entries, wire, "IRQControllers.PL190_VIC")?
+                    .ok_or_else(|| entry.error("expected SMC91X interrupt wired to PL190"))?;
+                let (base, _) = super::sysbus_range(entry, crate::arm32::smc91x::Smc91x::SIZE)?;
+                machine.bus.map_smc91x(crate::arm32::smc91x::Smc91x::new(
+                    entry.name.clone(), base, vic as u32, pin as u8,
+                ))?;
+            }
+            "IRQControllers.PL190_VIC" => {
+                let [(_, wire)] = entry.body.as_slice() else {
+                    return Err(entry.error("expected PL190 CPU interrupt route"));
+                };
+                let cpu = wire.strip_prefix("[IRQ, FIQ] -> ").and_then(|target| target.strip_suffix("@[0,1]"))
+                    .ok_or_else(|| entry.error("expected IRQ and FIQ wired to CPU inputs 0 and 1"))?;
+                let slot = cpus.iter().position(|entry| entry.name == cpu)
+                    .ok_or_else(|| entry.error("unknown PL190 target CPU"))?;
+                machine.bus.map_versatile_vic(crate::arm32::versatile_irq::Vic::new(
+                    entry.name.clone(), entry.address()?, slot,
+                ))?;
+            }
+            "IRQControllers.SIC" => {
+                let [(_, wire)] = entry.body.as_slice() else {
+                    return Err(entry.error("expected SIC output routes"));
+                };
+                let parent = wire.strip_prefix("[0-31] -> ").and_then(|target| target.strip_suffix("@[0-31]"))
+                    .ok_or_else(|| entry.error("expected consecutive SIC output routes"))?;
+                if !entries.iter().any(|candidate| candidate.name == parent && candidate.model == "IRQControllers.PL190_VIC") {
+                    return Err(entry.error("unknown SIC parent"));
+                }
+                let (base, _) = super::sysbus_range(entry, crate::arm32::versatile_irq::Sic::SIZE)?;
+                machine.bus.map_versatile_sic(crate::arm32::versatile_irq::Sic::new(
+                    entry.name.clone(), base, parent.into(),
+                ))?;
+            }
             "IRQControllers.ARM_GenericInterruptController" => {
                 let slots = cpu_controllers.iter().enumerate()
                     .filter_map(|(slot, &owner)| (owner == Some(entry.name.as_str())).then_some(slot))
@@ -746,6 +840,22 @@ fn map_xilinx_gpio(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     let routes = arm_irq_routes_from(entry, controllers, wires)?;
     bus.map_xilinx_gpio(XilinxGpio::new(entry.name.clone(), base, routes, zynqmp))
         .map_err(|error| entry.error(&error))
+}
+
+fn legacy_interrupt_route(
+    entry: &Entry, entries: &[Entry], wire: &str, model: &str,
+) -> Result<Option<(usize, usize)>, String> {
+    let Some((source, target)) = wire.split_once("->") else { return Ok(None) };
+    let Some((target, pin)) = target.trim().split_once('@') else { return Ok(None) };
+    let Some(controller) = entries.iter().find(|candidate| candidate.name == target.trim() && candidate.model == model)
+        else { return Ok(None) };
+    let size = crate::arm32::versatile_irq::Vic::SIZE;
+    let base = super::sysbus_range(controller, size)?.0;
+    let pin = number(pin.trim())?;
+    if !matches!(source.trim(), "" | "IRQ") || pin >= 32 {
+        return Err(entry.error("invalid Versatile interrupt route"));
+    }
+    Ok(Some((base as usize, pin as usize)))
 }
 
 fn arm_irq_routes(entry: &Entry, controllers: &[Option<&str>]) -> Result<Vec<(usize, usize)>, String> {

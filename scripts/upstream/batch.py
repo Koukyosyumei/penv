@@ -98,16 +98,25 @@ def gdb_observations(node, record):
         return []
     commands = []
     connected = False
+    pending = None
     for keyword in node.iter("kw"):
         if (keyword.get("library") != "gdb_library"
-                or keyword.get("name", "").lower() != "command gdb"
                 or keyword.find("status").get("status") != "PASS"):
             continue
+        name = keyword.get("name", "").lower()
         argument = keyword.findtext("arg", default="")
-        if argument.startswith(("target remote ", "target extended-remote ")):
-            connected = True
-        elif connected:
-            commands.append(dict(operation=argument, engine="gdb", evidence=record["evidence"]))
+        if name == "command gdb":
+            pending = None
+            if argument.startswith(("target remote ", "target extended-remote ")):
+                connected = True
+            elif connected:
+                commands.append(dict(operation=argument, engine="gdb", evidence=record["evidence"]))
+        elif connected and name == "async command gdb":
+            pending = argument
+        elif pending and name in {"read async command output", "read async command error"}:
+            if any(msg.text and " = " in msg.text for msg in keyword.findall("msg")):
+                commands.append(dict(operation=pending, engine="gdb", evidence=record["evidence"]))
+                pending = None
     return commands
 
 

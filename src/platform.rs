@@ -3610,6 +3610,10 @@ fn map_pl011(entry: &Entry, nvic: Option<&Entry>, bus: &mut Bus) -> Result<(), S
                 "IRQControllers.NVIC" => crate::pl011::InterruptRoute::Nvic(
                     irq_index(input, 256).map_err(|error| entry.error(&error))?,
                 ),
+                "IRQControllers.PL190_VIC" => crate::pl011::InterruptRoute::Vic {
+                    base: controller.address()?,
+                    pin: irq_index(input, 32).map_err(|error| entry.error(&error))?,
+                },
                 "IRQControllers.ARM_GenericInterruptController" => crate::pl011::InterruptRoute::Gic(
                     u16::try_from(number(input.trim()).map_err(|error| entry.error(&error))?)
                         .ok().filter(|line| *line < 988).ok_or_else(|| entry.error("invalid GIC source"))?,
