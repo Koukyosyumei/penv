@@ -4030,6 +4030,14 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn cadence_uart_transmit_delay(&mut self, name: &str, value: Option<u64>) -> Result<u64, String> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        self.cadence_uarts.iter_mut().find(|uart| uart.name == name)
+            .map(|uart| uart.registers.transmit_delay(now, value))
+            .ok_or_else(|| format!("unknown Cadence UART {name:?}"))
+    }
+
     pub(crate) fn cadence_uart_clear_on_read(&mut self, name: &str, value: Option<bool>) -> Result<bool, String> {
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
         self.cadence_uarts.iter_mut().find(|uart| uart.name == name)
@@ -4117,6 +4125,7 @@ impl Bus {
     pub(crate) fn has_active_arm_private_timer(&self) -> bool {
         self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
             || self.cadence_timers.iter().any(crate::arm32::cadence_ttc::CadenceTtc::active)
+            || self.cadence_uarts.iter().any(|uart| uart.registers.tx_pending())
     }
 
     pub(crate) fn assign_uart_gic(&mut self, base: u32, cpu: usize) {
@@ -5513,6 +5522,21 @@ impl Bus {
             output.write_all(&bytes)?;
             let console = self.monitor_log_enabled(1);
             self.observe_uart_output(TesterPort::LiteX, &bytes, console);
+        }
+        if !self.cadence_uarts.is_empty() {
+            let now = self.monitor_time_ns(step);
+            for index in 0..self.cadence_uarts.len() {
+                let registers = &mut self.cadence_uarts[index].registers;
+                if registers.tx_pending() {
+                    registers.advance_tx(now);
+                    let bytes: Vec<_> = std::iter::from_fn(|| registers.take_transmitted()).collect();
+                    if !bytes.is_empty() {
+                        output.write_all(&bytes)?;
+                        let console = self.monitor_log_enabled(1);
+                        self.observe_uart_output(TesterPort::Cadence(index), &bytes, console);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -9865,6 +9889,7 @@ impl Bus {
                 return Ok(());
             }
         }
+        let cadence_now = if self.cadence_uarts.is_empty() { 0 } else { self.monitor_time_ns(self.uart_clock_step) };
         if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
             && let Some((index, device, offset)) = self.cadence_uarts.iter_mut().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, device, offset)))
@@ -9877,7 +9902,9 @@ impl Bus {
                 let mask = (u32::MAX >> (32 - width * 8)) << shift;
                 (device.registers.read_register(register) & !mask) | ((value << shift) & mask)
             };
+            device.registers.advance_tx(cadence_now);
             device.registers.write_register(register, value);
+            device.registers.advance_tx(cadence_now);
             let bytes: Vec<_> = std::iter::from_fn(|| device.registers.take_transmitted()).collect();
             if !bytes.is_empty() {
                 uart.write_all(&bytes).map_err(BusError::Output)?;

@@ -36,6 +36,8 @@ pub struct CadenceUart {
     rx: VecDeque<u8>,
     tx: VecDeque<u8>,
     transmitted: VecDeque<u8>,
+    transmit_delay_ns: u128,
+    tx_deadline_ns: Option<u128>,
 }
 
 impl CadenceUart {
@@ -53,6 +55,8 @@ impl CadenceUart {
             rx: VecDeque::new(),
             tx: VecDeque::new(),
             transmitted: VecDeque::new(),
+            transmit_delay_ns: 0,
+            tx_deadline_ns: None,
         };
         uart.reset();
         uart
@@ -68,6 +72,7 @@ impl CadenceUart {
         self.rx.clear();
         self.tx.clear();
         self.transmitted.clear();
+        self.tx_deadline_ns = None;
         self.update_sticky();
     }
 
@@ -99,9 +104,42 @@ impl CadenceUart {
     }
 
     fn flush_tx(&mut self) {
-        if self.control & 0x30 == 0x10 {
+        if self.transmit_delay_ns == 0 && self.control & 0x30 == 0x10 {
             self.transmitted.append(&mut self.tx);
         }
+    }
+
+    pub(crate) fn transmit_delay(&mut self, now: u128, microseconds: Option<u64>) -> u64 {
+        if let Some(microseconds) = microseconds {
+            self.transmit_delay_ns = u128::from(microseconds) * 1000;
+            self.tx_deadline_ns = None;
+            self.advance_tx(now);
+        }
+        (self.transmit_delay_ns / 1000) as u64
+    }
+
+    pub(crate) fn tx_pending(&self) -> bool {
+        !self.transmitted.is_empty() || self.transmit_delay_ns != 0 && !self.tx.is_empty()
+            && self.control & 0x30 == 0x10
+    }
+
+    pub(crate) fn advance_tx(&mut self, now: u128) {
+        if self.control & 0x30 != 0x10 || self.tx.is_empty() {
+            self.tx_deadline_ns = None;
+            return;
+        }
+        if self.transmit_delay_ns == 0 {
+            self.flush_tx();
+        } else {
+            let mut deadline = self.tx_deadline_ns.unwrap_or(now.saturating_add(self.transmit_delay_ns));
+            while deadline <= now {
+                let Some(byte) = self.tx.pop_front() else { break };
+                self.transmitted.push_back(byte);
+                deadline = deadline.saturating_add(self.transmit_delay_ns);
+            }
+            self.tx_deadline_ns = (!self.tx.is_empty()).then_some(deadline);
+        }
+        self.update_sticky();
     }
 
     fn levels(&self) -> u32 {

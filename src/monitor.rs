@@ -1088,6 +1088,7 @@ enum Action {
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf, Option<String>),
     LoadMonitorBinary(Asset, u64, PathBuf),
+    ZeroMemoryRange(u64, u64),
     LoadMonitorSymbols(Asset, PathBuf, Option<String>),
     ClearMonitorSymbols(Option<String>),
     DisassembleBlock(String, Option<u64>, usize, String),
@@ -1182,6 +1183,7 @@ enum Action {
     I2cSampleRate(String, u32),
     UartWriteChar(String, u8),
     UartClearInterruptStatusOnRead(String, Option<bool>),
+    UartTransmitDelay(String, Option<u64>),
     BusFaultingProperty(String, String, String),
     AllowPrivates(bool),
     MachineReset(Vec<ResetHook>),
@@ -1428,7 +1430,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                 Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
-                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
@@ -1634,8 +1636,25 @@ fn run_commands<'a>(
             }
             Action::LoadMonitorBinary(asset, address, root) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
-                let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                crate::image::load_binary(machine, file, *address).map(|()| None)
+                if let Some((args, append)) = &asset.fdt_bootargs {
+                    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                    let updated = crate::fdt::with_bootargs(&bytes, args, *append).map_err(str::to_owned)?;
+                    let memory = machine.bus.memory64(*address, updated.len())
+                        .ok_or_else(|| format!("unmapped RAM access at {address:#x}"))?;
+                    memory.copy_from_slice(&updated);
+                    Ok(None)
+                } else {
+                    let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                    crate::image::load_binary(machine, file, *address).map(|()| None)
+                }
+            }
+            Action::ZeroMemoryRange(address, length) => {
+                let end = address.checked_add(*length).ok_or("zero range address overflow")?;
+                for span in machine.bus.image_ram_spans(*address, end, None)? {
+                    let width = usize::try_from(span.end - span.start).map_err(|_| "zero range exceeds host size")?;
+                    machine.bus.memory64(span.start, width).ok_or("zero range is outside RAM")?.fill(0);
+                }
+                Ok(None)
             }
             Action::LoadScopedHex(asset, context, root) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
@@ -2521,6 +2540,13 @@ fn run_commands<'a>(
             }
             Action::BusFaultingProperty(target, property, value) =>
                 machine.bus.set_bus_faulting_property(target, property, value).map(|()| None),
+            Action::UartTransmitDelay(target, value) => {
+                let delay = machine.bus.cadence_uart_transmit_delay(target, *value)?;
+                if value.is_none() {
+                    writeln!(output.reply(), "{delay}").map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            }
             Action::UartClearInterruptStatusOnRead(target, value) => {
                 let enabled = machine.bus.cadence_uart_clear_on_read(target, *value)?;
                 if value.is_none() {
@@ -5647,6 +5673,11 @@ fn assembly_option_triple<'a>(options: &[&'a str]) -> Result<&'a str, String> {
     }
 }
 
+fn has_ordered_image_load(boot: &Boot) -> bool {
+    boot.runtime.iter().any(|command| matches!(command.action,
+        Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..)))
+}
+
 fn requires_selected_machine(target: &str) -> bool {
     matches!(target, "machine" | "cpu" | "sysbus") || target.starts_with("sysbus.")
 }
@@ -6220,12 +6251,27 @@ fn execute(
                 context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
             ))
         }
-        ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started => {
+        ["sysbus", "LoadFdt", value, address, args, options @ ..]
+            if options.len() <= 2 && (boot.started || has_ordered_image_load(boot)) => {
+            let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
+            let mut asset = Asset::new(file, script);
+            let args = monitor_string(resolve(args)?).ok_or("expected quoted FDT boot arguments")?;
+            let append = options.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            if let Some(nodes) = options.get(1) && !unquote(resolve(nodes)?).is_empty() {
+                return Err("unsupported nonempty FDT disabled node list".into());
+            }
+            asset.fdt_bootargs = Some((args, append));
+            Some(Action::LoadMonitorBinary(asset, crate::parse_address64(resolve(address)?)?, root.to_owned()))
+        }
+        ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started || has_ordered_image_load(boot) => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             Some(Action::LoadMonitorBinary(
                 Asset::new(file, script), crate::parse_address64(resolve(address)?)?, root.to_owned(),
             ))
         }
+        ["sysbus", "ZeroRange", address, length] => Some(Action::ZeroMemoryRange(
+            crate::parse_address64(resolve(address)?)?, crate::parse_address64(resolve(length)?)?,
+        )),
         ["sysbus", "LoadHEX", value, context] => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let context = resolve(context)?;
@@ -6643,6 +6689,10 @@ fn execute(
         }
         [target, property @ ("FaultOffset" | "FaultOnWrites"), value] => {
             Some(Action::BusFaultingProperty(resolve(target)?.into(), (*property).into(), resolve(value)?.into()))
+        }
+        [target, "CharacterTransmitDelayMicroseconds", value @ ..] if value.len() <= 1 => {
+            let value = value.first().map(|value| crate::parse_address64(resolve(value)?)).transpose()?;
+            Some(Action::UartTransmitDelay(resolve(target)?.into(), value))
         }
         [target, "ClearInterruptStatusOnRead", value @ ..] if value.len() <= 1 => {
             let value = value.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?;
@@ -7405,7 +7455,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
@@ -7433,7 +7483,7 @@ fn execute(
                         | Action::WaitForBytes(..)
                         | Action::WaitForTester(..)
                         | Action::WaitForTesterLines(..)
-                        | Action::UartWriteChar(..) | Action::UartClearInterruptStatusOnRead(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
+                        | Action::UartWriteChar(..) | Action::UartClearInterruptStatusOnRead(..) | Action::UartTransmitDelay(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
                         | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::CameraImageSource(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
