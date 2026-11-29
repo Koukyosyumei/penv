@@ -134,6 +134,15 @@ impl Pmsa {
     }
 }
 
+crate::snapshot::device_state!(Region { base, size, permissions });
+crate::snapshot::device_state!(Pmsa { selected, regions });
+
+impl Pmsa {
+    pub(super) fn matches_configuration(&self, other: &Self) -> bool {
+        self.regions.len() == other.regions.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2993,7 +2993,7 @@ impl Machine {
                     } else if let Some(cpu) = &mut hart.arm32 {
                         hart.pc = u32::load_state(input)?;
                         hart.registers = DeviceState::load_state(input)?;
-                        cpu.load_snapshot(input, 22)?;
+                        cpu.load_snapshot(input, if version >= 11 { 25 } else { 22 })?;
                     }
                 }
                 (next as usize, cpu_flags)

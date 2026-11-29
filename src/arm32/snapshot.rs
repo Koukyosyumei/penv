@@ -52,7 +52,8 @@ impl Cpu {
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size),
             u64::from(self.should_enter_debug_mode), u64::from(self.domain_access_control), u64::from(self.debug_os_lock), u64::from(self.a9_diagnostic)])?;
         self.pmu.save_state(output)?;
-        Ok(())
+        self.pmsa_v7.save_state(output)
+
     }
 
     pub(crate) fn load_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
@@ -159,6 +160,15 @@ impl Cpu {
                 return Err(invalid("AArch32 PMU registration differs from the platform"));
             }
             self.pmu = pmu;
+        }
+        if version >= 25 {
+            let pmsa: Option<super::pmsa_v7::Pmsa> = Option::load_state(input)?;
+            match (&self.pmsa_v7, &pmsa) {
+                (None, None) => {}
+                (Some(configured), Some(saved)) if configured.matches_configuration(saved) => {}
+                _ => return Err(invalid("AArch32 snapshot PMSAv7 configuration differs from the platform")),
+            }
+            self.pmsa_v7 = pmsa;
         }
         Ok(())
     }
