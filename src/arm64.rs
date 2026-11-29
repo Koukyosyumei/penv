@@ -952,19 +952,34 @@ impl Cpu {
             word if word & 0x3f80_0000 == 0x0800_0000 => {
                 self.exclusive(bus, slot, word)?;
             }
-            word if word & 0x3f20_fc00 == 0x3820_0000 => {
+            word if word & 0x3f20_0c00 == 0x3820_0000 => {
                 let width = 1usize << (word >> 30);
                 let address = self.read(rn, true);
+                if !address.is_multiple_of(width as u64) {
+                    return Err(format!("unaligned AArch64 atomic memory operation at {address:#x}"));
+                }
+                let operation = (word >> 12) & 15;
+                if operation > 8 {
+                    return Err(self.unsupported(word));
+                }
                 let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
                 let old = read_memory(bus, slot, address, width)?;
-                write_memory(
-                    bus,
-                    slot,
-                    address,
-                    width,
-                    old.wrapping_add(self.read(rm, false)),
-                    output,
-                )?;
+                let bits = (width * 8) as u32;
+                let operand = self.read(rm, false) & (u64::MAX >> (64 - bits));
+                let signed = |value: u64| ((value << (64 - bits)) as i64) >> (64 - bits);
+                let value = match operation {
+                    0 => old.wrapping_add(operand),
+                    1 => old & !operand,
+                    2 => old ^ operand,
+                    3 => old | operand,
+                    4 => if signed(old) > signed(operand) { old } else { operand },
+                    5 => if signed(old) < signed(operand) { old } else { operand },
+                    6 => old.max(operand),
+                    7 => old.min(operand),
+                    8 => operand,
+                    _ => unreachable!(),
+                };
+                write_memory(bus, slot, address, width, value, output)?;
                 self.write(rd, old, width == 8, false);
             }
             word if word & 0x3a00_0000 == 0x2800_0000 => {
@@ -1106,8 +1121,13 @@ impl Cpu {
         if vector {
             self.vector_memory(bus, slot, address, width, target, operation & 1 != 0)?;
         } else if operation == 0 {
-            let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
-            write_memory(bus, slot, address, width, self.read(target, false), output)?;
+            let value = self.read(target, false);
+            if (address & 0xfff) + width as u64 > 0x1000 {
+                self.store_ram(bus, slot, address, &value.to_le_bytes()[..width])?;
+            } else {
+                let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
+                write_memory(bus, slot, address, width, value, output)?;
+            }
         } else if size == 3 && operation == 2 {
             // A prefetch hint has no architectural memory side effects.
             if writeback.is_some() {
@@ -1116,8 +1136,14 @@ impl Cpu {
         } else if operation == 3 && size >= 2 {
             return Err(self.unsupported(word));
         } else {
-            let address = self.physical_range(bus, slot, address, width, mmu::Access::Read)?;
-            let value = read_memory(bus, slot, address, width)?;
+            let value = if (address & 0xfff) + width as u64 > 0x1000 {
+                let mut bytes = [0; 8];
+                self.load_ram(bus, slot, address, &mut bytes[..width])?;
+                u64::from_le_bytes(bytes)
+            } else {
+                let address = self.physical_range(bus, slot, address, width, mmu::Access::Read)?;
+                read_memory(bus, slot, address, width)?
+            };
             let value = if operation >= 2 {
                 let shift = 64 - width * 8;
                 (((value << shift) as i64) >> shift) as u64
