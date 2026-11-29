@@ -136,6 +136,7 @@ pub struct Machine {
     pub(crate) monitor_cpu_prefixes: Vec<String>,
     pub bus: Bus,
     pub primary: Hart,
+    zynq_cpu_defaults: Vec<Hart>,
     auto_snapshots: AutoSnapshots,
     pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
     secondary: Vec<Hart>,
@@ -422,6 +423,7 @@ impl Machine {
     pub fn without_default_ram() -> Self {
         Self {
             bus: Bus::default(),
+            zynq_cpu_defaults: Vec::new(),
             auto_snapshots: AutoSnapshots::default(),
             function_symbols: None,
             primary: Hart {
@@ -677,6 +679,42 @@ impl Machine {
                 hart.initialize_reset_pc();
             }
         }
+    }
+
+    pub(crate) fn capture_zynq_cpu_defaults(&mut self) {
+        self.zynq_cpu_defaults = std::iter::once(&self.primary).chain(&self.secondary).cloned().collect();
+    }
+
+    pub(crate) fn apply_zynq_power_actions(&mut self) -> Result<(), String> {
+        use crate::arm32::zynqmp_ipi::PowerAction;
+        while let Some(action) = self.bus.zynq_power_actions.pop_front() {
+            match action {
+                PowerAction::HaltAndReset(slot) => {
+                    let initial = self.zynq_cpu_defaults[slot].clone();
+                    let cpu = self.hart_mut(slot);
+                    let paused = cpu.monitor_paused;
+                    cpu.monitor_reset(&initial)?;
+                    cpu.monitor_paused = paused;
+                    cpu.monitor_halted = true;
+                    self.bus.reset_arm_tcm(slot);
+                    self.halted &= !(1 << slot);
+                }
+                PowerAction::Wake(slot, pc) => {
+                    let cpu = self.hart_mut(slot);
+                    if let Some(pc) = pc {
+                        if let Some(arm64) = &mut cpu.arm64 {
+                            arm64.pc = pc;
+                        } else {
+                            cpu.pc = u32::try_from(pc).map_err(|_| "Zynq RPU entry address exceeds 32 bits")?;
+                        }
+                        cpu.pc_written = true;
+                    }
+                    cpu.monitor_halted = false;
+                    self.halted &= !(1 << slot);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn monitor_reset_cpu(&mut self, name: &str, initial: &[Hart]) -> Result<(), String> {
@@ -3663,6 +3701,8 @@ impl Machine {
                     return Ok((stop, retired));
                 }
             }
+            let paused = hart.monitor_paused && (index == 0 || selected.is_some());
+            self.apply_zynq_power_actions()?;
             if matched(&self.bus, output) {
                 return Ok((Stop::OutputMatch, retired));
             }
@@ -3675,7 +3715,6 @@ impl Machine {
             if self.bus.rv64_devices.reset_requested {
                 return Ok((Stop::Reset, retired));
             }
-            let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             if self.apply_egis_reset_request()? {
                 return Ok((Stop::Reset, retired));
             }

@@ -1851,11 +1851,13 @@ fn run_commands<'a>(
             }
             Action::BusScalar(access) => {
                 if access.value.is_none() {
-                    access.apply(&mut machine.bus, &mut output.reply())
+                    access.apply(&mut machine.bus, &mut output.reply())?;
                 } else {
-                    access.apply(&mut machine.bus, &mut output)
+                    access.apply(&mut machine.bus, &mut output)?;
+                    machine.apply_zynq_power_actions()?;
                 }
-            }.map(|()| None),
+                Ok(None)
+            },
             Action::FindBytes(search) => search
                 .write_matches(&machine.bus, "", &mut output.output)
                 .map(|()| None),

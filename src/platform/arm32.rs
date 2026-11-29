@@ -188,7 +188,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
-            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Network.EthernetPhysicalLayer" => {}
+            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -237,6 +237,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "Miscellaneous.ZynqMP_IPI" => map_zynq_ipi(entry, entries, &cpus, &cpu_controllers, &mut machine.bus)?,
             "GPIOPort.XilinxGPIOPS" => map_xilinx_gpio(entry, &cpu_controllers, &mut machine.bus)?,
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
@@ -273,6 +274,9 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     }
     if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv8R" | "CPU.ARMv8A")) {
         machine.set_monitor_cpu_rate(100)?;
+    }
+    if entries.iter().any(|entry| entry.model == "Miscellaneous.ZynqMP_PlatformManagementUnit") {
+        machine.capture_zynq_cpu_defaults();
     }
     Ok(machine)
 }
@@ -383,6 +387,78 @@ fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     bus.map_cadence_i2c(crate::arm32::cadence_i2c::CadenceI2c::new(
         entry.name.clone(), base, aperture, routes,
     )).map_err(|error| entry.error(&error))
+}
+
+fn map_zynq_ipi(
+    entry: &Entry, entries: &[Entry], cpus: &[&Entry], controllers: &[Option<&str>],
+    bus: &mut crate::bus::Bus,
+) -> Result<(), String> {
+    use crate::arm32::zynqmp_ipi::{Ipi, ManagementUnit};
+    let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+    let fields = keys_in(entry, &properties, &["mailbox"])?;
+    let [("mailbox", mailbox)] = fields.as_slice() else {
+        return Err(entry.error("ZynqMP IPI requires a mailbox"));
+    };
+    let mailbox = entries.iter().find(|entry| entry.name == *mailbox && entry.model == "Memory.MappedMemory")
+        .ok_or_else(|| entry.error("expected mapped RAM as the ZynqMP IPI mailbox"))?;
+    let mut units = entries.iter().filter(|unit|
+        unit.model == "Miscellaneous.ZynqMP_PlatformManagementUnit"
+            && unit.registration.as_deref() == Some(entry.name.as_str()));
+    let unit = units.next();
+    if units.next().is_some() {
+        return Err(entry.error("only one management unit can be wired to an IPI controller"));
+    }
+    let mut management = unit.map(|unit| {
+        let fields = super::keys(unit, &["apus", "rpus", "preservedOnAPUResets"])?;
+        let mut slots = Vec::new();
+        for (group, count) in [("apus", 4), ("rpus", 2)] {
+            let names = fields.iter().find(|(name, _)| *name == group).map(|(_, value)| *value)
+                .and_then(|value| value.strip_prefix('[')?.strip_suffix(']'))
+                .ok_or_else(|| unit.error("expected a list of CPU names"))?;
+            let first = slots.len();
+            for name in names.split(',').map(str::trim) {
+                let slot = cpus.iter().position(|cpu| cpu.name == name)
+                    .filter(|slot| !slots.contains(slot))
+                    .ok_or_else(|| unit.error("unknown or duplicate ZynqMP CPU"))?;
+                slots.push(slot);
+            }
+            if slots.len() != first + count {
+                return Err(unit.error("invalid number of CPUs in ZynqMP PMU group"));
+            }
+        }
+        Ok(ManagementUnit::new(slots.try_into().unwrap()))
+    }).transpose()?;
+
+    let mut routes = Vec::new();
+    for (_, line) in &entry.body {
+        let Some((source, targets)) = line.split_once("->") else { continue };
+        let source = interrupt_range(source, 11).map_err(|error| entry.error(error))?;
+        for target in targets.split('|') {
+            let (name, pins) = target.trim().split_once('@')
+                .ok_or_else(|| entry.error("expected a ZynqMP IPI interrupt target"))?;
+            if unit.is_some_and(|unit| unit.name == name.trim()) {
+                let pins = interrupt_range(pins, 4).map_err(|error| entry.error(error))?;
+                if source.len() != pins.len() {
+                    return Err(entry.error("ZynqMP IPI source and PMU target lengths differ"));
+                }
+                for (channel, pin) in source.clone().zip(pins) {
+                    if management.as_mut().unwrap().inputs[pin].replace(channel).is_some() {
+                        return Err(entry.error("duplicate PMU interrupt input"));
+                    }
+                }
+            } else {
+                let slot = controllers.iter().position(|controller| *controller == Some(name.trim()))
+                    .ok_or_else(|| entry.error("unknown ZynqMP IPI interrupt controller"))?;
+                let pins = interrupt_range(pins, 988).map_err(|error| entry.error(error))?;
+                if source.len() != pins.len() {
+                    return Err(entry.error("ZynqMP IPI source and GIC target lengths differ"));
+                }
+                routes.extend(source.clone().zip(pins).map(|(channel, pin)| (channel, slot, pin)));
+            }
+        }
+    }
+    bus.map_zynq_ipi(Ipi::new(entry.address()?, u64::from(mailbox.address()?), routes, management))
+        .map_err(|error| entry.error(&error))
 }
 
 fn map_xilinx_gpio(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
