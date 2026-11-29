@@ -653,6 +653,7 @@ pub struct Bus {
     ns16550: Option<Ns16550>,
     ns16550_name: Option<String>,
     scheduled_ns16550_input: std::collections::VecDeque<(u64, Vec<u8>)>,
+    scheduled_scifa_input: VecDeque<(u64, usize, Vec<u8>)>,
     litex_uart: Option<LiteXUart>,
     litex_timer: Option<LiteXTimer>,
     pub litex_cpu_timer: Option<litex::CpuTimer>,
@@ -5182,11 +5183,16 @@ impl Bus {
         let at_step = (deadline.saturating_sub(self.monitor_clock_ns) * u128::from(self.monitor_step_hz()))
             .div_ceil(1_000_000_000);
         let now = u128::from(self.uart_clock_step.wrapping_sub(self.monitor_clock_step));
-        (at_step.saturating_sub(now + 1).min(u128::from(limit))) as u64
+        let until_timer = (at_step.saturating_sub(now + 1).min(u128::from(limit))) as u64;
+        let until_input = self.scheduled_scifa_input.front().map_or(limit, |(deadline, _, _)| {
+            deadline.saturating_sub(self.uart_clock_step.saturating_add(1))
+        });
+        until_timer.min(until_input)
     }
 
     pub(crate) fn rzg_timer_running(&self) -> bool {
-        self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
+        !self.scheduled_scifa_input.is_empty()
+            || self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
             || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
             || self.rzg_iics.iter().any(crate::arm32::rzg_iic::Iic::pending)
             || self.nxp_os_timers.iter().any(crate::nxp_os_timer::OsTimer::pending)
@@ -8525,19 +8531,25 @@ impl Bus {
         &mut self, name: &str, text: &str, ending: &[u8], next_sync: u64,
     ) -> Result<(), String> {
         let bytes = text.encode_utf16().map(|character| character as u8).chain(ending.iter().copied());
-        if self.tester_port(name)? == TesterPort::Ns16550 {
-            self.scheduled_ns16550_input.push_back((next_sync, bytes.collect()));
-            return Ok(());
+        match self.tester_port(name)? {
+            TesterPort::Ns16550 => self.scheduled_ns16550_input.push_back((next_sync, bytes.collect())),
+            TesterPort::RzgScifa(index) => self.scheduled_scifa_input.push_back((next_sync, index, bytes.collect())),
+            _ => return self.write_uart_input(name, bytes, true),
         }
-        self.write_uart_input(name, bytes, true)
+        Ok(())
     }
 
-    pub(crate) fn deliver_ns16550_input(&mut self, step: u64) {
+    pub(crate) fn deliver_scheduled_uart_input(&mut self, step: u64) {
         while self.scheduled_ns16550_input.front().is_some_and(|(deadline, _)| *deadline <= step) {
             let (_, bytes) = self.scheduled_ns16550_input.pop_front().unwrap();
             if let Some(uart) = &mut self.ns16550 {
                 uart.queue_input(bytes);
             }
+        }
+        while self.scheduled_scifa_input.front().is_some_and(|(deadline, _, _)| *deadline <= step) {
+            let (_, index, bytes) = self.scheduled_scifa_input.pop_front().unwrap();
+            self.rzg_scifas[index].queue(bytes);
+            self.refresh_rzg_scifa_irq(index);
         }
     }
 
