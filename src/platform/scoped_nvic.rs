@@ -18,7 +18,7 @@ pub(super) fn matches(entries: &[Entry]) -> bool {
         })
 }
 
-fn registrations(entry: &Entry) -> Result<Vec<&str>, String> {
+pub(super) fn registrations(entry: &Entry) -> Result<Vec<&str>, String> {
     if let Some(items) = entry.registration_list() {
         return Ok(items);
     }
@@ -29,7 +29,7 @@ fn registrations(entry: &Entry) -> Result<Vec<&str>, String> {
         .ok_or_else(|| entry.error("missing bus registration"))
 }
 
-fn bus_point<'a>(entry: &Entry, registration: &'a str) -> Result<(u64, Option<&'a str>), String> {
+pub(super) fn bus_point<'a>(entry: &Entry, registration: &'a str) -> Result<(u64, Option<&'a str>), String> {
     if let Some(body) = registration
         .strip_prefix("sysbus new Bus.BusPointRegistration")
         .and_then(|fields| fields.trim().strip_prefix('{'))

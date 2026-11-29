@@ -287,7 +287,10 @@ fn load_impl(
     if cortex_m || aarch32 {
         if half(&header, 18) != 40
             || flags >> 24 != 5
-            || (cortex_m && flags & 0x400 != 0 && !machine.has_cortex_m4())
+            || (cortex_m && flags & 0x400 != 0 && !match slot {
+                Some(slot) => machine.has_scoped_cortex_m4(slot),
+                None => machine.has_cortex_m4(),
+            })
         {
             return Err("expected an ARM EABI5 ELF32 executable with a supported float ABI".into());
         }

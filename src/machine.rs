@@ -1983,7 +1983,9 @@ impl Machine {
         &mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>,
     ) -> Result<Vec<u8>, ()> {
         let previous = self.bus.select_scoped_nvic(slot);
+        let guest = self.bus.guest_access.replace((slot, 0));
         let result = self.gdb_memory_scoped(slot, address, count, write);
+        self.bus.guest_access = guest;
         if let Some(previous) = previous {
             self.bus.select_scoped_nvic(previous);
         }
@@ -2095,6 +2097,10 @@ impl Machine {
         self.primary.thumb.as_ref().is_some_and(Thumb::sleeping)
     }
 
+    pub(crate) fn has_scoped_cortex_m4(&mut self, slot: usize) -> bool {
+        self.hart_mut(slot).thumb.as_ref().is_some_and(|thumb| thumb.thumb2)
+    }
+
     pub fn has_cortex_m4(&self) -> bool {
         self.primary
             .thumb
@@ -2152,14 +2158,9 @@ impl Machine {
         self.rv64_hart_by_name(context.rsplit('.').next().unwrap_or(context))
     }
 
-    pub(crate) fn validate_monitor_bus_context(&mut self, name: &str) -> Result<usize, String> {
-        let single = self.hart_count() == 1;
+    pub(crate) fn monitor_bus_context(&mut self, name: &str) -> Result<(usize, bool), String> {
         let hart = self.named_hart(name)?;
-        if hart.thumb.is_some() || single {
-            Ok(hart.slot)
-        } else {
-            Err(format!("unsupported system-bus CPU context {name:?}"))
-        }
+        Ok((hart.slot, hart.thumb.is_some()))
     }
 
     pub(crate) fn initialize_scoped_cortex_reset(&mut self, name: &str) -> Result<(), String> {
@@ -2225,11 +2226,10 @@ impl Machine {
     }
 
     pub fn reset_named_cortex_m(&mut self, name: &str) -> Result<(), String> {
-        if self.primary.name.as_deref() != Some(name) || !self.is_cortex_m() {
-            return Err(format!("unknown Cortex-M CPU {name:?}"));
-        }
-        self.primary.reset_cortex_m(&mut self.bus)?;
-        self.primary.monitor_paused = !self.primary.reset_held;
+        let slot = self.cortex_m_monitor_cpu(name)?.slot;
+        let cpu = if slot == 0 { &mut self.primary } else { &mut self.secondary[slot - 1] };
+        cpu.reset_cortex_m(&mut self.bus)?;
+        cpu.monitor_paused = !cpu.reset_held;
         Ok(())
     }
 
@@ -3549,7 +3549,7 @@ impl Machine {
     }
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
-        if remaining <= 1
+        if self.bus.rzg_timer_running() || remaining <= 1
             || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
                 && self.primary.arm64.as_ref().is_none_or(|cpu| !cpu.sleeping())
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
@@ -3665,6 +3665,7 @@ impl Machine {
                 .grant_until(self.time_source.elapsed().saturating_add(1));
             self.elapsed_steps = self.elapsed_steps.wrapping_add(1);
             self.bus.uart_clock_step = self.elapsed_steps;
+            self.bus.advance_rzg_timers();
             while let Some(index) = self
                 .uart_device_events
                 .iter()

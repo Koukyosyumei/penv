@@ -16,6 +16,7 @@ pub(crate) mod zynq7000_slcr;
 pub(crate) mod cadence_spi;
 pub(crate) mod cadence_wdt;
 pub(crate) mod sp804;
+pub(crate) mod rzg_timer;
 pub(crate) mod spi_nor;
 pub(crate) mod sysctl;
 pub(crate) mod versatile_irq;

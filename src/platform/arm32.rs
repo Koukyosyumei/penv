@@ -40,7 +40,7 @@ pub(super) fn construct(
     entries: &[Entry], require_ram: bool, root: &std::path::Path, assets: Option<&std::path::Path>,
 ) -> Result<Machine, String> {
     let mut machine = Machine::without_default_ram();
-    let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry) || entry.model == "CPU.RiscV64").collect();
+    let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry) || matches!(entry.model.as_str(), "CPU.RiscV64" | "CPU.CortexM")).collect();
     if cpus.len() > crate::machine::MAX_HARTS {
         return Err("too many ARMv7 CPUs".into());
     }
@@ -56,6 +56,13 @@ pub(super) fn construct(
     for (hart, entry) in cpus.iter().enumerate() {
         let cluster = cluster_path(entries, entry)?;
         let (properties, init) = split_init(entry);
+        if entry.model == "CPU.CortexM" {
+            map_mixed_cortex_m(&mut machine, entries, entry, hart)?;
+            affinities.push(hart as u32);
+            cpu_controllers.push(None);
+            machine.bus.guest_cpu_names.push(entry.name.clone());
+            continue;
+        }
         if entry.model == "CPU.RiscV64" {
             let fields = keys_in(entry, properties, &["cpuType"])?;
             let isa = fields.first().and_then(|&(_, value)| crate::repl_syntax::quoted_string(value))
@@ -210,7 +217,7 @@ pub(super) fn construct(
         match entry.model.as_str() {
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
 
-            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" => {}
+            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" | "CPU.CortexM" | "IRQControllers.NVIC" => {}
             "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
@@ -323,6 +330,9 @@ pub(super) fn construct(
                 let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
                 let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
                 machine.bus.map_cadence_watchdog(crate::arm32::cadence_wdt::Watchdog::new(base, routes, u64::from(frequency)))?;
+            }
+            "Timers.RenesasRZG_GTM" | "Timers.RenesasRZG_SYC" => {
+                map_rzg_timer(&mut machine, entry, &cpu_controllers)?;
             }
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ZynqMP_RTC" => map_zynq_rtc(entry, &cpu_controllers, &mut machine.bus)?,
@@ -1182,6 +1192,157 @@ fn map_timer(
     Ok(())
 }
 
+fn map_rzg_timer(machine: &mut Machine, entry: &Entry, controllers: &[Option<&str>]) -> Result<(), String> {
+    use crate::arm32::rzg_timer::{IrqRoute, Timer, Window};
+    let (properties, wires): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
+    let fields = keys_in(entry, &properties, &["frequency"])?;
+    let [("frequency", frequency)] = fields.as_slice() else {
+        return Err(entry.error("RZ/G timer requires a frequency"));
+    };
+    let frequency = number(frequency)?;
+    if frequency == 0 {
+        return Err(entry.error("RZ/G timer frequency must be positive"));
+    }
+    let mut windows = Vec::new();
+    for registration in super::scoped_nvic::registrations(entry)? {
+        let (address, harts) = parse_arm_peripheral_point(machine, entry, registration)?;
+        windows.push(Window { base: address, harts });
+    }
+    let device = if entry.model == "Timers.RenesasRZG_SYC" {
+        if !wires.is_empty() {
+            return Err(entry.error("timestamp generator has no interrupt output"));
+        }
+        Timer::timestamp(entry.name.clone(), windows, frequency)
+    } else {
+        let [(_, wire)] = wires.as_slice() else {
+            return Err(entry.error("GTM requires an interrupt connection"));
+        };
+        let destinations = wire.split_once("->").filter(|(source, _)| matches!(source.trim(), "" | "IRQ"))
+            .ok_or_else(|| entry.error("unknown GTM interrupt output"))?.1;
+        let mut routes = Vec::new();
+        for target in destinations.split('|') {
+            let (name, line) = target.trim().split_once('@').ok_or_else(|| entry.error("invalid GTM route"))?;
+            let line = number(line.trim())? as usize;
+            if let Some(slot) = machine.bus.scoped_nvic_slot(name) && line < crate::nvic::IRQ_LINES {
+                routes.push(IrqRoute::Nvic { slot, line: line as u8 });
+            } else if let Some(slot) = controllers.iter().position(|controller| *controller == Some(name)) && line < 988 {
+                routes.push(IrqRoute::Gic { slot, line });
+            } else {
+                return Err(entry.error("unknown GTM interrupt destination or line"));
+            }
+        }
+        Timer::general(entry.name.clone(), windows, frequency, routes)
+    };
+    machine.bus.map_rzg_timer(device).map_err(|error| entry.error(&error))
+}
+
+fn parse_arm_peripheral_point(machine: &Machine, entry: &Entry, registration: &str) -> Result<(u32, u64), String> {
+    let address = registration.strip_prefix("sysbus ").ok_or_else(|| entry.error("expected sysbus registration"))?;
+    let Some(fields) = address.trim().strip_prefix("new Bus.BusPointRegistration") else {
+        return Ok((number(address.trim())?, 0));
+    };
+    let fields = fields.trim().strip_prefix('{').and_then(|fields| fields.strip_suffix('}'))
+        .ok_or_else(|| entry.error("expected scoped bus point fields"))?;
+    let mut address = None;
+    let mut scope = None;
+    for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
+        match key {
+            "address" if address.is_none() => address = Some(number(value)?),
+            "cpu" | "cluster" if scope.is_none() => scope = Some(arm_bus_scope(machine, value, key == "cluster")?),
+            _ => return Err(entry.error("unknown or duplicate bus point field")),
+        }
+    }
+    Ok((address.ok_or_else(|| entry.error("missing bus point address"))?, scope.unwrap_or(0)))
+}
+
+fn map_mixed_cortex_m(
+    machine: &mut Machine, entries: &[Entry], entry: &Entry, slot: usize,
+) -> Result<(), String> {
+    use crate::{bus::CpuRegistrationPoint, bus_translation::PeripheralHandle, nvic::Nvic};
+    if entry.registration.as_deref() != Some("sysbus") {
+        return Err(entry.error("mixed Cortex-M CPU must be registered on sysbus"));
+    }
+    let (properties, init) = split_init(entry);
+    let fields = keys_in(entry, properties, &["cpuType", "nvic", "enableTrustZone", "vectorTableOffset"])?;
+    let property = |key| fields.iter().find(|(name, _)| *name == key).map(|&(_, value)| value);
+    let kind = property("cpuType").and_then(crate::repl_syntax::quoted_string)
+        .ok_or_else(|| entry.error("mixed Cortex-M CPU requires a quoted cpuType"))?;
+    if !matches!(kind.as_str(), "cortex-m0" | "cortex-m0+" | "cortex-m3" | "cortex-m4" | "cortex-m4f" | "cortex-m33" | "cortex-m55") {
+        return Err(entry.error("unsupported mixed Cortex-M CPU type"));
+    }
+    let trustzone = match property("enableTrustZone") {
+        Some("true" | "True") => true,
+        None | Some("false" | "False") => false,
+        _ => return Err(entry.error("expected a TrustZone availability boolean")),
+    };
+    let controller = entries.iter().find(|controller| {
+        controller.model == "IRQControllers.NVIC" && Some(controller.name.as_str()) == property("nvic")
+    }).ok_or_else(|| entry.error("mixed Cortex-M CPU requires a scoped NVIC"))?;
+    let registers = super::scoped_nvic::registrations(controller)?;
+    let [register] = registers.as_slice() else {
+        return Err(controller.error("expected one NVIC bus registration"));
+    };
+    let (address, initiator) = super::scoped_nvic::bus_point(controller, register)?;
+    if address != u64::from(crate::nvic::BASE) || initiator != Some(entry.name.as_str()) {
+        return Err(controller.error("NVIC requires a registration in its own CPU context"));
+    }
+    let controller_properties: Vec<_> = controller.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+    let fields = keys_in(controller, &controller_properties, &["priorityMask", "systickFrequency"])?;
+    let option = |key| fields.iter().find(|(name, _)| *name == key)
+        .map(|&(_, value)| number(value)).transpose();
+    let priority_mask = option("priorityMask")?.unwrap_or(0xff);
+    let priority_mask = u8::try_from(priority_mask).map_err(|_| controller.error("invalid NVIC priority mask"))?;
+    let frequency = option("systickFrequency")?;
+    if frequency == Some(0) {
+        return Err(controller.error("SysTick frequency must be positive"));
+    }
+    let mut nvic = Nvic::new(priority_mask, None);
+    if matches!(kind.as_str(), "cortex-m4f" | "cortex-m33" | "cortex-m55") {
+        nvic.enable_fpu();
+    }
+    if matches!(kind.as_str(), "cortex-m33" | "cortex-m55") {
+        nvic.configure_pmsa_v8(8);
+    }
+    if trustzone {
+        nvic.enable_trustzone();
+    }
+    nvic.set_external_lines(crate::nvic::IRQ_LINES);
+    let identity = PeripheralHandle::default();
+    machine.bus.register_cpu_identity(&identity, &kind, Some(CpuRegistrationPoint { slot: Some(slot) }))
+        .map_err(|error| entry.error(&format!("register mixed Cortex-M CPU: {error:?}")))?;
+    machine.bus.set_cpu_local_name(&identity, &entry.name)
+        .map_err(|error| entry.error(&format!("name mixed Cortex-M CPU: {error:?}")))?;
+    machine.bus.set_scoped_nvic_name(slot, controller.name.clone());
+    machine.bus.register_scoped_nvic(slot, address as u32, nvic, frequency)?;
+    let hart = machine.hart_mut(slot);
+    hart.name = Some(entry.name.clone());
+    hart.configure_cortex_m(property("vectorTableOffset").map(number).transpose()?,
+        !matches!(kind.as_str(), "cortex-m0" | "cortex-m0+"));
+    match kind.as_str() {
+        "cortex-m3" => hart.mark_cortex_m3()?,
+        "cortex-m33" => hart.mark_cortex_m33(trustzone)?,
+        "cortex-m55" => hart.configure_armv81m(trustzone)?,
+        _ => {}
+    }
+    for (_, command) in init {
+        match command.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
+            ["IsHalted", "true"] => hart.monitor_halted = true,
+            _ => return Err(entry.error("unsupported mixed Cortex-M init command")),
+        }
+    }
+    Ok(())
+}
+
+fn arm_bus_scope(machine: &Machine, scope: &str, cluster: bool) -> Result<u64, String> {
+    if cluster {
+        machine.monitor_cluster_members(scope)?.iter().try_fold(0, |mask, name| {
+            Ok(mask | (1 << machine.bus.scoped_cpu_index(name)?))
+        })
+    } else {
+        Ok(1 << machine.bus.scoped_cpu_index(scope)?)
+    }
+}
+
 fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<usize>) -> Result<(), String> {
     let mut version = Version::V3;
     let (mut product, mut architecture, mut revision, mut implementer) = (0, 3, 0, 0x43b);
@@ -1254,14 +1415,31 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
         .registration_list()
         .ok_or_else(|| entry.error("ARM GIC requires bus registrations"))?;
     let mut windows = Vec::new();
+    let mut scopes = Vec::new();
     for registration in registrations {
-        if let Some((base, size, region)) = multi_registration(entry, registration)? {
-            let kind = match region {
-                "distributor" => WindowKind::Distributor,
-                "cpuInterface" => WindowKind::CpuInterface,
-                _ => return Err(entry.error("unknown ARM GIC bus region")),
+        if let Some(fields) = registration.strip_prefix("sysbus new Bus.BusMultiRegistration")
+            .and_then(|fields| fields.trim().strip_prefix('{')).and_then(|fields| fields.strip_suffix('}'))
+        {
+            let mut base = None;
+            let mut size = None;
+            let mut kind = None;
+            let mut scope = None;
+            for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
+                match (key, value) {
+                    ("address", value) if base.is_none() => base = Some(number(value)?),
+                    ("size", value) if size.is_none() => size = Some(number(value)?),
+                    ("region", "\"distributor\"") if kind.is_none() => kind = Some(WindowKind::Distributor),
+                    ("region", "\"cpuInterface\"") if kind.is_none() => kind = Some(WindowKind::CpuInterface),
+                    ("cpu" | "cluster", value) if scope.is_none() =>
+                        scope = Some(arm_bus_scope(machine, value, key == "cluster")?),
+                    _ => return Err(entry.error("invalid or duplicate ARM GIC bus region field")),
+                }
+            }
+            let (Some(base), Some(size), Some(kind)) = (base, size, kind) else {
+                return Err(entry.error("ARM GIC multi-registration requires address, size and region"));
             };
             windows.push(Window { base, size, kind });
+            scopes.extend(scope.map(|scope| (base, scope)));
             continue;
         }
         let body = registration
@@ -1271,6 +1449,7 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
             .ok_or_else(|| entry.error("unsupported ARM GIC registration"))?;
         let mut base = None;
         let mut cpu = None;
+        let mut scope = None;
         for (key, value) in object_fields(body).map_err(|error| entry.error(error))? {
             match key {
                 "address" if base.is_none() => {
@@ -1284,6 +1463,9 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
                             .map_err(|error| entry.error(&error))?,
                     )
                 }
+                "visibleTo" | "visibleToCluster" if scope.is_none() => {
+                    scope = Some(arm_bus_scope(machine, value, key == "visibleToCluster")?);
+                }
                 _ => return Err(entry.error("invalid ARM GIC redistributor property")),
             }
         }
@@ -1296,6 +1478,7 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
             kind: WindowKind::Redistributor(slots.iter().position(|&slot| slot == cpu)
                 .ok_or_else(|| entry.error("redistributor CPU is assigned to another GIC"))?),
         });
+        scopes.extend(scope.map(|scope| (base, scope)));
     }
     for &slot in &slots {
         if let Some(cpu) = machine.hart_mut(slot).arm32.as_mut() {
@@ -1311,10 +1494,10 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
     if security_extensions {
         gic.enable_security_extensions();
     }
-    machine
-        .bus
-        .map_arm_gic_for_cpus(gic, windows, slots)
-        .map_err(|error| entry.error(&error))
+    machine.bus.map_arm_gic_for_cpus(gic, windows, slots)
+        .map_err(|error| entry.error(&error))?;
+    machine.bus.set_arm_gic_window_scopes(scopes);
+    Ok(())
 }
 
 fn map_memory(

@@ -1684,30 +1684,23 @@ fn run_commands<'a>(
                 crate::image::load_hex_in_context(machine, file, context).map(|()| None)
             }
             Action::ContextBusScalar(access, context) => {
-                let readback = if machine.is_cortex_m() {
-                    let slot = machine.validate_monitor_bus_context(context)?;
-                    let previous = machine.bus.select_scoped_nvic(slot);
-                    let result = if access.width == 8 {
-                        access.apply_rv64_context(&mut machine.bus, slot, &mut output.reply())
-                    } else {
-                        access.apply_cortex_context(&mut machine.bus, &mut output.reply())
-                    };
-                    if let Some(previous) = previous {
-                        machine.bus.select_scoped_nvic(previous);
-                    }
-                    result
-                } else if let Ok(hart) = machine.monitor_bus_hart(context)
-                    .or_else(|_| machine.bus.scoped_cpu_index(context).and_then(|hart| {
-                        machine.bus.cpu_ram64(hart, access.address, access.width)
-                            .map(|_| hart).ok_or_else(|| "address not mapped in CPU context".into())
-                    }))
+                let (slot, cortex_m) = machine.monitor_bus_context(context)?;
+                let previous = machine.bus.select_scoped_nvic(slot);
+                let guest = machine.bus.guest_access.replace((slot, 0));
+                let result = if cortex_m && access.width != 8 {
+                    access.apply_cortex_context(&mut machine.bus, &mut output.reply())
+                } else if machine.monitor_bus_hart(context).is_ok()
+                    || machine.bus.cpu_ram64(slot, access.address, access.width).is_some()
                 {
-                    access.apply_rv64_context(&mut machine.bus, hart, &mut output.reply())
+                    access.apply_rv64_context(&mut machine.bus, slot, &mut output.reply())
                 } else {
-                    machine.validate_monitor_bus_context(context)?;
                     access.apply(&mut machine.bus, &mut output.reply())
                 };
-                readback.map(|()| None)
+                machine.bus.guest_access = guest;
+                if let Some(previous) = previous {
+                    machine.bus.select_scoped_nvic(previous);
+                }
+                result.map(|()| None)
             }
             Action::DisassembleBlock(cpu, address, length, requested_triple) => {
                 let address = match address {
@@ -1931,7 +1924,7 @@ fn run_commands<'a>(
                 Ok(None)
             }
             Action::ClearTranslationCache(cpu) => machine.clear_monitor_translation_cache(cpu).map(|()| None),
-            Action::CpuStep(cpu, steps) if !machine.is_cortex_m() => {
+            Action::CpuStep(cpu, steps) if !machine.monitor_bus_context(cpu).is_ok_and(|(_, cortex_m)| cortex_m) => {
                 let chunk = (*steps).min(budget);
                 let start = machine.elapsed_steps();
                 machine.monitor_step_native_cpu(cpu, chunk, &mut output).and_then(|(stop, count)| {
@@ -2064,6 +2057,14 @@ fn run_commands<'a>(
             Action::SetQuantum(duration) => {
                 machine.monitor_quantum = *duration;
                 Ok(None)
+            }
+            Action::CpuStep(cpu, count) if machine.monitor_bus_context(cpu).is_ok_and(|(slot, cortex_m)| slot != 0 && cortex_m) => {
+                let (slot, _) = machine.monitor_bus_context(cpu)?;
+                let start = machine.elapsed_steps();
+                let (stop, count) = machine.monitor_step_debug_cortex_m(slot, (*count).min(budget), &mut output)?;
+                retired += count;
+                budget = budget.saturating_sub(machine.elapsed_steps().wrapping_sub(start));
+                Ok((stop != Stop::Limit).then_some(stop))
             }
             Action::CpuStep(cpu, count) if machine.has_thumb2_cpu() => {
                 machine.prepare_monitor_cortex_step(cpu)?;
@@ -2776,7 +2777,7 @@ fn run_commands<'a>(
                 Ok(None)
             }
             Action::CpuSymbolPc(cpu, symbol) => machine.set_monitor_symbol_pc(cpu, symbol).map(|()| None),
-            Action::CpuPc(cpu, pc) if machine.is_cortex_m() => {
+            Action::CpuPc(cpu, pc) if machine.monitor_bus_context(cpu).is_ok_and(|(_, cortex_m)| cortex_m) => {
                 let pc = u32::try_from(*pc).map_err(|_| "PC exceeds Cortex-M address width")?;
                 machine.set_cortex_m_monitor_pc(cpu, pc, &mut output.reply()).map(|()| None)
             }
@@ -3492,6 +3493,9 @@ fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: boo
         let (slot, name) = machine.scoped_elf_cpu(cpu)?;
         crate::image::load_scoped(machine, file, virtual_addresses, slot)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        if machine.scoped_elf_architecture(slot).0 {
+            machine.initialize_scoped_cortex_reset(&name)?;
+        }
         machine.monitor_scoped_symbols.entry(name).or_default().push(path);
         return Ok(());
     }
@@ -3824,7 +3828,8 @@ pub fn serve(
                     Err(error) => frame(&mut output, "ERROR", error.as_bytes()),
                 }
             }
-            (Ok(()), [RuntimeCommand { action: Action::CpuReset(cpu), .. }]) if !machine.is_cortex_m() => {
+            (Ok(()), [RuntimeCommand { action: Action::CpuReset(cpu), .. }])
+                if !machine.monitor_bus_context(cpu).is_ok_and(|(_, cortex_m)| cortex_m) => {
                 match machine.monitor_reset_cpu(cpu, &initial) {
                     Ok(()) => frame(&mut output, "OK", &[]),
                     Err(error) => frame(&mut output, "ERROR", error.as_bytes()),

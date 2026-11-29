@@ -546,6 +546,7 @@ pub struct Bus {
     pub(crate) arm_events: u64,
     pub(crate) arm64_tlb_generation: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
+    arm_gic_window_scopes: BTreeMap<u32, u64>,
     arm_gic_slots: Vec<usize>,
     arm_r5_tcm: std::collections::BTreeMap<(usize, usize), u32>,
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
@@ -569,6 +570,7 @@ pub struct Bus {
     xilinx_qspis: Vec<crate::arm32::xilinx_qspi::Qspi>,
     arm_global_timers: Vec<crate::arm32::global_timer::GlobalTimer>,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
+    rzg_timers: Vec<crate::arm32::rzg_timer::Timer>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
     pub(crate) arm_rtc_epoch: u32,
@@ -3765,6 +3767,9 @@ impl Bus {
             })
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.rzg_timers.iter().any(|timer| timer.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, timer.size())
+            }))
             || self.versatile_vics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Vic::SIZE))
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
@@ -4281,6 +4286,10 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn set_arm_gic_window_scopes(&mut self, scopes: Vec<(u32, u64)>) {
+        self.arm_gic_window_scopes.extend(scopes);
+    }
+
     pub(crate) fn arm_gic_for_cpu(&self, slot: usize) -> Option<(&crate::arm_gic::Gic, usize)> {
         if let Some(index) = self.arm_gic_slots.iter().position(|&cpu| cpu == slot) {
             return self.arm_gic.as_ref().map(|gic| (gic, index));
@@ -4324,12 +4333,18 @@ impl Bus {
 
     fn arm_gic_mmio(&mut self, address: u32) -> Option<(&mut crate::arm_gic::Gic, usize, crate::arm_gic::WindowKind, u32)> {
         let slot = self.guest_access.map(|(slot, _)| slot);
+        let scopes = &self.arm_gic_window_scopes;
         let primary = self.arm_gic.as_mut().into_iter()
             .map(|gic| (gic, self.arm_gic_windows.as_slice(), self.arm_gic_slots.as_slice()));
         primary.chain(self.arm_extra_gics.iter_mut().map(|(gic, windows, slots)| {
             (gic, windows.as_slice(), slots.as_slice())
         })).find_map(|(gic, windows, slots)| {
             let (kind, offset) = windows.iter().find_map(|window| {
+                if let Some(slot) = slot && let Some(scope) = scopes.get(&window.base)
+                    && (scope & (1 << slot)) == 0
+                {
+                    return None;
+                }
                 window.offset(address).map(|offset| (window.kind, offset))
             })?;
             let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
@@ -4617,6 +4632,51 @@ impl Bus {
             let level = self.arm_global_timers[index].irq(slot);
             if let Some((gic, local)) = self.arm_gic_for_cpu_mut(slot) {
                 gic.set_private(local, pin, level);
+            }
+        }
+    }
+
+    pub(crate) fn map_rzg_timer(&mut self, timer: crate::arm32::rzg_timer::Timer) -> Result<(), String> {
+        for window in &timer.windows {
+            self.check_peripheral_range(window.base, timer.size())?;
+        }
+        self.rzg_timers.push(timer);
+        Ok(())
+    }
+
+    pub(crate) fn rzg_timer_running(&self) -> bool {
+        self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
+    }
+
+    pub(crate) fn advance_rzg_timers(&mut self) {
+        if !self.rzg_timer_running() {
+            return;
+        }
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for index in 0..self.rzg_timers.len() {
+            if self.rzg_timers[index].advance(now) {
+                self.pulse_rzg_timer(index);
+            }
+        }
+    }
+
+    fn pulse_rzg_timer(&mut self, index: usize) {
+        use crate::arm32::rzg_timer::IrqRoute;
+        for route in 0..self.rzg_timers[index].routes.len() {
+            match self.rzg_timers[index].routes[route] {
+                IrqRoute::Gic { slot, line } => {
+                    if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                        gic.set_shared(line, true);
+                        gic.set_shared(line, false);
+                    }
+                }
+                IrqRoute::Nvic { slot, line } => {
+                    let controller = if self.active_scoped_nvic == Some(slot) { self.nvic.as_mut() }
+                        else { self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic) };
+                    if let Some(nvic) = controller {
+                        nvic.set_external_line(line, true);
+                    }
+                }
             }
         }
     }
@@ -5195,6 +5255,9 @@ impl Bus {
             return Some(address);
         }
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(timer) = self.rzg_timers.iter().find(|timer| timer.name == name) {
+            return (offset < timer.size()).then(|| timer.windows[0].base + offset);
+        }
         if let Some(device) = self.smc91x.iter().find(|device| device.name == name) {
             return (offset < crate::arm32::smc91x::Smc91x::SIZE).then(|| device.base + offset);
         }
@@ -5315,6 +5378,13 @@ impl Bus {
         self.nvic_name = self.scoped_nvic_names.get(&slot).cloned();
         self.active_scoped_nvic = Some(slot);
         previous
+    }
+
+    fn nvic_visible(&self) -> bool {
+        self.nvic_mapped && match (self.active_scoped_nvic, self.guest_access) {
+            (Some(owner), Some((guest, _))) => guest == owner,
+            _ => true,
+        }
     }
 
     pub(crate) fn scoped_nvic_slot(&self, target: &str) -> Option<usize> {
@@ -8676,7 +8746,7 @@ impl Bus {
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9974,6 +10044,15 @@ impl Bus {
             self.refresh_cadence_spi_irq(index);
             return Ok((value >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
         }
+        if matches!(N, 1 | 4) && address.is_multiple_of(N as u32)
+            && let Some((timer, offset)) = self.rzg_timers.iter().find_map(|timer| {
+                let slot = self.guest_access.map(|(slot, _)| slot);
+                timer.offset(address, slot).map(|offset| (timer, offset))
+            })
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            return Ok((timer.read(offset & !3, now) >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
+        }
         if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
             && let Some(device) = self.smc91x.iter_mut().find(|device| {
                 address.wrapping_sub(device.base) < crate::arm32::smc91x::Smc91x::SIZE
@@ -10272,13 +10351,13 @@ impl Bus {
         {
             return Ok(value);
         }
-        if N == 4
+        if N == 4 && self.nvic_visible()
             && let Some(timer) = self.systick.as_mut()
             && let Some(value) = timer.read(address)
         {
             return Ok(value);
         }
-        if self.nvic_mapped && address as usize & (N - 1) == 0
+        if self.nvic_visible() && address as usize & (N - 1) == 0
             && let Some(value) = self.nvic.as_ref().and_then(|nvic| nvic.read(address, N))
         {
             return Ok(value);
@@ -11213,6 +11292,22 @@ impl Bus {
             self.refresh_cadence_spi_irq(index);
             return Ok(());
         }
+        if matches!(width, 1 | 4) && address.is_multiple_of(width as u32)
+            && let Some((index, offset)) = self.rzg_timers.iter().enumerate().find_map(|(index, timer)| {
+                let slot = self.guest_access.map(|(slot, _)| slot);
+                timer.offset(address, slot).map(|offset| (index, offset))
+            })
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let timer = &mut self.rzg_timers[index];
+            let (aligned, shift) = (offset & !3, (offset & 3) * 8);
+            let value = if width == 4 { value }
+                else { (timer.read(aligned, now) & !(0xff << shift)) | ((value & 0xff) << shift) };
+            if timer.write(aligned, value, now) {
+                self.pulse_rzg_timer(index);
+            }
+            return Ok(());
+        }
         if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
             && let Some(device) = self.smc91x.iter_mut().find(|device| {
                 address.wrapping_sub(device.base) < crate::arm32::smc91x::Smc91x::SIZE
@@ -11663,7 +11758,7 @@ impl Bus {
             soc.write(address, value);
             return Ok(());
         }
-        if width == 4
+        if width == 4 && self.nvic_visible()
             && let Some(timer) = self.systick.as_mut()
         {
             let before = timer.pending_exceptions();
@@ -11683,7 +11778,7 @@ impl Bus {
                 return Ok(());
             }
         }
-        if self.nvic_mapped && address == VTOR && width == 4 {
+        if self.nvic_visible() && address == VTOR && width == 4 {
             let base = value & !0x7f;
             let mapped = self.read_ram::<4>(base).is_ok();
             if let Some(nvic) = self.nvic.as_mut() {
@@ -11693,7 +11788,7 @@ impl Bus {
                 return Ok(());
             }
         }
-        if self.nvic_mapped && self.nvic.as_mut().is_some_and(|nvic| nvic.write(address, width, value))
+        if self.nvic_visible() && self.nvic.as_mut().is_some_and(|nvic| nvic.write(address, width, value))
         {
             return Ok(());
         }
