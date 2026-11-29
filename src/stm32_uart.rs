@@ -536,6 +536,71 @@ fn width_mask(width: usize) -> u32 {
     u32::MAX >> (32 - width * 8)
 }
 
+crate::snapshot::device_state!(Stm32Usart {
+    name, dma_rx, dma_tx, base, observed, irq, clock, receive, pending_receive,
+    tester_input_before_enable, receive_deadline, idle, frequency, registers,
+    complete, layout, legacy_layout, mapped_size, legacy_rxne_cleared,
+});
+
+crate::snapshot::device_state!(UartObservation { bytes, failing });
+
+impl crate::snapshot::DeviceState for UsartLayout {
+    fn save_state(&self, output: &mut impl io::Write) -> io::Result<()> {
+        let code: u8 = match self {
+            Self::F4 => 0,
+            Self::F7 { low_power: false } => 1,
+            Self::F7 { low_power: true } => 2,
+        };
+        code.save_state(output)
+    }
+
+    fn load_state(input: &mut impl io::Read) -> io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => Ok(Self::F4),
+            code @ (1 | 2) => Ok(Self::F7 { low_power: code == 2 }),
+            _ => Err(crate::snapshot::invalid("invalid snapshot USART layout")),
+        }
+    }
+}
+
+impl crate::snapshot::DeviceState for Stm32Irq {
+    fn save_state(&self, output: &mut impl io::Write) -> io::Result<()> {
+        let (kind, line) = match self {
+            Self::Nvic(line) => (0u8, *line),
+            Self::Exti(line) => (1, *line),
+        };
+        (kind, line).save_state(output)
+    }
+
+    fn load_state(input: &mut impl io::Read) -> io::Result<Self> {
+        match <(u8, u8)>::load_state(input)? {
+            (0, line) => Ok(Self::Nvic(line)),
+            (1, line) => Ok(Self::Exti(line)),
+            _ => Err(crate::snapshot::invalid("invalid snapshot USART interrupt route")),
+        }
+    }
+}
+
+impl crate::snapshot::DeviceState for Stm32UsartClock {
+    fn save_state(&self, output: &mut impl io::Write) -> io::Result<()> {
+        let (kind, bit) = match self {
+            Self::Apb1Low(bit) => (0u8, *bit),
+            Self::Apb2(bit) => (1, *bit),
+            Self::Apb4(bit) => (2, *bit),
+        };
+        (kind, bit).save_state(output)
+    }
+
+    fn load_state(input: &mut impl io::Read) -> io::Result<Self> {
+        match <(u8, u8)>::load_state(input)? {
+            (0, bit @ 0..=31) => Ok(Self::Apb1Low(bit)),
+            (1, bit @ 0..=31) => Ok(Self::Apb2(bit)),
+            (2, bit @ 0..=31) => Ok(Self::Apb4(bit)),
+            _ => Err(crate::snapshot::invalid("invalid snapshot USART clock")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

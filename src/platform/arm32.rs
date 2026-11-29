@@ -216,6 +216,11 @@ pub(super) fn construct(
         machine.monitor_cpu_clusters.push(path);
     }
     let mut mapped = false;
+    for (cpu, controller) in cpu_controllers.iter().enumerate() {
+        if let Some(controller) = controller {
+            machine.bus.register_arm_gic_name(controller, cpu);
+        }
+    }
     for entry in entries {
         match entry.model.as_str() {
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
@@ -336,9 +341,13 @@ pub(super) fn construct(
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.PL330_DMA" => {
                 let device = pl330_from_repl(entry, &cpu_controllers)?;
+                machine.bus.register_arm_pl330_name(&entry.name, device.base);
                 machine.bus.map_arm_pl330(device)?;
             }
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
+            "UART.STM32F7_USART" => {
+                machine.bus.map_arm_stm32_uart(&arm_stm32_uart_from_repl(&entry.name, entry.address()?, &entry.body)?)?;
+            }
             "Timers.Cadence_WDT" => {
                 let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
                 let fields = keys_in(entry, &properties, &["frequency"])?;
@@ -970,6 +979,38 @@ fn map_xilinx_gpio(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     let routes = arm_irq_routes_from(entry, controllers, wires)?;
     bus.map_xilinx_gpio(XilinxGpio::new(entry.name.clone(), base, routes, zynqmp))
         .map_err(|error| entry.error(&error))
+}
+
+pub(crate) fn arm_stm32_uart_from_repl<Line>(
+    name: &str, base: u32, body: &[(Line, String)],
+) -> Result<crate::bus::ArmStm32Uart, String> {
+    let error = |message: &str| format!("{name}: {message}");
+    let mut frequency = None;
+    let mut interrupt = None;
+    let mut dma_request = None;
+    for (_, definition) in body {
+        if let Some(value) = definition.strip_prefix("frequency:") {
+            if frequency.replace(number(value.trim())?).is_some() {
+                return Err(error("duplicate USART frequency"));
+            }
+        } else if let Some((source, target)) = definition.split_once("->")
+            && let Some((target, line)) = target.trim().split_once('@')
+        {
+            let target = target.trim();
+            let line = number(line.trim())?;
+            match source.trim() {
+                "IRQ" if interrupt.is_none() => interrupt = Some((target.into(), line as usize)),
+                "ReceiveDmaRequest" if dma_request.is_none() && line < 32 => dma_request = Some((target.into(), line as u8)),
+                _ => return Err(error("unsupported or duplicate USART connection")),
+            }
+        } else {
+            return Err(error("unsupported USART property"));
+        }
+    }
+    let (gic, irq) = interrupt.ok_or_else(|| error("expected a USART interrupt route"))?;
+    let (dma, request) = dma_request.ok_or_else(|| error("expected a USART DMA request route"))?;
+    let frequency = frequency.filter(|&value| value > 0).ok_or_else(|| error("expected a positive USART frequency"))?;
+    Ok(crate::bus::ArmStm32Uart { name: name.to_owned(), base, frequency, gic, irq, dma, request })
 }
 
 fn legacy_interrupt_route(

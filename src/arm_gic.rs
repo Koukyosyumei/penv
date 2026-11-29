@@ -278,6 +278,10 @@ impl Gic {
         }
     }
 
+    pub(crate) fn shared_interrupt_count(&self) -> usize {
+        self.shared.len()
+    }
+
     pub(crate) fn set_shared(&mut self, input: usize, asserted: bool) {
         if let Some(interrupt) = self.shared.get_mut(input)
             && interrupt.asserted != asserted

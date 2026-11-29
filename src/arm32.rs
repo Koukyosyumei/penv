@@ -1160,6 +1160,7 @@ impl Cpu {
             && matches!(
                 key,
                 0x0007_0026
+                    | 0x0007_0007
                     | 0x0007_002a
                     | 0x0007_002b
                     | 0x0007_002e
@@ -2330,6 +2331,11 @@ impl Cpu {
         let mut next = address.wrapping_add(4);
         let key = instruction & 0x00ef_00ef;
         let write = instruction & (1 << 20) == 0;
+        if self.model == "arm926ej-s" && self.cpsr & 31 != 0x10 && !write && rd == 15 && key == 0x0007_006e {
+            // The cache-clean test reports completion in Z. Memory is always coherent.
+            self.cpsr = self.cpsr & 0x0fff_ffff | (1 << 30);
+            return next;
+        }
         let user_thread_id_access = key == 0x000d_0040
             || key == 0x000d_0060 && !write;
         let permitted = rd != 15

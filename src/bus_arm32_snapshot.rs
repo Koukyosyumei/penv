@@ -1,4 +1,4 @@
-use super::{Bus, Reservation64};
+use super::{ArmStm32UartRoute, Bus, Reservation64};
 use crate::{
     arm32::{
         cadence_i2c::CadenceI2c, cadence_spi::CadenceSpi, cadence_ttc::CadenceTtc,
@@ -10,6 +10,7 @@ use crate::{
     rv64_gem::Gem,
     snapshot::{DeviceState, invalid},
     stm32_gpio_board::GpioLed,
+    stm32_uart::Stm32Usart,
 };
 use std::{io::{self, Read, Write}, ops::Range};
 
@@ -32,6 +33,8 @@ pub(super) struct Arm32Devices {
     xilinx_xadcs: Vec<Xadc>,
     xilinx_qspis: Vec<Qspi>,
     arm_ehci: Vec<Ehci>,
+    stm32_uarts: Vec<Stm32Usart>,
+    arm_stm32_uart_routes: Vec<ArmStm32UartRoute>,
 }
 
 fn load_devices<T: DeviceState, Identity: Eq>(
@@ -86,10 +89,12 @@ impl Bus {
         self.zynq7000_slcrs.save_state(output)?;
         self.xilinx_xadcs.save_state(output)?;
         self.xilinx_qspis.save_state(output)?;
-        self.arm_ehci.save_state(output)
+        self.arm_ehci.save_state(output)?;
+        self.stm32_uarts.save_state(output)?;
+        self.arm_stm32_uart_routes.save_state(output)
     }
 
-    pub(super) fn load_arm32_device_snapshot(&self, input: &mut impl Read) -> io::Result<Arm32Devices> {
+    pub(super) fn load_arm32_device_snapshot(&self, input: &mut impl Read, version: u8) -> io::Result<Arm32Devices> {
         let redirects: Vec<(Range<u64>, u64)> = Vec::load_state(input)?;
         let reservations: [Option<Reservation64>; crate::machine::MAX_HARTS] = DeviceState::load_state(input)?;
         for (order, (window, target)) in redirects.iter().enumerate() {
@@ -107,7 +112,7 @@ impl Bus {
                 return Err(invalid("invalid snapshot exclusive reservation"));
             }
         }
-        Ok(Arm32Devices {
+        let mut devices = Arm32Devices {
             redirects, reservations,
             cadence_uarts: load_devices(input, &self.cadence_uarts, |d| (d.base, d.name.clone(), d.gic_inputs.clone()))?,
             cadence_timers: load_devices(input, &self.cadence_timers, |d| (d.base, d.name.clone(), d.routes.clone()))?,
@@ -125,7 +130,35 @@ impl Bus {
             xilinx_xadcs: load_devices(input, &self.xilinx_xadcs, |d| (d.base, d.routes.clone()))?,
             xilinx_qspis: load_devices(input, &self.xilinx_qspis, |d| (d.base, d.aperture, d.routes.clone()))?,
             arm_ehci: load_devices(input, &self.arm_ehci, |d| (d.base, d.aperture, d.routes.clone()))?,
-        })
+            stm32_uarts: Vec::new(),
+            arm_stm32_uart_routes: Vec::new(),
+        };
+        if version >= 22 {
+            devices.stm32_uarts = Vec::load_state(input)?;
+            devices.arm_stm32_uart_routes = Vec::load_state(input)?;
+            if devices.stm32_uarts.len() != devices.arm_stm32_uart_routes.len() {
+                return Err(invalid("snapshot STM32 UART does not have an interrupt route"));
+            }
+            for (index, (uart, route)) in devices.stm32_uarts.iter().zip(&devices.arm_stm32_uart_routes).enumerate() {
+                if uart.base != route.base || uart.base & 3 != 0 || uart.frequency.is_none_or(|frequency| frequency == 0)
+                    || uart.name.is_empty() || route.request >= 32
+                    || self.arm_gic_for_cpu(route.slot).is_none_or(|(gic, _)| route.irq >= gic.shared_interrupt_count())
+                    || !self.arm_pl330.iter().any(|dma| dma.base == route.dma)
+                {
+                    return Err(invalid("invalid snapshot STM32 UART registration"));
+                }
+                let start = u64::from(uart.base);
+                let end = start + u64::from(uart.size());
+                if end > 1 << 32 || devices.stm32_uarts[..index].iter().any(|other| {
+                    super::overlaps_range(start, end, other.base, other.size()) || other.name == uart.name
+                }) || (self.overlaps(start, end) && !self.stm32_uarts.iter().any(|registered| {
+                    registered.base == uart.base && registered.name == uart.name && registered.size() == uart.size()
+                })) {
+                    return Err(invalid("overlapping snapshot STM32 UART"));
+                }
+            }
+        }
+        Ok(devices)
     }
 
     pub(super) fn restore_arm32_device_snapshot(&mut self, devices: Arm32Devices) {
@@ -147,5 +180,7 @@ impl Bus {
         self.xilinx_xadcs = devices.xilinx_xadcs;
         self.xilinx_qspis = devices.xilinx_qspis;
         self.arm_ehci = devices.arm_ehci;
+        self.stm32_uarts = devices.stm32_uarts;
+        self.arm_stm32_uart_routes = devices.arm_stm32_uart_routes;
     }
 }

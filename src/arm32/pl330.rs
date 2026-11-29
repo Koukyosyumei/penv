@@ -39,17 +39,25 @@ impl Channel {
         Ok(u32::from_le_bytes(data.try_into().unwrap()))
     }
 
-    fn load(&mut self, bus: &mut Bus) -> Result<(), u32> {
+    fn load(&mut self, bus: &mut Bus, peripheral: bool) -> Result<(), u32> {
         let width = 1 << ((self.control >> 1) & 7);
         let beats = ((self.control >> 4) & 15) + 1;
         if self.fifo.len() + width * beats as usize > FIFO_LIMIT {
             return Err(FIFO_FULL);
         }
         for _ in 0..beats {
-            let data = bus
-                .memory64(u64::from(self.source), width)
-                .ok_or(READ_FAULT)?;
-            self.fifo.extend(data.iter().copied());
+            if peripheral {
+                let data = match width {
+                    1 => bus.read::<1>(self.source),
+                    2 => bus.read::<2>(self.source),
+                    4 => bus.read::<4>(self.source),
+                    _ => return Err(READ_FAULT),
+                }.map_err(|_| READ_FAULT)?;
+                self.fifo.extend(data.to_le_bytes()[..width].iter().copied());
+            } else {
+                let data = bus.memory64(u64::from(self.source), width).ok_or(READ_FAULT)?;
+                self.fifo.extend(data.iter().copied());
+            }
             if self.control & 1 != 0 {
                 self.source = self.source.wrapping_add(width as u32);
             }
@@ -57,21 +65,31 @@ impl Channel {
         Ok(())
     }
 
-    fn store(&mut self, bus: &mut Bus, zeroes: bool) -> Result<(), u32> {
+    fn store(&mut self, bus: &mut Bus, zeroes: bool, peripheral: bool) -> Result<(), u32> {
         let width = 1 << ((self.control >> 15) & 7);
         let beats = ((self.control >> 18) & 15) + 1;
         if !zeroes && self.fifo.len() < width * beats as usize {
             return Err(FIFO_EMPTY);
         }
         for _ in 0..beats {
-            let data = bus
-                .memory64(u64::from(self.destination), width)
-                .ok_or(WRITE_FAULT)?;
-            if zeroes {
-                data.fill(0);
-            } else {
-                for byte in data {
+            if peripheral {
+                if width > 4 {
+                    return Err(WRITE_FAULT);
+                }
+                let mut bytes = [0; 4];
+                for byte in &mut bytes[..width] {
                     *byte = self.fifo.pop_front().expect("validated DMA FIFO length");
+                }
+                bus.write(self.destination, width, u32::from_le_bytes(bytes), &mut std::io::sink())
+                    .map_err(|_| WRITE_FAULT)?;
+            } else {
+                let data = bus.memory64(u64::from(self.destination), width).ok_or(WRITE_FAULT)?;
+                if zeroes {
+                    data.fill(0);
+                } else {
+                    for byte in data {
+                        *byte = self.fifo.pop_front().expect("validated DMA FIFO length");
+                    }
                 }
             }
             if self.control & (1 << 14) != 0 {
@@ -219,6 +237,15 @@ impl Pl330 {
         }
     }
 
+    pub(crate) fn service_peripheral(&mut self, request: u8, bus: &mut Bus) {
+        for channel in &mut self.channels {
+            if channel.state == 7 && channel.waiting_for == u32::from(request) {
+                channel.state = 1;
+            }
+        }
+        self.run(bus);
+    }
+
     fn debug_command(&mut self, bus: &mut Bus) {
         let [thread, channel, opcode, operand] = self.debug[0].to_le_bytes();
         let channel = usize::from(channel & 7);
@@ -290,9 +317,25 @@ impl Pl330 {
                 channel.state = 0;
                 channel.fifo.clear();
             }
-            0x04 | 0x05 => channel.load(bus)?,
-            0x08 | 0x09 | 0x0c => channel.store(bus, opcode == 0x0c)?,
-            0x07 | 0x0b | 0x12 | 0x13 | 0x18 => {}
+            0x04 | 0x05 | 0x07 => channel.load(bus, false)?,
+            0x08 | 0x09 | 0x0b | 0x0c => channel.store(bus, opcode == 0x0c, false)?,
+            0x12 | 0x13 | 0x18 => {}
+            0x25 | 0x27 | 0x29 | 0x2b | 0x30 | 0x31 | 0x32 | 0x35 => {
+                let request = operand(bus)? >> 3;
+                if u32::from(request) >= self.config.peripherals {
+                    return Err(INVALID_OPERAND);
+                }
+                channel.pc = pc.wrapping_add(2);
+                match opcode {
+                    0x25 | 0x27 => channel.load(bus, true)?,
+                    0x29 | 0x2b => channel.store(bus, false, true)?,
+                    0x30..=0x32 if !bus.pl330_peripheral_pending(self.base, request) => {
+                        channel.waiting_for = u32::from(request);
+                        channel.state = 7;
+                    }
+                    _ => {}
+                }
+            }
             0x20 | 0x22 => {
                 channel.loops[usize::from((opcode >> 1) & 1)] = operand(bus)?;
                 channel.pc = pc.wrapping_add(2);

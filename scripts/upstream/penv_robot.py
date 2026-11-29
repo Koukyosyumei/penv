@@ -46,7 +46,12 @@ def robot_result(value):
     return value
 
 
-SVD_ASSET_ROOT = "https://dl.antmicro.com/projects/renode/svd/"
+ASSET_ROOT = "https://dl.antmicro.com/projects/renode/"
+SVD_ASSET_ROOT = ASSET_ROOT + "svd/"
+LEGACY_FIRMWARE_PINS = {
+    "versatile--vmlinux-versatile-buildroot--b2f53187e2d5fd0f74e1b0c8922378605052915e":
+        (5045140, "cf131e28b1df13f85e7c8a15ae3a5a082b1580f76d5e2bf49bd706ee2ba9d2d6"),
+}
 SVD_PINS = {
     "ATSAME70Q21.svd": (6211467, "2906bec73828b9e7eeb6d66d23b612bc07529cfc985242d0fb2effcfa33e26bb"),
     "FE310.svd.gz": (5786, "a7d96f7f152eeb9f078c00909160d5902527e67aa54313da2895b8f9780fc333"),
@@ -175,9 +180,9 @@ class Endpoint:
         pin = re.search(r"-s_(\d+)-([0-9a-f]{40})$", filename)
         if pin:
             size, digest, hash_data = int(pin[1]), pin[2], hashlib.sha1
-        elif (url == f"https://dl.antmicro.com/projects/renode/{filename}"
-              and (legacy_pin := re.fullmatch(r"[\w.-]+--([0-9a-f]{40})", filename))):
-            size, digest, hash_data = None, legacy_pin[1], hashlib.sha1
+        elif url == ASSET_ROOT + filename and filename in LEGACY_FIRMWARE_PINS:
+            size, digest = LEGACY_FIRMWARE_PINS[filename]
+            hash_data = hashlib.sha256
         elif url == SVD_ASSET_ROOT + filename and filename in SVD_PINS:
             size, digest = SVD_PINS[filename]
             hash_data = hashlib.sha256
@@ -186,10 +191,10 @@ class Endpoint:
         asset = self.assets / filename
         if not asset.exists():
             with urllib.request.urlopen(url, timeout=30) as response:
-                data = response.read((size if size is not None else 256 * 1024 * 1024) + 1)
+                data = response.read(size + 1)
         else:
             data = asset.read_bytes()
-        if (size is not None and len(data) != size) or hash_data(data).hexdigest() != digest:
+        if len(data) != size or hash_data(data).hexdigest() != digest:
             raise ValueError(f"upstream asset integrity check failed: {url}")
         if not asset.exists():
             with tempfile.NamedTemporaryFile(dir=self.assets, delete=False) as staged:

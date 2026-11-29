@@ -1051,6 +1051,7 @@ enum Action {
     RzgAdxl345Sample(String, [i16; 3], i32),
     GpioOverlay(Vec<(String, u8, String, u8)>),
     Pl330Overlay(u32),
+    ArmStm32UartOverlay(crate::bus::ArmStm32Uart),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
     ArmGpioLedOverlay(String, String, u8),
     RamOverlay(Vec<(String, Option<String>, u64, u32)>),
@@ -2470,6 +2471,8 @@ fn run_commands<'a>(
             Action::SpiFlashOverlay(parent, chip_select, model, size) => {
                 machine.bus.attach_cadence_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
             }
+            Action::ArmStm32UartOverlay(settings) =>
+                machine.bus.map_arm_stm32_uart(settings).map(|()| None),
             Action::Pl330Overlay(base) => {
                 let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
                 machine.bus.map_arm_pl330(device).map(|()| None)
@@ -5922,6 +5925,9 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     {
         return Ok(Action::RzgButton(parent.into(), button.name.clone(), crate::parse_address(pin)? as usize));
     }
+    if let [entry] = entries.as_slice() && entry.model == "UART.STM32F7_USART" {
+        return Ok(Action::ArmStm32UartOverlay(crate::platform::arm_stm32_uart_from_repl(&entry.name, entry.address()?, &entry.body)?));
+    }
     if let [entry] = entries.as_slice() && entry.model == "DMA.PL330_DMA" && entry.body.is_empty() {
         return Ok(Action::Pl330Overlay(entry.address()?));
     }
@@ -7376,7 +7382,7 @@ fn execute(
                 .ok_or("expected a nonnegative supply voltage")?;
             Some(Action::Stm32SupplyVoltage(resolve(target)?.into(), voltage))
         }
-        [target, property @ ("Temperature" | "Humidity" | "Pressure" | "SerialNumber"
+        [target, property @ ("Temperature" | "DefaultTemperature" | "Humidity" | "Pressure" | "SerialNumber"
             | "UncompensatedPressure" | "DefaultPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
             | "DefaultAngularRateX" | "DefaultAngularRateY" | "DefaultAngularRateZ"
             | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"), value]
@@ -8103,7 +8109,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

@@ -454,6 +454,27 @@ pub(crate) struct ReverseBusState {
     uart_output: Option<ReverseUartOutput>,
 }
 
+pub(crate) struct ArmStm32Uart {
+    pub name: String,
+    pub base: u32,
+    pub frequency: u32,
+    pub gic: String,
+    pub irq: usize,
+    pub dma: String,
+    pub request: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ArmStm32UartRoute {
+    base: u32,
+    slot: usize,
+    irq: usize,
+    dma: u32,
+    request: u8,
+}
+
+crate::snapshot::device_state!(ArmStm32UartRoute { base, slot, irq, dma, request });
+
 #[derive(Default)]
 pub struct Bus {
     monitor_log_level: Option<i8>,
@@ -576,6 +597,9 @@ pub struct Bus {
     versatile_sics: Vec<crate::arm32::versatile_irq::Sic>,
     smc91x: Vec<crate::arm32::smc91x::Smc91x>,
     versatile_pci: Vec<crate::arm32::versatile_pci::VersatilePci>,
+    arm_gic_names: BTreeMap<String, usize>,
+    arm_pl330_names: BTreeMap<String, u32>,
+    arm_stm32_uart_routes: Vec<ArmStm32UartRoute>,
     pub(crate) arm_sysctl_reset_requested: bool,
     arm_pl110: Vec<crate::arm32::pl110::Pl110>,
     arm_isp1761: Vec<crate::arm32::isp1761::Isp1761>,
@@ -3296,6 +3320,9 @@ impl Bus {
                 adc.data_read();
             }
         }
+        if !self.arm_stm32_uart_routes.is_empty() {
+            self.tick_arm_stm32_uarts();
+        }
     }
 
     pub fn map_bitband(&mut self, base: u32, size: u32, target: u32) -> Result<(), String> {
@@ -4720,9 +4747,61 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn register_arm_gic_name(&mut self, name: &str, cpu: usize) {
+        self.arm_gic_names.entry(name.to_owned()).or_insert(cpu);
+    }
+
+    pub(crate) fn register_arm_pl330_name(&mut self, name: &str, base: u32) {
+        self.arm_pl330_names.insert(name.to_owned(), base);
+    }
+
+    pub(crate) fn map_arm_stm32_uart(&mut self, settings: &ArmStm32Uart) -> Result<(), String> {
+        let &slot = self.arm_gic_names.get(&settings.gic).ok_or_else(|| format!("unknown GIC {:?}", settings.gic))?;
+        let &dma = self.arm_pl330_names.get(&settings.dma).ok_or_else(|| format!("unknown PL330 {:?}", settings.dma))?;
+        let gic = self.arm_gic_for_cpu(slot).ok_or("USART route has no interrupt controller")?.0;
+        if settings.irq >= gic.shared_interrupt_count() || settings.request >= 32 {
+            return Err("invalid STM32 USART interrupt or DMA request line".into());
+        }
+        let mut uart = Stm32Usart::new(settings.name.clone(), settings.base, None, false);
+        uart.frequency = Some(settings.frequency);
+        uart.dma_rx = 1;
+        self.map_stm32_usart(uart)?;
+        self.arm_stm32_uart_routes.push(ArmStm32UartRoute {
+            base: settings.base, slot, irq: settings.irq, dma, request: settings.request,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn pl330_peripheral_pending(&self, dma: u32, request: u8) -> bool {
+        self.arm_stm32_uart_routes.iter().any(|route| route.dma == dma && route.request == request
+            && self.stm32_uarts.iter().any(|uart| uart.base == route.base && uart.pending_dma() != 0))
+    }
+
+    fn tick_arm_stm32_uarts(&mut self) {
+        for index in 0..self.arm_stm32_uart_routes.len() {
+            let route = self.arm_stm32_uart_routes[index];
+            if self.pl330_peripheral_pending(route.dma, route.request)
+                && let Some(index) = self.arm_pl330.iter().position(|dma| dma.base == route.dma)
+            {
+                self.update_arm_pl330(index, |device, bus| device.service_peripheral(route.request, bus));
+            }
+            let level = self.stm32_uarts.iter().any(|uart| uart.base == route.base && uart.interrupt_pending());
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(route.slot) {
+                gic.set_shared(route.irq, level);
+            }
+        }
+    }
+
     fn write_arm_pl330(&mut self, index: usize, offset: u32, value: u32) {
+        self.update_arm_pl330(index, |device, bus| device.write(offset, value, bus));
+    }
+
+    fn update_arm_pl330(
+        &mut self, index: usize,
+        update: impl FnOnce(&mut crate::arm32::pl330::Pl330, &mut Self),
+    ) {
         let mut device = self.arm_pl330.remove(index);
-        device.write(offset, value, self);
+        update(&mut device, self);
         for &(event, slot, pin) in &device.routes {
             if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
                 gic.set_shared(pin, device.irq(event));
@@ -9527,7 +9606,7 @@ impl Bus {
         for uart in &mut uarts {
             uart.load_snapshot(input)?;
         }
-        let devices = device_state.then(|| self.load_arm32_device_snapshot(input)).transpose()?;
+        let devices = device_state.then(|| self.load_arm32_device_snapshot(input, version)).transpose()?;
         let contents = self.read_sparse_memory(input)?;
         for (region, contents) in self.regions.iter_mut().zip(contents) {
             region.bytes = contents;
