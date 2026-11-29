@@ -108,10 +108,10 @@ impl Cpu {
                 Err(format!("Writing the {register} register isn't supported"))
             };
         }
-        if let Some(&(_, key)) = system::REGISTERS
+        if let Some((key, reply)) = system::REGISTERS
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(register))
-            && let Some(reply) = self.system.access(key, value, &mut self.nzcv)
+            .filter(|(name, _)| name.eq_ignore_ascii_case(register))
+            .find_map(|&(_, key)| self.system.access(key, value, &mut self.nzcv).map(|reply| (key, reply)))
         {
             if value.is_some() && reply.is_ok() && changes_translation(key) {
                 self.tlb.invalidate();

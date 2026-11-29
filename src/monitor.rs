@@ -6577,7 +6577,9 @@ fn execute(
                 Some(unquote(context).into()),
             ))
         }
-        ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started || has_ordered_image_load(boot) => {
+        ["sysbus", "LoadBinary" | "LoadFdt", value, address]
+            if boot.started || has_ordered_image_load(boot)
+                || boot.runtime.iter().any(|entry| matches!(entry.action, Action::PeripheralWrite(..))) => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             Some(Action::LoadMonitorBinary(
                 Asset::new(file, script), crate::parse_address64(resolve(address)?)?, root.to_owned(), None,

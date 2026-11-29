@@ -27,6 +27,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("ID_MMFR5_EL1", 0xd538_03c0),
     ("MDSCR_EL1", 0xd530_0240),
     ("OSLSR_EL1", 0xd530_1180),
+    ("OSDLR_EL1", 0xd530_1380),
     ("ACTLR_EL2", 0xd53c_1020),
     ("ACTLR_EL3", 0xd53e_1020),
     ("AMAIR_EL2", 0xd53c_a300),
@@ -46,6 +47,11 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("CBAR_EL1", 0xd539_f300),
     ("CPUACTLR_EL1", 0xd539_f200),
     ("CPUECTLR_EL1", 0xd539_f220),
+    ("CPUACTLR_EL1", 0xd538_f100),
+    ("CPUACTLR2_EL1", 0xd538_f120),
+    ("CPUECTLR_EL1", 0xd538_f180),
+    ("CPUCFR_EL1", 0xd538_f000),
+    ("CPUPWRCTLR_EL1", 0xd538_f2e0),
     ("CPUMERRSR_EL1", 0xd539_f240),
     ("L2ACTLR_EL1", 0xd539_f000),
     ("L2CTLR_EL1", 0xd539_b040),
@@ -157,7 +163,7 @@ pub(super) struct System {
     coprocessor_control: [u64; 3],
     thread_id: [u64; 3],
     cache_selector: u64,
-    cortex_a53_control: [u64; 8],
+    implementation_control: [u64; 8],
     auxiliary_registers: [u64; 16],
 }
 
@@ -189,7 +195,7 @@ impl Default for System {
             coprocessor_control: [0; 3],
             thread_id: [0; 3],
             cache_selector: 0,
-            cortex_a53_control: [0; 8],
+            implementation_control: [0; 8],
             auxiliary_registers: [0; 16],
         }
     }
@@ -239,7 +245,7 @@ impl System {
             )?;
         }
         write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])?;
-        write_words(output, &self.cortex_a53_control)?;
+        write_words(output, &self.implementation_control)?;
         write_words(output, &self.auxiliary_registers)?;
         write_words(output, &self.virtual_ids)?;
         write_words(output, &self.kernel_registers)
@@ -298,7 +304,7 @@ impl System {
         }
         [self.stage2.control, self.stage2.ttbr, self.hpfar] =
             if version >= 2 { read_words(input)? } else { [0; 3] };
-        self.cortex_a53_control = if version >= 5 { read_words(input)? } else { [0; 8] };
+        self.implementation_control = if version >= 5 { read_words(input)? } else { [0; 8] };
         self.auxiliary_registers = if version >= 5 { read_words(input)? } else { [0; 16] };
         self.virtual_ids = if version >= 6 { read_words(input)? } else { [self.midr, self.mpidr] };
         self.kernel_registers = if version >= 7 { read_words(input)? } else { [0; 6] };
@@ -557,6 +563,7 @@ impl System {
         flags: &mut u8,
     ) -> Option<Result<Option<u64>, &'static str>> {
         let cortex_a53 = self.part_number() == 0xd03;
+        let cortex_a75_family = matches!(self.part_number(), 0xd0a | 0xd0b | 0xd41);
         let virtualize_id = self.el2 && self.level() <= 1 && !self.secure();
         let (register, mask) = match key {
             0xd538_0100 => return Some(read_only(0x0000_0131, value)),
@@ -582,7 +589,13 @@ impl System {
             0xd538_03a0 => return Some(read_only(0, value)),
             0xd538_03c0 => return Some(read_only(0, value)),
             0xd530_0240 => (&mut self.kernel_registers[0], u64::from(u32::MAX)),
-            0xd530_1180 => (&mut self.kernel_registers[1], 0x0f),
+            0xd530_1180 => return Some(read_only(8 | (self.kernel_registers[1] & 2), value)),
+            0xd530_1380 => {
+                if let Some(value) = value {
+                    self.kernel_registers[1] = (self.kernel_registers[1] & !16) | ((value & 1) << 4);
+                }
+                return Some(Ok(value.is_none().then_some(self.kernel_registers[1] >> 4 & 1)));
+            }
             0xd53c_1020 => (&mut self.kernel_registers[2], u64::MAX),
             0xd53e_1020 => (&mut self.kernel_registers[3], u64::MAX),
             0xd53c_a300 => (&mut self.kernel_registers[4], u64::MAX),
@@ -621,14 +634,21 @@ impl System {
             0xd538_0740 => return Some(read_only(0, value)),
             0xd538_0420 | 0xd538_0480 | 0xd538_04a0 => return Some(read_only(0, value)),
             0xd538_00c0 => return Some(read_only(0, value)),
-            0xd539_f300 if cortex_a53 => (&mut self.cortex_a53_control[0], u64::MAX),
-            0xd539_f200 if cortex_a53 => (&mut self.cortex_a53_control[1], u64::MAX),
-            0xd539_f220 if cortex_a53 => (&mut self.cortex_a53_control[2], u64::MAX),
-            0xd539_f240 if cortex_a53 => (&mut self.cortex_a53_control[3], u64::MAX),
-            0xd539_f000 if cortex_a53 => (&mut self.cortex_a53_control[4], u64::MAX),
-            0xd539_b040 if cortex_a53 => (&mut self.cortex_a53_control[5], u64::MAX),
-            0xd539_b060 if cortex_a53 => (&mut self.cortex_a53_control[6], u64::MAX),
-            0xd539_f260 if cortex_a53 => (&mut self.cortex_a53_control[7], u64::MAX),
+            0xd538_f000 if cortex_a75_family => return Some(read_only(0, value)),
+            0xd538_f100 if cortex_a75_family => (&mut self.implementation_control[1], u64::MAX),
+            0xd538_f120 if cortex_a75_family => (&mut self.implementation_control[3], u64::MAX),
+            0xd538_f180 if cortex_a75_family || self.part_number() == 0xd05 => {
+                (&mut self.implementation_control[2], u64::MAX)
+            }
+            0xd538_f2e0 if cortex_a75_family => (&mut self.implementation_control[4], u64::MAX),
+            0xd539_f300 if cortex_a53 => (&mut self.implementation_control[0], u64::MAX),
+            0xd539_f200 if cortex_a53 => (&mut self.implementation_control[1], u64::MAX),
+            0xd539_f220 if cortex_a53 => (&mut self.implementation_control[2], u64::MAX),
+            0xd539_f240 if cortex_a53 => (&mut self.implementation_control[3], u64::MAX),
+            0xd539_f000 if cortex_a53 => (&mut self.implementation_control[4], u64::MAX),
+            0xd539_b040 if cortex_a53 => (&mut self.implementation_control[5], u64::MAX),
+            0xd539_b060 if cortex_a53 => (&mut self.implementation_control[6], u64::MAX),
+            0xd539_f260 if cortex_a53 => (&mut self.implementation_control[7], u64::MAX),
 
             0xd538_0000 => return Some(read_only(if virtualize_id { self.virtual_ids[0] } else { self.midr }, value)),
             0xd53b_00e0 => return Some(read_only(4, value)),
