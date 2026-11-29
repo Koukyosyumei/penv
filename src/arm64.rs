@@ -178,7 +178,12 @@ impl Cpu {
                 )?;
                 self.write(rd, old, width == 8, false);
             }
-            word if word & 0x3f80_0000 == 0x3900_0000 || matches!(word & 0x3fa0_0c00, 0x3800_0000 | 0x3800_0800) => {
+            word if word & 0x3e00_0000 == 0x2800_0000 && word & (1 << 30) == 0 => {
+                self.memory_pair(bus, slot, word)?;
+            }
+            word if word & 0x3f80_0000 == 0x3900_0000
+                || matches!(word & 0x3fa0_0c00, 0x3800_0000 | 0x3800_0800) =>
+            {
                 let width = 1usize << (word >> 30);
                 let offset = if word & (1 << 24) != 0 {
                     i64::from((word >> 10) & 0xfff) * width as i64
@@ -197,6 +202,36 @@ impl Cpu {
         }
         self.pc = next;
         Ok(Step::Retired)
+    }
+
+    fn memory_pair(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
+        let wide = word >> 31 != 0;
+        let width = if wide { 8 } else { 4 };
+        let first = word & 31;
+        let base = word >> 5 & 31;
+        let second = word >> 10 & 31;
+        let offset = sign_extend((word >> 15) & 0x7f, 7) * width as i64;
+        let mode = word >> 23 & 3;
+        let original = self.read(base, true);
+        let updated = original.wrapping_add_signed(offset);
+        let address = if mode == 1 { original } else { updated };
+        if word & (1 << 22) != 0 {
+            let bytes = bus
+                .cpu_ram64(slot, address, width * 2)
+                .ok_or_else(|| format!("unmapped AArch64 pair load at {address:#x}"))?;
+            self.write(first, unpack(&bytes[..width]), wide, false);
+            self.write(second, unpack(&bytes[width..]), wide, false);
+        } else {
+            let bytes = bus
+                .cpu_memory64(slot, address, width * 2)
+                .ok_or_else(|| format!("unmapped AArch64 pair store at {address:#x}"))?;
+            bytes[..width].copy_from_slice(&self.read(first, false).to_le_bytes()[..width]);
+            bytes[width..].copy_from_slice(&self.read(second, false).to_le_bytes()[..width]);
+        }
+        if mode & 1 != 0 {
+            self.write(base, updated, true, true);
+        }
+        Ok(())
     }
 
     fn condition(&self, condition: u32) -> bool {
