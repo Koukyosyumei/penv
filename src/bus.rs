@@ -4813,7 +4813,27 @@ impl Bus {
                 _ => continue,
             };
             let value = value & (u32::MAX >> (32 - width * 8));
-            let message = if write {
+            let uart_register = self.rv64_devices.uarts.iter()
+                .any(|uart| uart.name() == name && uart.base == *base)
+                .then(|| match offset {
+                    0x00 => Some("TransmitData"),
+                    0x04 => Some("ReceiveData"),
+                    0x08 => Some("TransmitControl"),
+                    0x0c => Some("ReceiveControl"),
+                    0x10 => Some("InterruptEnable"),
+                    0x14 => Some("InterruptPending"),
+                    0x18 => Some("BaudrateDivisor"),
+                    _ => None,
+                }).flatten();
+            let message = if let (Some(register), Some((slot, pc))) = (uart_register, self.guest_access) {
+                let cpu = self.guest_cpu_names.get(slot).map_or("cpu", String::as_str);
+                let access = match width { 1 => "Byte", 2 => "UInt16", _ => "UInt32" };
+                if write {
+                    format!("{name}: [{cpu}: 0x{pc:X}] Write{access} to 0x{offset:X} ({register}), value 0x{value:X}")
+                } else {
+                    format!("{name}: [{cpu}: 0x{pc:X}] Read{access} from 0x{offset:X} ({register}), returned 0x{value:X}")
+                }
+            } else if write {
                 format!("{name}: Write{access} to 0x{offset:X}, value 0x{value:X}")
             } else {
                 format!("{name}: Read{access} from 0x{offset:X}, returned 0x{value:X}")
@@ -5719,6 +5739,7 @@ impl Bus {
         }) {
             return Err(format!("overlapping SiFive UART at {base:#010x}"));
         }
+        self.register_traceable_memory(name, &[base], uart.size() as u32);
         self.rv64_devices.uarts.push(uart);
         Ok(())
     }

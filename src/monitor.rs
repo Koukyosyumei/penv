@@ -1210,6 +1210,7 @@ enum Action {
     Frequency(String, u32),
     TimerProperty(String, bool),
     TraceRcc,
+    TracePeripheral(String, bool),
     WriteRcc(u32, u32),
     DefaultLedTimeout(u64),
     CreateLedTester(String, Option<u64>),
@@ -2355,7 +2356,7 @@ fn run_commands<'a>(
             }
             Action::LogFile(path) => crate::monitor_log::open_file(path).map(|()| None),
             Action::ArmFunctionLog(cpu, enabled, deduplicate, functions_only) =>
-                machine.set_arm_function_logging(cpu, *enabled, *deduplicate, *functions_only).map(|()| None),
+                machine.set_cpu_function_logging(cpu, *enabled, *deduplicate, *functions_only).map(|()| None),
             Action::UartFileBackend(target, path, create) =>
                 machine.bus.uart_file_backend(target, path, *create).map(|()| None),
             Action::ScriptLog(level, message) => {
@@ -2739,6 +2740,8 @@ fn run_commands<'a>(
                 let value = if *enabled { u32::from(gate) } else { frequency };
                 writeln!(output.output, "{value}").map(|()| None).map_err(|error| error.to_string())
             }),
+            Action::TracePeripheral(name, enabled) =>
+                machine.bus.set_trace_memory(name, *enabled).map(|()| None),
             Action::TraceRcc => machine.bus.trace_rcc().map(|()| None),
             Action::WriteRcc(offset, value) => machine.bus.rcc_base().and_then(|base| {
                 let address = base.checked_add(*offset).ok_or("RCC address overflow")?;
@@ -6145,6 +6148,12 @@ fn execute(
         ["sysbus", "IsPeripheralEnabled", target] if boot.started => Some(Action::TimerProperty(
             target.trim_start_matches("sysbus.").to_owned(), true)),
         ["sysbus", "LogPeripheralAccess", "rcc" | "sysbus.rcc"] if boot.started => Some(Action::TraceRcc),
+        ["sysbus", "LogPeripheralAccess", name, value @ ..] if value.len() <= 1 => {
+            let name = unquote(resolve(name)?).trim_start_matches("sysbus.");
+            let enabled = value.first().map(|value| resolve(value).and_then(parse_tester_bool))
+                .transpose()?.unwrap_or(true);
+            Some(Action::TracePeripheral(name.to_owned(), enabled))
+        }
         ["rcc" | "sysbus.rcc", "WriteDoubleWord", offset, value] if boot.started => Some(Action::WriteRcc(
             crate::parse_address(resolve(offset)?)?, crate::parse_address(resolve(value)?)?)),
 
@@ -7226,6 +7235,11 @@ fn execute(
                 Some(crate::parse_address64(resolve(value)?)?),
             ))
         }
+        [target, "GetRegisterUnsafe", register] => Some(Action::CpuRegister(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            unquote(resolve(register)?).into(),
+            None,
+        )),
         [target, "GetRegister", register]
             if boot.started || !boot.runtime.is_empty() || boot.image.is_some() || !boot.binaries.is_empty()
                 || (boot.has_platform() && crate::parse_address(unquote(resolve(register)?)).is_err()) =>

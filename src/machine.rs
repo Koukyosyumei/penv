@@ -507,16 +507,21 @@ impl Machine {
         }
     }
 
-    pub(crate) fn set_arm_function_logging(
+    pub(crate) fn set_cpu_function_logging(
         &mut self, cpu: &str, enabled: bool, deduplicate: bool, functions_only: bool,
     ) -> Result<(), String> {
-        if self.named_hart(cpu)?.arm32.is_none() {
-            return Err("named function logging requires an AArch32 CPU".into());
+        let hart = self.named_hart(cpu)?;
+        let arm32 = hart.arm32.is_some();
+        if !arm32 && (hart.rv64.is_some() || hart.arm64.is_some() || hart.thumb.is_some()) {
+            return Err("named function logging requires an AArch32 or RV32 CPU".into());
         }
         if enabled && self.function_symbols.is_none() {
-            let file = self.monitor_firmware.as_deref().ok_or("function logging requires a loaded ELF32")?;
-            let source = std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
-            self.function_symbols = Some(crate::image::code_symbols(source)?);
+            if let Some(file) = self.monitor_firmware.as_deref() {
+                let source = std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
+                self.function_symbols = Some(crate::image::code_symbols(source)?);
+            } else if arm32 {
+                return Err("function logging requires a loaded ELF32".into());
+            }
         }
         self.named_hart(cpu)?.arm_function_log = enabled.then_some(ArmFunctionLog {
             deduplicate, functions_only, last_symbol: None, previous_pc: None,
@@ -4581,7 +4586,22 @@ impl Hart {
                 }
             };
         }
-        if let Some(name) = symbols.and_then(|symbols| symbols.get(&pc)) {
+        if let Some(log) = &mut self.arm_function_log {
+            let block_entry = log.previous_pc != Some(pc);
+            log.previous_pc = Some(pc.wrapping_add(width));
+            if block_entry {
+                let symbol = symbols.and_then(|symbols| symbols.range(..=pc).rev().find(|&(&start, symbol)| {
+                    (!log.functions_only || symbol.function) && (symbol.size == 0 || pc - start < symbol.size)
+                }));
+                let start = symbol.map(|(&start, _)| start);
+                if !log.deduplicate || start.is_none() || log.last_symbol != start {
+                    log.last_symbol = start;
+                    let name = symbol.map_or("without name", |(_, symbol)| symbol.name.as_str());
+                    let cpu = self.name.as_deref().unwrap_or("cpu");
+                    crate::monitor_log::record(1, &format!("{cpu}: Entering function {name} at 0x{pc:X}"));
+                }
+            }
+        } else if let Some(name) = symbols.and_then(|symbols| symbols.get(&pc)) {
             let message = format!("Entering function {} at 0x{pc:X}", name.name);
             crate::monitor_log::record(1, &message);
             if bus.monitor_log_enabled(1) {
