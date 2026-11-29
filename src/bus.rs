@@ -512,6 +512,7 @@ pub struct Bus {
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
+    pub(crate) arm64_tlb_generation: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
     arm_gic_slots: Vec<usize>,
     arm_r5_tcm: std::collections::BTreeMap<(usize, usize), u32>,
@@ -4178,6 +4179,29 @@ impl Bus {
         self.arm_extra_gics.iter_mut().find_map(|(gic, _, slots)| {
             slots.iter().position(|&cpu| cpu == slot).map(|index| (gic, index))
         })
+    }
+
+    pub(crate) fn arm_gic_quad_word(&mut self, address: u32, value: Option<u64>) -> Option<u64> {
+        use crate::arm_gic::WindowKind;
+        let address = self.redirect_address(u64::from(address), 8).and_then(|address| u32::try_from(address).ok())?;
+        let (gic, cpu, kind, offset) = self.arm_gic_mmio(address)?;
+        let typer = matches!(kind, WindowKind::Redistributor(_)) && offset == 8;
+        let router = kind == WindowKind::Distributor && (0x6100..=0x7fd8).contains(&offset)
+            && offset.is_multiple_of(8);
+        if !typer && !router {
+            return None;
+        }
+        if let Some(value) = value {
+            if router {
+                gic.write_window(cpu, kind, offset, value as u32);
+                gic.write_window(cpu, kind, offset + 4, (value >> 32) as u32);
+            }
+            Some(0)
+        } else {
+            let low = gic.read_window(cpu, kind, offset);
+            let high = gic.read_window(cpu, kind, offset + 4);
+            Some(u64::from(low) | (u64::from(high) << 32))
+        }
     }
 
     fn arm_gic_mmio(&mut self, address: u32) -> Option<(&mut crate::arm_gic::Gic, usize, crate::arm_gic::WindowKind, u32)> {

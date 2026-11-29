@@ -1262,7 +1262,7 @@ impl BusScalar {
             .filter(|&address| address.checked_add(width as u32 - 1).is_some());
         if let Some(address) = address32
             && width == 8
-            && let Some(value) = bus.riscv_machine_timer.as_mut().and_then(|timer| timer.read(address, width))
+            && let Some(value) = bus.arm_gic_quad_word(address, None).or_else(|| bus.riscv_machine_timer.as_mut().and_then(|timer| timer.read(address, width)))
         {
             return Ok(value);
         }
@@ -1336,7 +1336,8 @@ impl BusScalar {
                 return result.map(|_| ()).map_err(|error| error.to_string());
             }
             if let Some(address) = address32 && width == 8
-                && bus.riscv_machine_timer.as_mut().and_then(|timer| timer.write(address, width, value)).is_some()
+                && (bus.arm_gic_quad_word(address, Some(value)).is_some()
+                    || bus.riscv_machine_timer.as_mut().and_then(|timer| timer.write(address, width, value)).is_some())
             {
                 return Ok(());
             }

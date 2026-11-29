@@ -22,6 +22,7 @@ pub(crate) struct Cpu {
     nzcv: u8,
     wait: Wait,
     memory_fault: Option<PendingFault>,
+    tlb: mmu::Cache,
     pub(crate) timer: Option<timer::Timer>,
 }
 
@@ -41,6 +42,7 @@ impl Default for Cpu {
             nzcv: 4,
             wait: Wait::None,
             memory_fault: None,
+            tlb: mmu::Cache::default(),
             timer: None,
         }
     }
@@ -78,6 +80,9 @@ impl Cpu {
             .find(|(name, _)| name.eq_ignore_ascii_case(register))
             && let Some(reply) = self.system.access(key, value, &mut self.nzcv)
         {
+            if value.is_some() && reply.is_ok() && changes_translation(key) {
+                self.tlb.invalidate();
+            }
             return reply.map_err(|_| format!("Writing the {register} register isn't supported"));
         }
         self.timer
@@ -177,9 +182,14 @@ impl Cpu {
         width: usize,
         access: mmu::Access,
     ) -> Result<u64, String> {
-        let physical = self.translate_address(bus, slot, address, access);
+        let Some((stage, level, user)) = self.system.translation() else {
+            return Ok(address);
+        };
+        let physical = self
+            .tlb
+            .translate(bus, slot, stage, level, user, address, access);
         let physical = self.record_fault(physical)?;
-        if self.system.translation().is_some() && address & 0xfff > 0x1000 - width as u64 {
+        if address & 0xfff > 0x1000 - width as u64 {
             let end = address.wrapping_add((width - 1) as u64);
             let translated = self.translate_address(bus, slot, end, access);
             let translated = self.record_fault(translated)?;
@@ -327,7 +337,8 @@ impl Cpu {
                 // The interpreter executes memory accesses in program order.
             }
             word if word & 0xfff8_f000 == 0xd508_8000 => {
-                // Stage-1 walks currently read the guest tables on every access.
+                // Conservatively flush other CPU caches along with the issuing core.
+                bus.arm64_tlb_generation = bus.arm64_tlb_generation.wrapping_add(1);
             }
             word if matches!(
                 word & !31,
@@ -358,6 +369,9 @@ impl Cpu {
                 let input = (!read).then(|| self.read(rd, false));
                 let key = (word | (1 << 21)) & !31;
                 let reply = if let Some(reply) = self.system.access(key, input, &mut self.nzcv) {
+                    if input.is_some() && reply.is_ok() && changes_translation(key) {
+                        self.tlb.invalidate();
+                    }
                     reply.map_err(|_| self.unsupported(word))?
                 } else {
                     self.timer
@@ -917,6 +931,13 @@ impl Cpu {
     }
 }
 
+fn changes_translation(key: u32) -> bool {
+    matches!(
+        key & !0x0006_0000,
+        0xd538_1000 | 0xd538_2000 | 0xd538_2020 | 0xd538_2040
+    )
+}
+
 fn low_bits(count: u32) -> u64 {
     u64::MAX >> (64 - count)
 }
@@ -991,6 +1012,9 @@ fn read_memory(bus: &mut Bus, slot: usize, address: u64, width: usize) -> Result
     }
     let address32 =
         u32::try_from(address).map_err(|_| format!("unmapped AArch64 read at {address:#x}"))?;
+    if width == 8 && let Some(value) = bus.arm_gic_quad_word(address32, None) {
+        return Ok(value);
+    }
     match width {
         1 => bus.read::<1>(address32),
         2 => bus.read::<2>(address32),
@@ -1020,6 +1044,9 @@ fn write_memory(
     }
     let address32 =
         u32::try_from(address).map_err(|_| format!("unmapped AArch64 write at {address:#x}"))?;
+    if width == 8 && bus.arm_gic_quad_word(address32, Some(value)).is_some() {
+        return Ok(());
+    }
     if width > 4 {
         return Err(format!(
             "unsupported AArch64 {width}-byte MMIO write at {address:#x}"

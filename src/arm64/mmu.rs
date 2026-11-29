@@ -168,3 +168,70 @@ mod tests {
         );
     }
 }
+
+const CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Translation {
+    page: u64,
+    physical: u64,
+    context: u8,
+    access: Access,
+}
+
+#[derive(Clone)]
+pub(super) struct Cache {
+    generation: u64,
+    entries: [Option<Translation>; CACHE_ENTRIES],
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            entries: [None; CACHE_ENTRIES],
+        }
+    }
+}
+
+impl Cache {
+    pub(super) fn invalidate(&mut self) {
+        self.entries.fill(None);
+    }
+
+    pub(super) fn translate(
+        &mut self,
+        bus: &Bus,
+        slot: usize,
+        stage: &Stage1,
+        regime: usize,
+        user: bool,
+        address: u64,
+        access: Access,
+    ) -> Result<u64, Fault> {
+        if bus.arm64_tlb_generation != self.generation {
+            self.invalidate();
+            self.generation = bus.arm64_tlb_generation;
+        }
+        let page = address >> 12;
+        let context = (regime as u8) << 1 | u8::from(user);
+        let index = (page ^ (page >> 12) ^ (u64::from(context) << 2) ^ ((access as u64) << 4))
+            as usize
+            & (CACHE_ENTRIES - 1);
+        if let Some(entry) = self.entries[index]
+            && entry.page == page
+            && entry.context == context
+            && entry.access == access
+        {
+            return Ok(entry.physical | (address & 0xfff));
+        }
+        let physical = stage.translate(bus, slot, address, access, user, regime)?;
+        self.entries[index] = Some(Translation {
+            page,
+            physical: physical & !0xfff,
+            context,
+            access,
+        });
+        Ok(physical)
+    }
+}
