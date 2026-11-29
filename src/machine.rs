@@ -1528,6 +1528,20 @@ impl Machine {
         self.halted = 0;
     }
 
+    pub(crate) fn has_aarch64_cpu(&self) -> bool {
+        std::iter::once(&self.primary).chain(&self.secondary).any(|hart| hart.arm64.is_some())
+    }
+
+    pub(crate) fn set_aarch64_entry(&mut self, entry: u64) {
+        for (slot, hart) in std::iter::once(&mut self.primary).chain(&mut self.secondary).enumerate() {
+            if let Some(cpu) = &mut hart.arm64 {
+                cpu.pc = entry;
+                self.bus.take_reservation64(slot);
+                self.halted &= !(1 << slot);
+            }
+        }
+    }
+
     pub fn raw_load_address(&self) -> u32 {
         self.primary
             .thumb
@@ -2178,9 +2192,7 @@ impl Machine {
     }
 
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        if self.bus.has_redirects() || std::iter::once(&self.primary).chain(&self.secondary)
-            .any(|hart| hart.arm64.is_some())
-        {
+        if self.bus.has_redirects() || self.has_aarch64_cpu() {
             return Err("unsupported snapshot platform with bus redirects or AArch64 CPUs".into());
         }
         if self.boot_memory_cleared {

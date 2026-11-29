@@ -236,7 +236,7 @@ pub fn load(
     file.read_exact(&mut header)
         .map_err(|e| format!("ELF header: {e}"))?;
     if header[..7] == *b"\x7fELF\x02\x01\x01" {
-        return crate::image64::load(machine, file, length, renode_elf_load);
+        return crate::image64::load(machine, file, length, renode_elf_load, script_virtual_addresses);
     }
     if renode_elf_load {
         return Err("--renode-elf-load requires an RV64 ELF".into());

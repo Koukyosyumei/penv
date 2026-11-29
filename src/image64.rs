@@ -14,25 +14,32 @@ pub fn load(
     mut file: File,
     length: u64,
     renode_load: bool,
+    script_virtual_addresses: Option<bool>,
 ) -> Result<(), String> {
     let mut header = [0; 64];
     read_at(&mut file, 0, &mut header)?;
     if header[..7] != *b"\x7fELF\x02\x01\x01"
         || half(&header, 16) != 2
-        || half(&header, 18) != 243
+        || !matches!(half(&header, 18), 183 | 243)
         || word(&header, 20) != 1
         || half(&header, 52) != 64
         || half(&header, 54) != 56
     {
-        return Err("expected a little-endian RISC-V ELF64 executable".into());
+        return Err("expected a little-endian RISC-V or AArch64 ELF64 executable".into());
     }
+    let aarch64 = half(&header, 18) == 183;
     let flags = word(&header, 48);
+    if aarch64 && (!machine.has_aarch64_cpu() || flags != 0 || renode_load) {
+        return Err("AArch64 ELF64 requires an AArch64 platform and standard ELF loading".into());
+    }
     // The serialized hart scheduler also satisfies an ELF requiring RVTSO.
     if flags & !0x17 != 0 || flags & 6 == 6 {
         return Err(format!("unsupported RISC-V ELF64 ISA flags {flags:#x}"));
     }
     let compressed = flags & 1 != 0;
-    let default_isa = if let Some(cpu) = machine.rv64_cpus().next() {
+    let default_isa = if aarch64 {
+        None
+    } else if let Some(cpu) = machine.rv64_cpus().next() {
         let isa = cpu.isa();
         if compressed && !isa.compressed {
             return Err("ELF requires the RV64 compressed extension".into());
@@ -61,7 +68,7 @@ pub fn load(
         return Err("invalid ELF64 program header table".into());
     }
 
-    let minimum = minimum_width(machine, compressed) as u64;
+    let minimum = if aarch64 { 4 } else { minimum_width(machine, compressed) as u64 };
     let entry_location = machine.bus.ram_location64(entry, minimum as usize);
     let mut linked_entry = None;
     let mut physical_entry = None;
@@ -81,7 +88,11 @@ pub fn load(
         }
         let offset = double(&segment, 8);
         let virtual_address = double(&segment, 16);
-        let address = double(&segment, 24);
+        let address = if aarch64 && script_virtual_addresses == Some(true) {
+            virtual_address
+        } else {
+            double(&segment, 24)
+        };
         let file_size = double(&segment, 32);
         let memory_size = double(&segment, 40);
         if file_size > memory_size || !file_range(offset, file_size, length) {
@@ -208,7 +219,11 @@ pub fn load(
     if let Some(isa) = default_isa {
         machine.primary.rv64 = Some(Box::new(Rv64::new(isa)));
     }
-    machine.set_rv64_entry(entry);
+    if aarch64 {
+        machine.set_aarch64_entry(entry);
+    } else {
+        machine.set_rv64_entry(entry);
+    }
     Ok(())
 }
 
@@ -262,8 +277,8 @@ pub fn symbol(bytes: &[u8], name: &str) -> Result<u64, String> {
 
 pub(crate) fn symbols(bytes: &[u8], name: &str) -> Result<Vec<u64>, String> {
     let header = bytes.get(..64).ok_or("short ELF64 symbol file")?;
-    if header[..7] != *b"\x7fELF\x02\x01\x01" || half(header, 18) != 243 || half(header, 58) != 64 {
-        return Err("expected a little-endian RISC-V ELF64 section table".into());
+    if header[..7] != *b"\x7fELF\x02\x01\x01" || !matches!(half(header, 18), 183 | 243) || half(header, 58) != 64 {
+        return Err("expected a little-endian RISC-V or AArch64 ELF64 section table".into());
     }
     let slice = |offset: u64, size: u64| -> Option<&[u8]> {
         bytes.get(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(size)?).ok()?)

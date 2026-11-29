@@ -43,6 +43,7 @@ fn assemble(machine: &mut Machine, command: &str) -> Result<usize, String> {
 fn matches_triple(requested: &str, target: &str) -> bool {
     requested == "default" || requested == target
         || target.strip_suffix("-none-eabi") == Some(requested)
+        || requested == "arm64" && target.starts_with("aarch64")
         || requested == "thumb" && target.starts_with("thumb")
 }
 
