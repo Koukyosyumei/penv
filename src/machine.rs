@@ -787,10 +787,25 @@ impl Machine {
     }
 
     pub(crate) fn monitor_arm_system_register(&mut self, cpu: &str, register: &str, value: Option<u64>) -> Result<Option<u64>, String> {
+        let now = self.monitor_elapsed_ns();
         let hart = self.named_hart(cpu)?;
         let slot = hart.slot;
         let processor = hart.arm32.as_mut().ok_or("system register requires an AArch32 CPU")?;
-        let key = match register.to_ascii_lowercase().as_str() {
+        let canonical = register.to_ascii_lowercase();
+        if canonical == "cntvct" {
+            if value.is_some() {
+                return Err("CNTVCT register is read-only".into());
+            }
+            return processor.timer.as_ref().map(|timer| Some(timer.virtual_counter(now)))
+                .ok_or_else(|| "CNTVCT requires an ARM generic timer".into());
+        }
+        if canonical == "icc_bpr0" || canonical == "icc_bpr1" {
+            let key = if canonical == "icc_bpr0" { 0x000c_0068 } else { 0x000c_006c };
+            let value = value.map(u32::try_from).transpose().map_err(|_| "system register value exceeds 32 bits")?;
+            return self.bus.arm_gic.as_mut().and_then(|gic| gic.access_aarch32(slot, key, value))
+                .map(|value| value.map(u64::from)).ok_or_else(|| format!("invalid access to {register:?}"));
+        }
+        let key = match canonical.as_str() {
             "tcmtr" => Some(0x0000_0040),
             "imp_atcmregionr" => Some(0x0009_0001),
             "imp_btcmregionr" => Some(0x0009_0021),

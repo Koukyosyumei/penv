@@ -467,6 +467,10 @@ impl GenericTimer {
         Some((channel, key & 0x20 != 0))
     }
 
+    pub(crate) fn virtual_counter(&self, ns: u128) -> u64 {
+        self.count(ns, 1)
+    }
+
     fn read64(&self, operation: u32, ns: u128) -> Option<u64> {
         Some(match operation {
             0 | 1 => self.count(ns, operation as usize),

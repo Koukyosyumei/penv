@@ -58,6 +58,8 @@ impl Architecture {
                 ("HDCR", 4, true),
                 ("IMP_CTCMREGIONR", 4, true),
                 ("PAR", 8, true),
+                ("CNTVCT", 8, false),
+                ("ICC_BPR0", 4, true),
             ],
             _ => &[],
         }
@@ -309,9 +311,13 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
         "g" => {
             let mut output = String::new();
             for index in arch.register_numbers() {
-                let bytes = register(machine, arch, index, None)?.to_le_bytes();
-                for byte in &bytes[..arch.register_width(index)] {
-                    write!(output, "{byte:02x}").map_err(|_| ())?;
+                let width = arch.register_width(index);
+                if let Ok(value) = register(machine, arch, index, None) {
+                    for byte in &value.to_le_bytes()[..width] {
+                        write!(output, "{byte:02x}").map_err(|_| ())?;
+                    }
+                } else {
+                    output.push_str(&"xx".repeat(width));
                 }
             }
             return Ok(output);
