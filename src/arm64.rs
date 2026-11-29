@@ -240,6 +240,13 @@ impl Cpu {
                     .pc
                     .wrapping_add_signed(sign_extend(word & 0x03ff_ffff, 26) * 4);
             }
+            word if word & 0x7e00_0000 == 0x3600_0000 => {
+                let bit = (word >> 31) << 5 | ((word >> 19) & 31);
+                let set = self.read(rd, false) & (1 << bit) != 0;
+                if set == (word & (1 << 24) != 0) {
+                    next = self.pc.wrapping_add_signed(sign_extend((word >> 5) & 0x3fff, 14) << 2);
+                }
+            }
             word if word & 0x7e00_0000 == 0x3400_0000 => {
                 let nonzero = reg_width(self.read(rd, false), wide) != 0;
                 if nonzero == (word & (1 << 24) != 0) {
@@ -261,34 +268,82 @@ impl Cpu {
                     self.x[30] = self.pc.wrapping_add(4);
                 }
             }
+            word if word & 0x1f00_0000 == 0x0a00_0000 || word & 0x1f80_0000 == 0x1200_0000 => {
+                let width = if wide { 64 } else { 32 };
+                let rhs = if word & (1 << 28) != 0 {
+                    bit_masks(word, width, true).ok_or_else(|| self.unsupported(word))?.0
+                } else {
+                    let shift = (word >> 10) & 63;
+                    if shift >= width {
+                        return Err(self.unsupported(word));
+                    }
+                    let bits = reg_width(self.read(rm, false), wide);
+                    let bits = shift_register(bits, (word >> 22) & 3, shift, width);
+                    if word & (1 << 21) != 0 { !bits } else { bits }
+                };
+                let lhs = self.read(rn, false);
+                let operation = (word >> 29) & 3;
+                let value = reg_width(match operation {
+                    0 | 3 => lhs & rhs,
+                    1 => lhs | rhs,
+                    _ => lhs ^ rhs,
+                }, wide);
+                if operation == 3 {
+                    self.nzcv = (u8::from(value >> (width - 1) != 0) << 3)
+                        | (u8::from(value == 0) << 2);
+                }
+                self.write(rd, value, wide, word & (1 << 28) != 0 && operation != 3);
+            }
+            word if word & 0x1f20_0000 == 0x0b00_0000 => {
+                let width = if wide { 64 } else { 32 };
+                let shift = (word >> 10) & 63;
+                let kind = (word >> 22) & 3;
+                if shift >= width || kind == 3 {
+                    return Err(self.unsupported(word));
+                }
+                let rhs = shift_register(self.read(rm, false), kind, shift, width);
+                self.add_sub(word, self.read(rn, false), rhs, false, rd);
+            }
+            word if word & 0x1fe0_0800 == 0x1a80_0000 => {
+                let value = if self.condition((word >> 12) & 15) {
+                    self.read(rn, false)
+                } else {
+                    let alternate = self.read(rm, false);
+                    let alternate = if word & (1 << 30) != 0 { !alternate } else { alternate };
+                    alternate.wrapping_add(u64::from((word >> 10) & 1))
+                };
+                self.write(rd, value, wide, false);
+            }
+            word if word & 0x7fff_fc00 == 0x5ac0_1000 => {
+                let number = self.read(rn, false);
+                let zeroes = if wide { number.leading_zeros() } else { (number as u32).leading_zeros() };
+                self.write(rd, u64::from(zeroes), wide, false);
+            }
+            word if word & 0x1f80_0000 == 0x1300_0000 => {
+                let width = if wide { 64 } else { 32 };
+                let operation = (word >> 29) & 3;
+                let shift = (word >> 16) & 63;
+                let top = (word >> 10) & 63;
+                if wide != (word & (1 << 22) != 0) || operation == 3 || shift >= width || top >= width {
+                    return Err(self.unsupported(word));
+                }
+                let (write_mask, transfer_mask) = bit_masks(word, width, false)
+                    .ok_or_else(|| self.unsupported(word))?;
+                let source = self.read(rn, false);
+                let old = self.read(rd, false);
+                let rotated = shift_register(source, 3, shift, width);
+                let lower = if operation == 1 { old & !write_mask } else { 0 } | (rotated & write_mask);
+                let upper = match operation {
+                    0 => 0_u64.wrapping_sub((source >> top) & 1),
+                    1 => old,
+                    _ => 0,
+                };
+                self.write(rd, (upper & !transfer_mask) | (lower & transfer_mask), wide, false);
+            }
             word if word & 0x1f80_0000 == 0x1100_0000 => {
                 let shift = if word & (1 << 22) == 0 { 0 } else { 12 };
                 let rhs = reg_width(u64::from((word >> 10) & 0xfff) << shift, wide);
-                let lhs = reg_width(self.read(rn, true), wide);
-                let sub = word & (1 << 30) != 0;
-                let flags = word & (1 << 29) != 0;
-                let value = reg_width(
-                    if sub {
-                        lhs.wrapping_sub(rhs)
-                    } else {
-                        lhs.wrapping_add(rhs)
-                    },
-                    wide,
-                );
-                if flags {
-                    let sign = if wide { 1 << 63 } else { 1 << 31 };
-                    let carry = if sub { lhs >= rhs } else { value < lhs };
-                    let overflow = if sub {
-                        (lhs ^ rhs) & (lhs ^ value)
-                    } else {
-                        !(lhs ^ rhs) & (lhs ^ value)
-                    };
-                    self.nzcv = (u8::from(value & sign != 0) << 3)
-                        | (u8::from(value == 0) << 2)
-                        | (u8::from(carry) << 1)
-                        | u8::from(overflow & sign != 0);
-                }
-                self.write(rd, value, wide, !flags);
+                self.add_sub(word, self.read(rn, true), rhs, true, rd);
             }
             word if matches!(word & 0x7f80_0000, 0x1280_0000 | 0x5280_0000 | 0x7280_0000) => {
                 let shift = (word >> 21 & 3) * 16;
@@ -346,6 +401,32 @@ impl Cpu {
         }
         self.pc = next;
         Ok(Step::Retired)
+    }
+
+    fn add_sub(&mut self, word: u32, lhs: u64, rhs: u64, sp: bool, rd: u32) {
+        let wide = word >> 31 != 0;
+        let lhs = reg_width(lhs, wide);
+        let rhs = reg_width(rhs, wide);
+        let sub = word & (1 << 30) != 0;
+        let flags = word & (1 << 29) != 0;
+        let value = reg_width(
+            if sub { lhs.wrapping_sub(rhs) } else { lhs.wrapping_add(rhs) },
+            wide,
+        );
+        if flags {
+            let sign = if wide { 1 << 63 } else { 1 << 31 };
+            let carry = if sub { lhs >= rhs } else { value < lhs };
+            let overflow = if sub {
+                (lhs ^ rhs) & (lhs ^ value)
+            } else {
+                !(lhs ^ rhs) & (lhs ^ value)
+            };
+            self.nzcv = (u8::from(value & sign != 0) << 3)
+                | (u8::from(value == 0) << 2)
+                | (u8::from(carry) << 1)
+                | u8::from(overflow & sign != 0);
+        }
+        self.write(rd, value, wide, sp && !flags);
     }
 
     fn compare_and_swap(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
@@ -482,6 +563,50 @@ impl Cpu {
     }
 }
 
+fn low_bits(count: u32) -> u64 {
+    u64::MAX >> (64 - count)
+}
+
+fn shift_register(value: u64, kind: u32, shift: u32, width: u32) -> u64 {
+    let value = value & low_bits(width);
+    match kind {
+        0 => value << shift,
+        1 => value >> shift,
+        2 if width == 64 => ((value as i64) >> shift) as u64,
+        2 => (((value as i32) >> shift) as u32).into(),
+        _ if shift == 0 => value,
+        _ => (value >> shift) | ((value << (width - shift)) & low_bits(width)),
+    }
+}
+
+fn bit_masks(word: u32, width: u32, logical: bool) -> Option<(u64, u64)> {
+    let n = (word >> 22) & 1;
+    if n != 0 && width == 32 {
+        return None;
+    }
+    let size_bits = (word >> 10) & 63;
+    let encoded = (n << 6) | (!size_bits & 63);
+    if encoded < 2 {
+        return None;
+    }
+    let size = 1 << (31 - encoded.leading_zeros());
+    let limit = size - 1;
+    let set = size_bits & limit;
+    if logical && set == limit {
+        return None;
+    }
+    let rotation = (word >> 16) & limit;
+    let write = shift_register(low_bits(set + 1), 3, rotation, size);
+    let transfer = low_bits(((set.wrapping_sub(rotation)) & limit) + 1);
+    let mut write_mask = 0;
+    let mut transfer_mask = 0;
+    for shift in (0..width).step_by(size as usize) {
+        write_mask |= write << shift;
+        transfer_mask |= transfer << shift;
+    }
+    Some((write_mask, transfer_mask))
+}
+
 fn reg_width(value: u64, wide: bool) -> u64 {
     if wide { value } else { u64::from(value as u32) }
 }
@@ -514,4 +639,17 @@ fn write_memory(
         .ok_or_else(|| format!("unmapped AArch64 write at {address:#x}"))?;
     bytes.copy_from_slice(&value.to_le_bytes()[..width]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_aarch64_logical_and_bitfield_masks() {
+        assert_eq!(bit_masks(0x927e_f800, 64, true).unwrap().0, !2);
+        assert_eq!(bit_masks(0x1200_3c00, 32, true).unwrap().0, 0xffff);
+        assert_eq!(bit_masks(0x5302_0c20, 32, false).unwrap().1, 3);
+        assert_eq!(bit_masks(0xb240_0c00, 64, true).unwrap().0, 0xf);
+    }
 }

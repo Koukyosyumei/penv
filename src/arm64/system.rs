@@ -1,6 +1,13 @@
 pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
     ("MPIDR_EL1", 0xd538_00a0),
+    ("ID_AA64PFR0_EL1", 0xd538_0400),
+    ("CPACR_EL1", 0xd538_1040),
+    ("CPTR_EL2", 0xd53c_1140),
+    ("CPTR_EL3", 0xd53e_1140),
+    ("TPIDR_EL0", 0xd53b_d040),
+    ("TPIDRRO_EL0", 0xd53b_d060),
+    ("TPIDR_EL1", 0xd538_d080),
     ("DAIF", 0xd53b_4220),
     ("NZCV", 0xd53b_4200),
     ("CurrentEL", 0xd538_4240),
@@ -42,6 +49,8 @@ pub(super) struct System {
     spsr: [u64; 4],
     esr: [u64; 4],
     sp: [u64; 4],
+    coprocessor_control: [u64; 3],
+    thread_id: [u64; 3],
 }
 
 impl Default for System {
@@ -60,6 +69,8 @@ impl Default for System {
             spsr: [0; 4],
             esr: [0; 4],
             sp: [0; 4],
+            coprocessor_control: [0; 3],
+            thread_id: [0; 3],
         }
     }
 }
@@ -208,6 +219,17 @@ impl System {
         let (register, mask) = match key {
             0xd538_0000 => return Some(read_only(self.midr, value)),
             0xd538_00a0 => return Some(read_only(self.mpidr, value)),
+            0xd538_0400 => {
+                let features =
+                    0x22 | if self.el2 { 0x200 } else { 0 } | if self.el3 { 0x2000 } else { 0 };
+                return Some(read_only(features, value));
+            }
+            0xd538_1040 => (&mut self.coprocessor_control[0], 0x0030_0000),
+            0xd53c_1140 => (&mut self.coprocessor_control[1], u64::from(u32::MAX)),
+            0xd53e_1140 => (&mut self.coprocessor_control[2], u64::from(u32::MAX)),
+            0xd53b_d040 => (&mut self.thread_id[0], u64::MAX),
+            0xd53b_d060 => (&mut self.thread_id[1], u64::MAX),
+            0xd538_d080 => (&mut self.thread_id[2], u64::MAX),
             0xd538_4240 => return Some(read_only((self.level() << 2) as u64, value)),
             0xd538_4200 => {
                 if let Some(value) = value {
