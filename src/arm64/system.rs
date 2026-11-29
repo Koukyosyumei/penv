@@ -4,6 +4,8 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
     ("MPIDR_EL1", 0xd538_00a0),
     ("ID_AA64PFR0_EL1", 0xd538_0400),
+    ("ID_AA64MMFR0_EL1", 0xd538_0700),
+    ("ID_AA64MMFR1_EL1", 0xd538_0720),
     ("CPACR_EL1", 0xd538_1040),
     ("HSTR_EL2", 0xd53c_1160),
     ("FPCR", 0xd53b_4400),
@@ -432,6 +434,15 @@ impl System {
                     0x22 | if self.el2 { 0x200 } else { 0 } | if self.el3 { 0x2000 } else { 0 };
                 return Some(read_only(features, value));
             }
+            0xd538_0700 => {
+                let physical_range = match (self.midr >> 4) & 0xfff {
+                    0xd03 => 2, // Cortex-A53 has a 40-bit physical address bus.
+                    0xd08 => 4, // Cortex-A72 has a 44-bit physical address bus.
+                    _ => 5,
+                };
+                return Some(read_only((1 << 20) | physical_range, value));
+            }
+            0xd538_0720 => return Some(read_only(0, value)),
             0xd538_1040 => (&mut self.coprocessor_control[0], 0x0030_0000),
             0xd53c_1140 => (&mut self.coprocessor_control[1], u64::from(u32::MAX)),
             0xd53e_1140 => (&mut self.coprocessor_control[2], u64::from(u32::MAX)),

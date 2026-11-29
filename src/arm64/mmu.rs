@@ -227,6 +227,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage_two_translates_stage_one_tables_and_reports_walk_faults() {
+        let mut bus = Bus::default();
+        bus.map_ram64(0x1000, 0x5000).unwrap();
+        for (address, descriptor) in [
+            (0x1000, 0x2003u64),
+            (0x2008, 0x3403 | (3 << 6)),
+            (0x2010, 0x4403 | (3 << 6)),
+            (0x3000, 0x2403 | (3 << 6)),
+        ] {
+            bus.memory64(address, 8).unwrap().copy_from_slice(&descriptor.to_le_bytes());
+        }
+        let stage1 = Stage1 { control: 43, ttbr: [0x1000, 0], memory_attributes: 0 };
+        let stage2 = Stage2 { control: 42, ttbr: 0x1000 };
+        let result = stage2.combine(&bus, 0, 0x234, Access::Read, Some((&stage1, 1, false)));
+        assert_eq!(result.ok(), Some(0x4234));
+
+        let fault = stage2.combine(&bus, 0, 0x234, Access::Write, Some((&stage1, 1, true))).err().unwrap();
+        assert_eq!(fault.stage2, None);
+        assert_eq!(fault.status, 15);
+
+        bus.memory64(0x2008, 8).unwrap().copy_from_slice(&0x3483u64.to_le_bytes());
+        let fault = stage2.combine(&bus, 0, 0x234, Access::Fetch, Some((&stage1, 1, false))).err().unwrap();
+        assert_eq!(fault.stage2, Some((0x1000, true)));
+        assert_eq!(fault.status, 15);
+    }
+
+    #[test]
     fn walks_four_kibibyte_tables_and_enforces_execute_and_write_permissions() {
         let mut bus = Bus::default();
         bus.map_ram64(0x1000, 0x4000).unwrap();
