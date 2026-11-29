@@ -35,24 +35,51 @@ const ARM_REGISTER_NAMES: [&str; 17] = [
 pub(crate) enum Architecture {
     Rv32,
     Arm32,
+    ArmV8R,
 }
 
 impl Architecture {
     fn registers(self) -> &'static [&'static str] {
         match self {
             Self::Rv32 => &RV32_REGISTER_NAMES,
-            Self::Arm32 => &ARM_REGISTER_NAMES,
+            Self::Arm32 | Self::ArmV8R => &ARM_REGISTER_NAMES,
         }
     }
 
     fn register_number(self, index: usize) -> u32 {
-        if self == Self::Arm32 && index == 16 { 25 } else { index as u32 }
+        if self != Self::Rv32 && index == 16 { 25 } else { index as u32 }
+    }
+
+    fn system_registers(self) -> &'static [(&'static str, usize, bool)] {
+        match self {
+            Self::ArmV8R => &[
+                ("ID_DFR0", 4, false),
+                ("HSCTLR", 4, true),
+                ("HDCR", 4, true),
+                ("IMP_CTCMREGIONR", 4, true),
+                ("PAR", 8, true),
+            ],
+            _ => &[],
+        }
+    }
+
+    fn register_numbers(self) -> impl Iterator<Item = u32> {
+        (0..self.registers().len()).map(move |index| self.register_number(index))
+            .chain((0..self.system_registers().len()).map(|index| 26 + index as u32))
+    }
+
+    fn register_width(self, index: u32) -> usize {
+        if self == Self::ArmV8R && index >= 26 {
+            self.system_registers().get((index - 26) as usize).map_or(0, |description| description.1)
+        } else {
+            4
+        }
     }
 
     fn description(self) -> (&'static str, &'static str) {
         match self {
             Self::Rv32 => ("riscv:rv32", "org.gnu.gdb.riscv.cpu"),
-            Self::Arm32 => ("arm", "org.gnu.gdb.arm.core"),
+            Self::Arm32 | Self::ArmV8R => ("arm", "org.gnu.gdb.arm.core"),
         }
     }
 }
@@ -207,19 +234,38 @@ fn hex_bytes(text: &[u8]) -> Result<Vec<u8>, ()> {
     text.chunks_exact(2).map(|byte| hex_number(byte).map(|n| n as u8)).collect()
 }
 
-fn register(machine: &mut Machine, arch: Architecture, index: u32, value: Option<u32>) -> Result<u32, ()> {
-    if (arch == Architecture::Rv32 && index == 32) || (arch == Architecture::Arm32 && index == 15) {
+fn register(machine: &mut Machine, arch: Architecture, index: u32, value: Option<u64>) -> Result<u64, ()> {
+    if arch == Architecture::ArmV8R && index >= 26 {
+        let &(register, _, writable) = arch.system_registers().get((index - 26) as usize).ok_or(())?;
+        if value.is_some() && !writable {
+            return Ok(0);
+        }
         let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
-        return machine.monitor_pc(&cpu, value).map(|value| value.unwrap_or(0)).map_err(|_| ());
+        return machine.monitor_arm_system_register(&cpu, register, value)
+            .map(|value| value.unwrap_or(0)).map_err(|_| ());
+    }
+    let value = value.map(u32::try_from).transpose().map_err(|_| ())?;
+    if (arch == Architecture::Rv32 && index == 32) || (arch != Architecture::Rv32 && index == 15) {
+        let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+        return machine.monitor_pc(&cpu, value).map(|value| u64::from(value.unwrap_or(0))).map_err(|_| ());
     }
     match arch {
         Architecture::Rv32 if index == 0 => return Ok(0),
         Architecture::Rv32 if index >= 32 => return Err(()),
-        Architecture::Arm32 if index > 14 && index != 25 => return Err(()),
+        Architecture::Arm32 | Architecture::ArmV8R if index > 14 && index != 25 => return Err(()),
         _ => {}
     }
     machine.primary.monitor_integer_register(index, value)
-        .map(|value| value.unwrap_or(0)).map_err(|_| ())
+        .map(|value| u64::from(value.unwrap_or(0))).map_err(|_| ())
+}
+
+fn read_register_bytes(bytes: &[u8], width: usize) -> Result<u64, ()> {
+    if bytes.len() != width || width == 0 {
+        return Err(());
+    }
+    let mut data = [0; 8];
+    data[..width].copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(data))
 }
 
 fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<String, ()> {
@@ -236,7 +282,16 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
             let number = arch.register_number(index);
             write!(xml, "<reg name=\"{name}\" bitsize=\"32\" regnum=\"{number}\"/>").map_err(|_| ())?;
         }
-        xml.push_str("</feature></target>");
+        xml.push_str("</feature>");
+        if !arch.system_registers().is_empty() {
+            xml.push_str("<feature name=\"org.gnu.gdb.arm.system\">");
+            for (index, (name, width, _)) in arch.system_registers().iter().enumerate() {
+                write!(xml, "<reg name=\"{name}\" bitsize=\"{}\" regnum=\"{}\"/>", width * 8, 26 + index)
+                    .map_err(|_| ())?;
+            }
+            xml.push_str("</feature>");
+        }
+        xml.push_str("</target>");
         let end = offset.saturating_add(count).min(xml.len());
         return Ok(if offset >= xml.len() {
             "l".into()
@@ -253,8 +308,9 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
         "Hc-1" | "Hc0" | "Hc1" | "Hg0" | "Hg1" | "T1" | "D" => return Ok("OK".into()),
         "g" => {
             let mut output = String::new();
-            for index in 0..arch.registers().len() {
-                for byte in register(machine, arch, arch.register_number(index), None)?.to_le_bytes() {
+            for index in arch.register_numbers() {
+                let bytes = register(machine, arch, index, None)?.to_le_bytes();
+                for byte in &bytes[..arch.register_width(index)] {
                     write!(output, "{byte:02x}").map_err(|_| ())?;
                 }
             }
@@ -266,22 +322,27 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
     match verb {
         "p" => {
             let index = hex_number(arguments.as_bytes())?;
-            Ok(register(machine, arch, index, None)?.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
+            let bytes = register(machine, arch, index, None)?.to_le_bytes();
+            Ok(bytes[..arch.register_width(index)].iter().map(|b| format!("{b:02x}")).collect())
         }
         "G" => {
             let bytes = hex_bytes(arguments.as_bytes())?;
-            if bytes.len() != arch.registers().len() * 4 {
+            if bytes.len() != arch.register_numbers().map(|index| arch.register_width(index)).sum::<usize>() {
                 return Err(());
             }
-            for (index, value) in bytes.chunks_exact(4).enumerate() {
-                register(machine, arch, arch.register_number(index), Some(u32::from_le_bytes(value.try_into().unwrap())))?;
+            let mut offset = 0;
+            for index in arch.register_numbers() {
+                let width = arch.register_width(index);
+                let value = read_register_bytes(&bytes[offset..offset + width], width)?;
+                register(machine, arch, index, Some(value))?;
+                offset += width;
             }
             Ok("OK".into())
         }
         "P" => {
             let (index, value) = arguments.split_once('=').ok_or(())?;
             let index = hex_number(index.as_bytes())?;
-            let value = u32::from_le_bytes(hex_bytes(value.as_bytes())?.try_into().map_err(|_| ())?);
+            let value = read_register_bytes(&hex_bytes(value.as_bytes())?, arch.register_width(index))?;
             register(machine, arch, index, Some(value))?;
             Ok("OK".into())
         }

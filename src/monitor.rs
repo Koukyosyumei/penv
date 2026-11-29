@@ -3601,6 +3601,11 @@ pub fn serve(
                         frame(&mut output, "FAIL", error.as_bytes())
                     }
                     Err(error) if matches!(commands,
+                        [RuntimeCommand { action: Action::ArmSystemRegister(..), .. }])
+                        && error.contains("unknown AArch32 system register ") => {
+                        frame(&mut output, "REJECTED", error.as_bytes())
+                    }
+                    Err(error) if matches!(commands,
                         [RuntimeCommand { action: Action::CpuRegister(_, _, Some(_)), .. }])
                         && error.ends_with("register is read-only.") =>
                     {

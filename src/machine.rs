@@ -1589,7 +1589,11 @@ impl Machine {
         {
             return None;
         }
-        Some(if self.primary.arm32.is_some() { Architecture::Arm32 } else { Architecture::Rv32 })
+        Some(match &self.primary.arm32 {
+            Some(cpu) if cpu.is_v8r() => Architecture::ArmV8R,
+            Some(_) => Architecture::Arm32,
+            None => Architecture::Rv32,
+        })
     }
 
     pub fn is_cortex_m(&self) -> bool {
