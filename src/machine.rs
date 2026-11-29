@@ -4063,7 +4063,7 @@ impl Hart {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
         }
         if let Some(cpu) = &mut self.arm64 {
-            return cpu.step(bus, self.slot);
+            return cpu.step(bus, self.slot, output);
         }
         if let Some(cpu) = &mut self.arm32 {
             let pc = self.pc;

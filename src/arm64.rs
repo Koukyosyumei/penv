@@ -1,4 +1,5 @@
 //! Integer execution in the A64 instruction set.
+use std::io::Write;
 use crate::{bus::Bus, machine::Step};
 
 mod system;
@@ -123,7 +124,7 @@ impl Cpu {
         }
     }
 
-    pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize) -> Result<Step, String> {
+    pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize, output: &mut impl Write) -> Result<Step, String> {
         bus.refresh_arm_gic_inputs();
         let timer_now = self
             .timer
@@ -374,28 +375,18 @@ impl Cpu {
                     address,
                     width,
                     old.wrapping_add(self.read(rm, false)),
+                    output,
                 )?;
                 self.write(rd, old, width == 8, false);
             }
             word if word & 0x3e00_0000 == 0x2800_0000 && word & (1 << 30) == 0 => {
                 self.memory_pair(bus, slot, word)?;
             }
-            word if word & 0x3f80_0000 == 0x3900_0000
-                || matches!(word & 0x3fa0_0c00, 0x3800_0000 | 0x3800_0800) =>
+            word if word & 0x3f00_0000 == 0x3900_0000
+                || word & 0x3f20_0000 == 0x3800_0000
+                || word & 0x3f20_0c00 == 0x3820_0800 =>
             {
-                let width = 1usize << (word >> 30);
-                let offset = if word & (1 << 24) != 0 {
-                    i64::from((word >> 10) & 0xfff) * width as i64
-                } else {
-                    sign_extend((word >> 12) & 0x1ff, 9)
-                };
-                let address = self.read(rn, true).wrapping_add_signed(offset);
-                if word & (1 << 22) != 0 {
-                    let value = read_memory(bus, slot, address, width)?;
-                    self.write(rd, value, width == 8, false);
-                } else {
-                    write_memory(bus, slot, address, width, self.read(rd, false))?;
-                }
+                self.memory_single(bus, slot, word, output)?;
             }
             word => return Err(self.unsupported(word)),
         }
@@ -462,6 +453,57 @@ impl Cpu {
         self.write(expected, first, width == 8, false);
         if let Some(second) = second {
             self.write(expected + 1, second, width == 8, false);
+        }
+        Ok(())
+    }
+
+    fn memory_single(&mut self, bus: &mut Bus, slot: usize, word: u32, output: &mut impl Write) -> Result<(), String> {
+        let size = word >> 30;
+        let width = 1usize << size;
+        let target = word & 31;
+        let base = (word >> 5) & 31;
+        let original = self.read(base, true);
+        let operation = (word >> 22) & 3;
+        let (address, writeback) = if word & (1 << 24) != 0 {
+            (original.wrapping_add(u64::from((word >> 10) & 0xfff) << size), None)
+        } else if word & (1 << 21) != 0 {
+            let register = (word >> 16) & 31;
+            let value = self.read(register, false);
+            let offset = match (word >> 13) & 7 {
+                2 => u64::from(value as u32),
+                3 | 7 => value,
+                6 => value as i32 as i64 as u64,
+                _ => return Err(self.unsupported(word)),
+            };
+            let shift = if word & (1 << 12) != 0 { size } else { 0 };
+            (original.wrapping_add(offset << shift), None)
+        } else {
+            let updated = original.wrapping_add_signed(sign_extend((word >> 12) & 0x1ff, 9));
+            match (word >> 10) & 3 {
+                1 => (original, Some(updated)),
+                3 => (updated, Some(updated)),
+                _ => (updated, None),
+            }
+        };
+        if operation == 0 {
+            write_memory(bus, slot, address, width, self.read(target, false), output)?;
+        } else if size == 3 && operation == 2 {
+            // A prefetch hint has no architectural memory side effects.
+            if writeback.is_some() { return Err(self.unsupported(word)); }
+        } else if operation == 3 && size >= 2 {
+            return Err(self.unsupported(word));
+        } else {
+            let value = read_memory(bus, slot, address, width)?;
+            let value = if operation >= 2 {
+                let shift = 64 - width * 8;
+                (((value << shift) as i64) >> shift) as u64
+            } else {
+                value
+            };
+            self.write(target, value, size == 3 || operation == 2, false);
+        }
+        if let Some(updated) = writeback {
+            self.write(base, updated, true, true);
         }
         Ok(())
     }
@@ -621,10 +663,17 @@ fn unpack(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(value)
 }
 
-fn read_memory(bus: &Bus, slot: usize, address: u64, width: usize) -> Result<u64, String> {
-    bus.cpu_ram64(slot, address, width)
-        .map(unpack)
-        .ok_or_else(|| format!("unmapped AArch64 read at {address:#x}"))
+fn read_memory(bus: &mut Bus, slot: usize, address: u64, width: usize) -> Result<u64, String> {
+    if let Some(bytes) = bus.cpu_ram64(slot, address, width) {
+        return Ok(unpack(bytes));
+    }
+    let address32 = u32::try_from(address).map_err(|_| format!("unmapped AArch64 read at {address:#x}"))?;
+    match width {
+        1 => bus.read::<1>(address32),
+        2 => bus.read::<2>(address32),
+        4 => bus.read::<4>(address32),
+        _ => return Err(format!("unsupported AArch64 {width}-byte MMIO read at {address:#x}")),
+    }.map(u64::from).map_err(|error| error.to_string())
 }
 
 fn write_memory(
@@ -633,12 +682,18 @@ fn write_memory(
     address: u64,
     width: usize,
     value: u64,
+    output: &mut impl Write,
 ) -> Result<(), String> {
-    let bytes = bus
-        .cpu_memory64(slot, address, width)
-        .ok_or_else(|| format!("unmapped AArch64 write at {address:#x}"))?;
-    bytes.copy_from_slice(&value.to_le_bytes()[..width]);
-    Ok(())
+    if let Some(bytes) = bus.cpu_memory64(slot, address, width) {
+        bytes.copy_from_slice(&value.to_le_bytes()[..width]);
+        bus.observe_memory_store(address, width, value);
+        return Ok(());
+    }
+    let address32 = u32::try_from(address).map_err(|_| format!("unmapped AArch64 write at {address:#x}"))?;
+    if width > 4 {
+        return Err(format!("unsupported AArch64 {width}-byte MMIO write at {address:#x}"));
+    }
+    bus.write(address32, width, value as u32, output).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
