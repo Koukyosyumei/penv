@@ -721,6 +721,23 @@ impl Cpu {
                 }
                 self.write(rd, value, wide, word & (1 << 28) != 0 && operation != 3);
             }
+            word if word & 0x1fe0_fc00 == 0x1a00_0000 => {
+                let width = if wide { 64 } else { 32 };
+                let lhs = reg_width(self.read(rn, false), wide);
+                let rhs = self.read(rm, false);
+                let rhs = reg_width(if word & (1 << 30) != 0 { !rhs } else { rhs }, wide);
+                let sum = u128::from(lhs) + u128::from(rhs) + u128::from(self.nzcv >> 1 & 1);
+                let value = reg_width(sum as u64, wide);
+                if word & (1 << 29) != 0 {
+                    let sign = 1 << (width - 1);
+                    let overflow = (!(lhs ^ rhs) & (lhs ^ value)) & sign != 0;
+                    self.nzcv = (u8::from(value & sign != 0) << 3)
+                        | (u8::from(value == 0) << 2)
+                        | (u8::from(sum >> width != 0) << 1)
+                        | u8::from(overflow);
+                }
+                self.write(rd, value, wide, false);
+            }
             word if word & 0x1f20_0000 == 0x0b00_0000 => {
                 let width = if wide { 64 } else { 32 };
                 let shift = (word >> 10) & 63;
