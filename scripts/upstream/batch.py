@@ -143,7 +143,7 @@ class SuiteListener:
         stderr.touch(exist_ok=True)
         log = log_dir / f"{Path(case['path']).stem}.renode_stderr.log"
         log.unlink(missing_ok=True)
-        log.hardlink_to(stderr)
+        os.link(stderr, log)
         self.endpoint.response_timeout = max(120, self.case_timeouts.get(case["id"], 120))
         missing = [state for state in keyword_states(data, "Requires")
                    if state not in self.endpoint.states]
