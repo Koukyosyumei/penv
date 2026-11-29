@@ -2468,21 +2468,21 @@ impl Cpu {
                     if !target.is_multiple_of(width as u32) {
                         return Err(format!("unaligned ARM exclusive access at {target:#010x}"));
                     }
-                    let physical = u64::from(target);
+                    let physical = self.guest_address(bus, slot, target, access)?;
                     if load {
                         registers[rd] = self.load(bus, slot, target, width.min(4))?;
                         if width == 8 {
                             registers[rd + 1] = self.load(bus, slot, target.wrapping_add(4), 4)?;
                         }
                         if exclusive {
-                            bus.reserve64(slot, physical, physical, width);
+                            bus.reserve64(slot, u64::from(target), physical, width);
                         }
                     } else if !exclusive {
                         self.store(bus, slot, target, width, registers[source], output)?;
                     } else {
                         let reservation = bus.take_reservation64(slot);
                         let succeeded =
-                            bus.matches_reservation64(slot, reservation, physical, physical, width);
+                            bus.matches_reservation64(slot, reservation, u64::from(target), physical, width);
                         if succeeded {
                             self.store(bus, slot, target, width.min(4), registers[source], output)?;
                             if width == 8 {

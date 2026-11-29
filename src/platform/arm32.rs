@@ -73,7 +73,10 @@ pub(super) fn construct(
             let mut processor = crate::rv64::Rv64::new(crate::rv64::Isa::parse(&isa)?);
             processor.hart_id = hart;
             processor.set_reset_vector(0x1000);
-            let cpu = machine.hart_mut(hart);
+            if entry.model == "CPU.ARMv8A" {
+            machine.bus.aarch64_slots |= 1 << hart;
+        }
+        let cpu = machine.hart_mut(hart);
             cpu.name = Some(entry.name.clone());
             cpu.monitor_cluster = cluster;
             cpu.rv64 = Some(Box::new(processor));

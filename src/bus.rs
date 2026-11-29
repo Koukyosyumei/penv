@@ -544,6 +544,7 @@ pub struct Bus {
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
+    pub(crate) aarch64_slots: u64,
     pub(crate) arm64_tlb_generation: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
     arm_gic_window_scopes: BTreeMap<u32, u64>,
@@ -9087,8 +9088,9 @@ impl Bus {
         let region = &mut self.regions[backing];
         if width != 0 {
             let address = region.base + offset as u64;
-            for reservation in &mut self.rv64_reservations {
-                if !self.renode_lrsc
+            for (slot, reservation) in self.rv64_reservations.iter_mut().enumerate() {
+                let aarch64 = self.aarch64_slots & (1 << slot) != 0;
+                if (aarch64 || !self.renode_lrsc)
                     && reservation.is_some_and(|reserved| {
                         reserved.backing == backing
                             && offset < reserved.offset + reserved.width
@@ -9096,6 +9098,9 @@ impl Bus {
                     })
                 {
                     *reservation = None;
+                    if aarch64 && hart != Some(slot) {
+                        self.arm_events |= 1 << slot;
+                    }
                 }
             }
             for (slot, reservation) in self.reservations.iter_mut().enumerate() {
@@ -9146,7 +9151,7 @@ impl Bus {
         else {
             return false;
         };
-        if self.renode_lrsc {
+        if self.renode_lrsc && self.aarch64_slots & (1 << hart) == 0 {
             // The fixed tlib bypasses its shared store table in a single-CPU machine.
             return reserved.guest == current.guest;
         }
@@ -13678,6 +13683,21 @@ mod memory_segment_cases {
         );
         assert_eq!(bus.find_memory_bytes(&[3, 4], 13, 14).unwrap(), [13]);
         assert!(bus.find_memory_bytes(&[3, 4], 13, 13).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aarch64_exclusive_monitor_signals_an_event_on_remote_write() {
+        let mut bus = Bus::default();
+        bus.map_ram(0, 0x1000).unwrap();
+        bus.aarch64_slots = 1;
+        bus.reserve64(0, 0x100, 0x100, 4);
+        bus.reserve64(1, 0x100, 0x100, 4);
+        bus.cpu_memory64(2, 0x104, 4).unwrap().fill(1);
+        assert_eq!(bus.arm_events, 0);
+        bus.cpu_memory64(2, 0x100, 1).unwrap().fill(1);
+        assert_eq!(bus.arm_events, 1);
+        assert!(bus.take_reservation64(0).is_none());
+        assert!(bus.take_reservation64(1).is_none());
     }
 
     #[test]

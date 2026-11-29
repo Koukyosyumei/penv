@@ -2566,11 +2566,19 @@ impl Thumb {
 }
 
 impl Thumb {
+    fn arm_data_address(bus: &mut Bus, address: u32, access: crate::arm32::pmsa::Access) -> Result<u64, String> {
+        match bus.arm_vmsa_thumb {
+            Some((slot, config)) => bus.arm_vmsa_address(slot, &config, address, access),
+            None => Ok(u64::from(address)),
+        }
+    }
+
     fn data_read<const N: usize>(&self, bus: &mut Bus, address: u32) -> Result<u32, String> {
+        let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Read)?;
         if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
             && (address.is_multiple_of(N as u32) || unaligned)
             && bus.arm_tcm_permits(slot, address, hypervisor)
-            && let Some(memory) = bus.cpu_ram64(slot, u64::from(address), N)
+            && let Some(memory) = bus.cpu_ram64(slot, physical, N)
         {
             let mut word = [0; 4];
             word[..N].copy_from_slice(memory);
@@ -2589,13 +2597,14 @@ impl Thumb {
         value: u32,
         output: &mut impl Write,
     ) -> Result<(), String> {
+        let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Write)?;
         if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
             && (address.is_multiple_of(width as u32) || unaligned)
             && bus.arm_tcm_permits(slot, address, hypervisor)
-            && bus.cpu_ram64(slot, u64::from(address), width).is_some()
+            && bus.cpu_ram64(slot, physical, width).is_some()
         {
             bus.check_arm_v7_thumb_mpu(address, width, crate::arm32::pmsa::Access::Write)?;
-            let memory = bus.cpu_memory64(slot, u64::from(address), width).expect("verified writable RAM");
+            let memory = bus.cpu_memory64(slot, physical, width).expect("verified writable RAM");
             memory.copy_from_slice(&value.to_le_bytes()[..width]);
             bus.observe_memory_store(u64::from(address), width, u64::from(value));
             bus.observe_gdb_access(u64::from(address), width, true);
@@ -2612,8 +2621,8 @@ impl Thumb {
             return Err(BusError::Misaligned(address, N).to_string());
         }
         let value = self.data_read::<N>(bus, address)?;
-        let address = u64::from(address);
-        bus.reserve64(slot, address, address, N);
+        let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Read)?;
+        bus.reserve64(slot, u64::from(address), physical, N);
         Ok(value)
     }
 
@@ -2627,8 +2636,9 @@ impl Thumb {
             return Err(BusError::Misaligned(address, N).to_string());
         }
         bus.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Write)?;
+        let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Write)?;
         let reserved = bus.take_reservation64(slot);
-        if !bus.matches_reservation64(slot, reserved, u64::from(address), u64::from(address), N) {
+        if !bus.matches_reservation64(slot, reserved, u64::from(address), physical, N) {
             return Ok(1);
         }
         self.data_write(bus, address, N, value, output)?;
