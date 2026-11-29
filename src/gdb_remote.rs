@@ -284,7 +284,10 @@ impl Server {
         self.client.as_ref().is_some_and(|client| client.running)
     }
 
-    pub(crate) fn poll(&mut self, machine: &mut Machine) {
+    pub(crate) fn poll(
+        &mut self, machine: &mut Machine,
+        mut monitor: impl FnMut(&mut Machine, &str) -> Result<String, String>,
+    ) {
         let valid = if self.processes.is_empty() {
             self.cpus.iter().zip(&self.cpu_architectures).all(|(&slot, &arch)| {
                 machine.gdb_architecture(&[slot]) == Some(arch)
@@ -315,7 +318,7 @@ impl Server {
                 }),
             });
         }
-        if self.client.as_mut().is_some_and(|client| client.poll(machine).is_err()) {
+        if self.client.as_mut().is_some_and(|client| client.poll(machine, &mut monitor).is_err()) {
             self.client = None;
         }
     }
@@ -334,7 +337,10 @@ impl Client {
         self.multiprocess.as_ref().map_or_else(|| format!("{:x}", slot + 1), |multi| multi.thread_id(slot))
     }
 
-    fn poll(&mut self, machine: &mut Machine) -> io::Result<()> {
+    fn poll(
+        &mut self, machine: &mut Machine,
+        monitor: &mut impl FnMut(&mut Machine, &str) -> Result<String, String>,
+    ) -> io::Result<()> {
         let mut block = [0; MAX_PACKET];
         match self.stream.read(&mut block) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -368,7 +374,7 @@ impl Client {
             }
             self.output.push(b'+');
             let body = std::str::from_utf8(&packet[1..end]).unwrap_or("");
-            let response = self.command(machine, body);
+            let response = self.command(machine, body, monitor);
             if self.logging {
                 let message = if response.is_err() {
                     format!("GDB '{body}' command failed")
@@ -401,7 +407,10 @@ impl Client {
         Ok(())
     }
 
-    fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+    fn command(
+        &mut self, machine: &mut Machine, body: &str,
+        monitor: &mut impl FnMut(&mut Machine, &str) -> Result<String, String>,
+    ) -> Result<Option<String>, ()> {
         if body == "?" {
             return Ok(Some(self.stop_reply(self.selected, self.cpus.len())));
         }
@@ -456,17 +465,21 @@ impl Client {
                 }
                 return Ok(Some("OK".into()));
             }
-            if let Some(value) = command.trim().strip_prefix("echo ") {
-                let message = crate::monitor::monitor_echo(
-                    value.trim(), &Default::default(), std::path::Path::new("."),
-                ).map_err(|_| ())?;
-                let mut reply = String::with_capacity((message.len() + 1) * 2);
-                for byte in message.bytes().chain([b'\n']) {
+            let message = monitor(machine, command.trim()).map_err(|error| {
+                crate::monitor_log::record(3, &error);
+            })?;
+            if message.is_empty() {
+                return Ok(Some("OK".into()));
+            }
+            for chunk in message.as_bytes().chunks((MAX_PACKET - 1) / 2) {
+                let mut reply = String::with_capacity(chunk.len() * 2 + 1);
+                reply.push('O');
+                for byte in chunk {
                     write!(reply, "{byte:02x}").unwrap();
                 }
-                return Ok(Some(reply));
+                self.reply(&reply);
             }
-            return Ok(Some(String::new()));
+            return Ok(Some("OK".into()));
         }
         if matches!(body, "bs" | "bc") && self.multiprocess.is_none() && self.architecture == Architecture::Rv32 {
             let stop_at_breakpoint = body == "bc";

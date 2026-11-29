@@ -3668,6 +3668,38 @@ fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: boo
     Ok(())
 }
 
+fn execute_gdb_monitor_command(
+    machine: &mut Machine, session: &mut Session, builtins: &mut MonitorBuiltins,
+    text: &str, path: &Path, root: &Path,
+) -> Result<String, String> {
+    let words = command_words(text)?;
+    if words.first() == Some(&"echo") {
+        return monitor_echo(text.strip_prefix("echo").unwrap().trim(), &session.variables, path)
+            .map(|message| format!("{message}\n"));
+    }
+    if let Some(result) = builtins.execute(machine, text) {
+        return result;
+    }
+    let mut boot = live_command_boot(path, session);
+    let mut has_machine = true;
+    execute(text, &words, &session.variables, &mut has_machine, &mut boot, path, root, 1)?;
+    validate_deferred_commands(&boot, 0, false)?;
+    let [command] = boot.runtime.as_slice() else {
+        return Err("expected one GDB monitor command".into());
+    };
+    if matches!(
+        command.action,
+        Action::StartGdbServer(..) | Action::StartMultiprocessGdbServer(..) | Action::StopGdbServer
+            | Action::GdbLogging(..) | Action::GdbReverseExecution(..) | Action::InvokeMonitorScript(..)
+            | Action::InvokeMonitorMacro(..)
+    ) {
+        return Err("GDB server configuration and scripts require the monitor connection".into());
+    }
+    let mut replies = Vec::new();
+    run_commands(machine, &boot.runtime, u64::MAX, &mut io::sink(), session, Some(&mut replies), 0)?;
+    String::from_utf8(replies).map_err(|error| error.to_string())
+}
+
 pub fn serve(
     machine: &mut Machine,
     mut output: impl Write,
@@ -3707,8 +3739,11 @@ pub fn serve(
 
     let mut background_stop = None;
     loop {
-        if let Some(server) = &mut session.gdb_server {
-            server.poll(machine);
+        if let Some(mut server) = session.gdb_server.take() {
+            server.poll(machine, |machine, text| {
+                execute_gdb_monitor_command(machine, &mut session, &mut builtins, text, path, root)
+            });
+            session.gdb_server = Some(server);
         }
         let command = if machine.monitor_is_active() || session.gdb_server.is_some() {
             let poll_interval = if session.gdb_server.as_ref().is_some_and(crate::gdb_remote::Server::is_running) {
