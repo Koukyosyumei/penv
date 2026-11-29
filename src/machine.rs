@@ -3750,6 +3750,7 @@ impl Hart {
         } else {
             bus.read::<N>(physical).map_err(|error| Fault::Bus(Access::Load, error.at_virtual(address)))?
         };
+        bus.observe_gdb_access(address.into(), N, false);
         if !bus.execution_traces.is_empty() {
             let ram = bus.cpu_ram64(self.slot, u64::from(physical), N).is_some();
             if let Some(trace) = bus.execution_traces.get_mut(&self.slot) {
@@ -3792,6 +3793,7 @@ impl Hart {
             bus.write_with_origin(physical, width, value, output, Some(self.slot))
                 .map_err(|error| Fault::Bus(Access::Store, error.at_virtual(address)))?;
         }
+        bus.observe_gdb_access(address.into(), width, true);
         if !bus.execution_traces.is_empty() {
             let ram = bus.cpu_ram64(self.slot, u64::from(physical), width).is_some();
             if let Some(trace) = bus.execution_traces.get_mut(&self.slot) {

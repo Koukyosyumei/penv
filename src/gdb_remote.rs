@@ -19,8 +19,24 @@ struct Client {
     logging: bool,
     selected: usize,
     continue_cpu: Option<usize>,
+    watchpoints: Vec<Watchpoint>,
     breakpoints: std::collections::BTreeSet<u64>,
     architecture: Architecture,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Watchpoint {
+    pub(crate) address: u64,
+    width: u64,
+    pub(crate) kind: u8,
+}
+
+impl Watchpoint {
+    pub(crate) fn matches(&self, address: u64, width: usize, write: bool) -> bool {
+        (self.kind == 4 || self.kind == if write { 2 } else { 3 })
+            && address < self.address + self.width
+            && self.address < address.saturating_add(width as u64)
+    }
 }
 
 const MAX_PACKET: usize = 4096;
@@ -125,6 +141,7 @@ impl Server {
             machine.set_monitor_active(false);
             self.client = Some(Client {
                 stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, continue_cpu: None,
+                watchpoints: Vec::new(),
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
@@ -267,12 +284,27 @@ impl Client {
             .or_else(|| body.strip_prefix('z').map(|value| (false, value)))
         {
             let (kind, rest) = value.split_once(',').ok_or(())?;
+            let (address, width) = rest.split_once(',').ok_or(())?;
+            let address = hex_address(address)?;
+            let width = hex_address(width)?;
+            if matches!(kind, "2" | "3" | "4") {
+                if width == 0 || address.checked_add(width).is_none() {
+                    return Err(());
+                }
+                let watchpoint = Watchpoint { address, width, kind: kind.as_bytes()[0] - b'0' };
+                if insert {
+                    if !self.watchpoints.contains(&watchpoint) {
+                        self.watchpoints.push(watchpoint);
+                    }
+                } else {
+                    self.watchpoints.retain(|point| *point != watchpoint);
+                }
+                return Ok(Some("OK".into()));
+            }
             if !matches!(kind, "0" | "1") {
                 return Ok(Some(String::new()));
             }
-            let (address, width) = rest.split_once(',').ok_or(())?;
-            let address = hex_address(address)?;
-            if !matches!(width, "2" | "4") {
+            if !matches!(width, 2 | 4) {
                 return Err(());
             }
             if insert {
@@ -286,7 +318,7 @@ impl Client {
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
-        let batch = if self.breakpoints.is_empty() { 1024 } else { 1 };
+        let batch = if self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
         let mut output = io::sink();
         let harts = machine.hart_count();
         for _ in 0..(1024 / batch) {
@@ -303,7 +335,15 @@ impl Client {
                 if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
                     return Some(self.stop_reply(slot, harts));
                 }
-                match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
+                machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
+                let result = machine.monitor_step_native_cpu(&cpu, batch, &mut output);
+                self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
+                if let Some((address, kind)) = machine.bus.gdb_watch_hit.take() {
+                    self.selected = slot;
+                    let cause = match kind { 2 => "watch", 3 => "rwatch", _ => "awatch" };
+                    return Some(format!("T05thread:{:x};{cause}:{address:x};", slot + 1));
+                }
+                match result {
                     Ok((crate::machine::Stop::Limit, count)) => {
                         progressed |= count != 0;
                         if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {

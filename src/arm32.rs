@@ -1513,6 +1513,14 @@ impl Cpu {
     }
 
     fn load(&self, bus: &mut Bus, slot: usize, address: u32, width: usize) -> Result<u32, String> {
+        let result = self.load_guest(bus, slot, address, width);
+        if result.is_ok() {
+            bus.observe_gdb_access(u64::from(address), width, false);
+        }
+        result
+    }
+
+    fn load_guest(&self, bus: &mut Bus, slot: usize, address: u32, width: usize) -> Result<u32, String> {
         if self.is_v8r() && !bus.arm_tcm_permits(slot, address, self.cpsr & 31 == 0x1a) {
             crate::monitor_log::record(
                 2,
@@ -1536,6 +1544,22 @@ impl Cpu {
     }
 
     fn store(
+        &self,
+        bus: &mut Bus,
+        slot: usize,
+        address: u32,
+        width: usize,
+        value: u32,
+        output: &mut impl Write,
+    ) -> Result<(), String> {
+        let result = self.store_guest(bus, slot, address, width, value, output);
+        if result.is_ok() {
+            bus.observe_gdb_access(u64::from(address), width, true);
+        }
+        result
+    }
+
+    fn store_guest(
         &self,
         bus: &mut Bus,
         slot: usize,

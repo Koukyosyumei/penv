@@ -926,6 +926,14 @@ impl Rv64 {
     }
 
     fn load(&self, bus: &mut Bus, address: u64, width: usize) -> Result<u64, Fault> {
+        let result = self.load_guest(bus, address, width);
+        if result.is_ok() {
+            bus.observe_gdb_access(address, width, false);
+        }
+        result
+    }
+
+    fn load_guest(&self, bus: &mut Bus, address: u64, width: usize) -> Result<u64, Fault> {
         if address & (width as u64 - 1) != 0 {
             if !self.allow_unaligned {
                 return Err(Fault::new(4, address));
@@ -993,6 +1001,21 @@ impl Rv64 {
     }
 
     fn store(
+        &self,
+        bus: &mut Bus,
+        address: u64,
+        width: usize,
+        value: u64,
+        output: &mut impl Write,
+    ) -> Result<(), Fault> {
+        let result = self.store_guest(bus, address, width, value, output);
+        if result.is_ok() {
+            bus.observe_gdb_access(address, width, true);
+        }
+        result
+    }
+
+    fn store_guest(
         &self,
         bus: &mut Bus,
         address: u64,
