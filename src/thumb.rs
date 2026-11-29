@@ -124,7 +124,7 @@ pub enum ThumbStep {
 
 enum InstructionError {
     GuestFault,
-    ExceptionTaken(u32),
+    ExceptionReturnFault(u32),
     SemihostingExit(crate::semihosting::Exit, u32),
     Host(String),
 }
@@ -812,7 +812,7 @@ impl Thumb {
                     Ok(value) => *word = value,
                     Err(_) => {
                         let pc = self.unstack_fault(target, stack, &frame[..index], r, bus);
-                        return Err(InstructionError::ExceptionTaken(pc));
+                        return Err(InstructionError::ExceptionReturnFault(pc));
                     }
                 }
             }
@@ -1822,9 +1822,6 @@ impl Thumb {
                 .map_err(InstructionError::from)
                 .and_then(|inst| self.step_fetched(inst, pc, r, bus, output))
         };
-        if std::mem::take(&mut self.branch_exception) == BranchException::ReturnFault {
-            return Ok(ThumbStep::ExceptionReturnFault);
-        }
         match result {
             Ok(true) => {
                 self.retired_instructions = self.retired_instructions.wrapping_add(1);
@@ -1837,9 +1834,9 @@ impl Thumb {
                 Ok(ThumbStep::Semihosting(exit))
             }
             Err(InstructionError::Host(error)) => Err(error),
-            Err(InstructionError::ExceptionTaken(next)) => {
+            Err(InstructionError::ExceptionReturnFault(next)) => {
                 *pc = next;
-                Ok(ThumbStep::Exception)
+                Ok(ThumbStep::ExceptionReturnFault)
             }
             Err(InstructionError::GuestFault) => {
                 *pc = self.hardfault(*pc, r, bus);
