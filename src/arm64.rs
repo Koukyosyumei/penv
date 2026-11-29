@@ -292,6 +292,47 @@ impl Cpu {
         Ok(physical)
     }
 
+    fn ram_parts(
+        &mut self, bus: &Bus, slot: usize, address: u64, width: usize, access: mmu::Access,
+    ) -> Result<[(u64, usize); 2], String> {
+        let first_width = width.min(0x1000 - (address & 0xfff) as usize);
+        let first = self.physical_range(bus, slot, address, first_width, access)?;
+        let second_width = width - first_width;
+        let second = if second_width == 0 {
+            0
+        } else {
+            let address = address.wrapping_add(first_width as u64);
+            self.physical_range(bus, slot, address, second_width, access)?
+        };
+        let parts = [(first, first_width), (second, second_width)];
+        if parts.iter().any(|&(physical, count)| count != 0 && bus.cpu_ram64(slot, physical, count).is_none()) {
+            return Err(format!("unmapped AArch64 RAM access at {address:#x}"));
+        }
+        Ok(parts)
+    }
+
+    fn load_ram(&mut self, bus: &Bus, slot: usize, address: u64, mut bytes: &mut [u8]) -> Result<(), String> {
+        for (physical, count) in self.ram_parts(bus, slot, address, bytes.len(), mmu::Access::Read)? {
+            if count != 0 {
+                let (part, rest) = bytes.split_at_mut(count);
+                part.copy_from_slice(bus.cpu_ram64(slot, physical, count).expect("validated RAM"));
+                bytes = rest;
+            }
+        }
+        Ok(())
+    }
+
+    fn store_ram(&mut self, bus: &mut Bus, slot: usize, address: u64, mut bytes: &[u8]) -> Result<(), String> {
+        for (physical, count) in self.ram_parts(bus, slot, address, bytes.len(), mmu::Access::Write)? {
+            if count != 0 {
+                let (part, rest) = bytes.split_at(count);
+                bus.cpu_memory64(slot, physical, count).expect("validated RAM").copy_from_slice(part);
+                bytes = rest;
+            }
+        }
+        Ok(())
+    }
+
     fn record_fault<T>(&mut self, result: Result<T, mmu::Fault>) -> Result<T, String> {
         result.map_err(|fault| {
             self.memory_fault = Some(fault);
@@ -554,6 +595,18 @@ impl Cpu {
                     self.pc.wrapping_add_signed(offset)
                 };
                 self.write(rd, address, true, false);
+            }
+            word if word & 0xbfe0_fc00 == 0x0e00_0c00 => {
+                let quad = word & (1 << 30) != 0;
+                let size = (word >> 16) & 31;
+                if !matches!(size, 1 | 2 | 4 | 8) || size == 8 && !quad {
+                    return Err(self.unsupported(word));
+                }
+                let bits = size * 8;
+                let lane = self.read(rn, false) & (u64::MAX >> (64 - bits));
+                let width = if quad { 128 } else { 64 };
+                self.vector[rd as usize] = (0..width).step_by(bits as usize)
+                    .fold(0, |vector, shift| vector | u128::from(lane) << shift);
             }
             word if word & 0x9ff8_0c00 == 0x0f00_0400 => {
                 let register = &mut self.vector[rd as usize];
@@ -1039,25 +1092,13 @@ impl Cpu {
         target: u32,
         load: bool,
     ) -> Result<(), String> {
-        let access = if load {
-            mmu::Access::Read
-        } else {
-            mmu::Access::Write
-        };
-        let physical = self.physical_range(bus, slot, address, width, access)?;
-        let register = &mut self.vector[target as usize];
         if load {
-            let memory = bus
-                .cpu_ram64(slot, physical, width)
-                .ok_or_else(|| format!("unmapped AArch64 vector load at {address:#x}"))?;
             let mut value = [0; 16];
-            value[..width].copy_from_slice(memory);
-            *register = u128::from_le_bytes(value);
+            self.load_ram(bus, slot, address, &mut value[..width])?;
+            self.vector[target as usize] = u128::from_le_bytes(value);
         } else {
-            let memory = bus
-                .cpu_memory64(slot, physical, width)
-                .ok_or_else(|| format!("unmapped AArch64 vector store at {address:#x}"))?;
-            memory.copy_from_slice(&register.to_le_bytes()[..width]);
+            let value = self.vector[target as usize].to_le_bytes();
+            self.store_ram(bus, slot, address, &value[..width])?;
         }
         Ok(())
     }
@@ -1086,40 +1127,29 @@ impl Cpu {
         let original = self.read(base, true);
         let updated = original.wrapping_add_signed(offset);
         let address = if mode == 1 { original } else { updated };
-        if vector {
-            let access = if load {
-                mmu::Access::Read
+        let mut bytes = [0; 32];
+        let pair = &mut bytes[..width * 2];
+        if load {
+            self.load_ram(bus, slot, address, pair)?;
+            if vector {
+                for (register, value) in [(first, &pair[..width]), (second, &pair[width..])] {
+                    let mut lane = [0; 16];
+                    lane[..width].copy_from_slice(value);
+                    self.vector[register as usize] = u128::from_le_bytes(lane);
+                }
             } else {
-                mmu::Access::Write
-            };
-            self.physical_range(bus, slot, address, width * 2, access)?;
-            self.vector_memory(bus, slot, address, width, first, load)?;
-            self.vector_memory(
-                bus,
-                slot,
-                address.wrapping_add(width as u64),
-                width,
-                second,
-                load,
-            )?;
-        } else if load {
-            let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Read)?;
-            let bytes = bus
-                .cpu_ram64(slot, address, width * 2)
-                .ok_or_else(|| format!("unmapped AArch64 pair load at {address:#x}"))?;
-            let decode = |bytes: &[u8]| {
-                let value = unpack(bytes);
-                if signed_words { (value as i32 as i64) as u64 } else { value }
-            };
-            self.write(first, decode(&bytes[..width]), wide || signed_words, false);
-            self.write(second, decode(&bytes[width..]), wide || signed_words, false);
+                for (register, value) in [(first, &pair[..width]), (second, &pair[width..])] {
+                    let value = unpack(value);
+                    let value = if signed_words { (value as i32 as i64) as u64 } else { value };
+                    self.write(register, value, wide || signed_words, false);
+                }
+            }
         } else {
-            let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Write)?;
-            let bytes = bus
-                .cpu_memory64(slot, address, width * 2)
-                .ok_or_else(|| format!("unmapped AArch64 pair store at {address:#x}"))?;
-            bytes[..width].copy_from_slice(&self.read(first, false).to_le_bytes()[..width]);
-            bytes[width..].copy_from_slice(&self.read(second, false).to_le_bytes()[..width]);
+            for (index, register) in [first, second].into_iter().enumerate() {
+                let value = if vector { self.vector[register as usize] } else { self.read(register, false).into() };
+                pair[index * width..(index + 1) * width].copy_from_slice(&value.to_le_bytes()[..width]);
+            }
+            self.store_ram(bus, slot, address, pair)?;
         }
         if mode & 1 != 0 {
             self.write(base, updated, true, true);
