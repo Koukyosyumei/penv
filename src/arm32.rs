@@ -1,5 +1,6 @@
 //! AArch32 integer execution and interworking for ARMv7-A and ARMv7-R.
-mod pmsa;
+pub(crate) mod pmsa;
+pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
 pub(crate) mod cadence_ttc;
 pub(crate) mod cadence_i2c;
@@ -43,6 +44,23 @@ pub(crate) enum Profile {
 mod tests {
     use super::*;
     use crate::arm_gic::{Gic, Version, Window, WindowKind};
+
+    #[test]
+    fn thumb_svc_enters_aarch32_supervisor_vector() {
+        let mut cpu = Cpu::new(Profile::RealTime);
+        let mut bus = Bus::default();
+        bus.map_ram(0, 0x1000).unwrap();
+        let mut output = std::io::sink();
+        bus.write(0x100, 2, 0xdf02, &mut output).unwrap();
+        let mut registers = [0; 32];
+        cpu.set_cpsr(0x1f | T, &mut registers).unwrap();
+        let mut pc = 0x100;
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut output).unwrap();
+        assert_eq!(pc, 8);
+        assert_eq!(cpu.cpsr() & (T | I | 31), I | 0x13);
+        assert_eq!(cpu.banks[3].spsr & (T | 31), T | 0x1f);
+        assert_eq!(registers[14], 0x102);
+    }
 
     #[test]
     fn thumb_vmsr_and_vmrs_share_fpexc_with_aarch32() {
@@ -560,6 +578,7 @@ pub(crate) struct Cpu {
     affinity: u32,
     gic_system_registers: bool,
     elr_hyp: u32,
+    pmsa_v7: Option<pmsa_v7::Pmsa>,
     pmsa: Option<[pmsa::Pmsa; 2]>,
     interrupt_inputs: [bool; 2],
     sleep: Sleep,
@@ -617,6 +636,7 @@ impl Cpu {
             affinity: 0,
             gic_system_registers: false,
             elr_hyp: 0,
+            pmsa_v7: None,
             pmsa: matches!(profile, Profile::RealTimeV8)
                 .then(|| [pmsa::Pmsa::new(16), pmsa::Pmsa::new(16)]),
             interrupt_inputs: [false; 2],
@@ -740,6 +760,14 @@ impl Cpu {
             .map(|_| ())
     }
 
+    pub(crate) fn configure_v7_pmsa(&mut self, regions: usize) -> Result<(), String> {
+        if regions > 32 {
+            return Err("ARMv7-R supports at most 32 MPU regions".into());
+        }
+        self.pmsa_v7 = Some(pmsa_v7::Pmsa::new(regions));
+        Ok(())
+    }
+
     pub(crate) fn configure_pmsa(
         &mut self,
         regions: usize,
@@ -855,6 +883,11 @@ impl Cpu {
             "hcptr" => 0x0081_0041,
             "hstr" => 0x0081_0061,
             "cpacr" => 0x0001_0040,
+            "mpuir" => 0x0000_0080,
+            "rgnr" => 0x0006_0002,
+            "drbar" => 0x0006_0001,
+            "drsr" => 0x0006_0041,
+            "dracr" => 0x0006_0081,
             "ttbr0_32" => 0x0002_0000,
             "ttbr1_32" => 0x0002_0020,
             "par_32" => 0x0007_0004,
@@ -942,6 +975,11 @@ impl Cpu {
         {
             return pmsa[bank].access(register, value);
         }
+        if let Some(mpu) = &mut self.pmsa_v7
+            && let Some(reply) = mpu.access(key, value)
+        {
+            return Some(reply);
+        }
         let v8r = self.is_v8r();
         if v8r && key == 0x0007_0008 {
             // The R-profile MPU uses identity translation. Renode reports
@@ -1013,6 +1051,7 @@ impl Cpu {
                 return value.is_none().then_some(Some(reply));
             }
         }
+        let has_mpu = v8r || self.pmsa_v7.is_some();
         let (register, mask) = match key {
             0x0001_0020 if v8r => (&mut self.actlr, u32::MAX),
             0x0001_0000 => (&mut self.sctlr, u32::MAX),
@@ -1044,11 +1083,11 @@ impl Cpu {
             0x000d_0020 if v8r => (&mut self.context_id, u32::MAX),
             0x0005_0001 if v8r => (&mut self.auxiliary_fault_status[0], u32::MAX),
             0x0005_0021 if v8r => (&mut self.auxiliary_fault_status[1], u32::MAX),
-            0x0005_0000 if v8r => (&mut self.fault_status[0], u32::MAX),
-            0x0005_0020 if v8r => (&mut self.fault_status[1], u32::MAX),
+            0x0005_0000 if has_mpu => (&mut self.fault_status[0], u32::MAX),
+            0x0005_0020 if has_mpu => (&mut self.fault_status[1], u32::MAX),
             0x0085_0002 if v8r => (&mut self.fault_status[2], u32::MAX),
-            0x0006_0000 if v8r => (&mut self.fault_address[0], u32::MAX),
-            0x0006_0040 if v8r => (&mut self.fault_address[1], u32::MAX),
+            0x0006_0000 if has_mpu => (&mut self.fault_address[0], u32::MAX),
+            0x0006_0040 if has_mpu => (&mut self.fault_address[1], u32::MAX),
             0x0086_0000 if v8r => (&mut self.fault_address[2], u32::MAX),
             0x0086_0040 if v8r => (&mut self.fault_address[3], u32::MAX),
             0x0086_0080 if v8r => (&mut self.hpfar, u32::MAX),
@@ -1112,6 +1151,10 @@ impl Cpu {
         pc: u32,
         registers: &mut [u32; 32],
     ) -> Option<u32> {
+        if let Some(mpu) = &self.pmsa_v7 {
+            return mpu.check(address, width, access, self.cpsr & 31 == 0x10, self.sctlr)
+                .err().map(|reason| self.memory_fault(address, access, pc, false, reason, registers));
+        }
         let banks = self.pmsa.as_ref()?;
         let hyp_mode = self.cpsr & 31 == 0x1a;
         let user = self.cpsr & 31 == 0x10;
@@ -1186,7 +1229,16 @@ impl Cpu {
             self.exception(0x1a, vector, pc, registers)
         } else {
             let index = usize::from(instruction);
-            self.fault_status[index] = (1 << 9) | (u32::from(write) << 11) | reason as u32;
+            let status = if self.pmsa_v7.is_some() {
+                match reason {
+                    pmsa::Fault::Background | pmsa::Fault::Translation => 0,
+                    pmsa::Fault::Permission => 0xd,
+                    pmsa::Fault::Alignment => 1,
+                }
+            } else {
+                (1 << 9) | reason as u32
+            };
+            self.fault_status[index] = status | (u32::from(write) << 11);
             self.fault_address[index] = address;
             self.exception(
                 0x17,
@@ -1939,6 +1991,19 @@ impl Cpu {
                 return Ok(Step::Trap);
             }
             let raw = self.load(bus, slot, *pc, 2)?;
+            if raw & 0xff00 == 0xdf00 {
+                if bus.trace_instructions() {
+                    bus.trace_instruction(slot, u64::from(*pc), u64::from(raw), 2, true)?;
+                }
+                self.thumb.set_apsr(self.cpsr);
+                let next = pc.wrapping_add(2);
+                *pc = if self.thumb.instruction_condition() {
+                    self.exception(0x13, 8, next, registers)
+                } else {
+                    next
+                };
+                return Ok(Step::Retired);
+            }
             if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00 {
                 if let Some(vector) = self.check_protection(
                     pc.wrapping_add(2),
@@ -1989,7 +2054,15 @@ impl Cpu {
             let hypervisor = self.cpsr & 31 == 0x1a;
             let control = if hypervisor { self.hsctlr } else { self.sctlr };
             self.thumb.arm_unaligned_context = (control & 2 == 0).then_some((slot, hypervisor));
-            let retired = self.thumb.step(pc, registers, bus, output)?;
+            let address = *pc;
+            bus.arm_v7_thumb_mpu = self.pmsa_v7.take().map(|mpu| (mpu, self.cpsr & 31 == 0x10, self.sctlr));
+            let result = self.thumb.step(pc, registers, bus, output);
+            self.pmsa_v7 = bus.arm_v7_thumb_mpu.take().map(|(mpu, _, _)| mpu);
+            if let Some((target, access, reason)) = bus.arm_v7_thumb_fault.take() {
+                *pc = self.memory_fault(target, access, address, false, reason, registers);
+                return Ok(Step::Trap);
+            }
+            let retired = result?;
             self.cpsr = (self.cpsr & !FLAGS) | (self.thumb.apsr() & FLAGS);
             if self.thumb.arm_branch_taken {
                 self.cpsr &= !T;

@@ -70,10 +70,14 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         let mut cpu_controller = controller.map(|entry| entry.name.as_str());
         let mut affinity = hart as u32;
         let mut regions = 16;
+        let mut v7_regions = 16;
         let mut hypervisor_regions = 16;
         for &(key, value) in &fields {
             match key {
                 "cpuId" => affinity = number(value).map_err(|error| entry.error(&error))?,
+                "numberOfMPURegions" => {
+                    v7_regions = number(value).map_err(|error| entry.error(&error))? as usize
+                }
                 "mpuRegionsCount" => {
                     regions = number(value).map_err(|error| entry.error(&error))? as usize
                 }
@@ -129,6 +133,8 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             processor
                 .configure_pmsa(regions, hypervisor_regions)
                 .map_err(|error| entry.error(&error))?;
+        } else if entry.model == "CPU.ARMv7R" {
+            processor.configure_v7_pmsa(v7_regions).map_err(|error| entry.error(&error))?;
         }
         let cpu = machine.hart_mut(hart);
         cpu.name = Some(entry.name.clone());

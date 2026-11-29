@@ -74,14 +74,14 @@ pub(super) struct Pmsa {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Fetch,
     Read,
     Write,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fault {
+pub(crate) enum Fault {
     Background = 0,
     Translation = 4,
     Permission = 12,

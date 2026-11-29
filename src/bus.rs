@@ -519,6 +519,8 @@ pub struct Bus {
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
     cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
+    pub(crate) arm_v7_thumb_mpu: Option<(crate::arm32::pmsa_v7::Pmsa, bool, u32)>,
+    pub(crate) arm_v7_thumb_fault: Option<(u32, crate::arm32::pmsa::Access, crate::arm32::pmsa::Fault)>,
     zynqmp_dmas: Vec<crate::arm32::zynqmp_dma::ZynqmpDma>,
     arm_scus: Vec<crate::arm32::scu::SnoopControlUnit>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
@@ -8660,7 +8662,18 @@ impl Bus {
         Ok(false)
     }
 
+    pub(crate) fn check_arm_v7_thumb_mpu(&mut self, address: u32, width: usize, access: crate::arm32::pmsa::Access) -> Result<(), String> {
+        if let Some((mpu, user, control)) = &self.arm_v7_thumb_mpu
+            && let Err(reason) = mpu.check(address, width, access, *user, *control)
+        {
+            self.arm_v7_thumb_fault = Some((address, access, reason));
+            return Err("ARMv7 Thumb memory access fault".into());
+        }
+        Ok(())
+    }
+
     pub fn thumb_fetch(&mut self, address: u32) -> Result<u32, String> {
+        self.check_arm_v7_thumb_mpu(address, 2, crate::arm32::pmsa::Access::Fetch)?;
         self.check_thumb_bus_context(address, 2)?;
         self.check_thumb_instruction_access(address, 2, false, true)?;
         let value = if let Some((hart, _)) = self.guest_access {
@@ -8672,6 +8685,7 @@ impl Bus {
     }
 
     pub fn thumb_read<const N: usize>(&mut self, address: u32) -> Result<u32, String> {
+        self.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Read)?;
         self.check_thumb_bus_context(address, N)?;
         self.check_thumb_instruction_access(address, N, false, false)?;
         if self.nvic_mapped
@@ -8708,6 +8722,7 @@ impl Bus {
         value: u32,
         uart: &mut impl Write,
     ) -> Result<(), String> {
+        self.check_arm_v7_thumb_mpu(address, width, crate::arm32::pmsa::Access::Write)?;
         self.check_thumb_bus_context(address, width)?;
         self.check_thumb_instruction_access(address, width, true, false)?;
         if address as usize & (width - 1) != 0

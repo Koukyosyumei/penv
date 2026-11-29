@@ -2531,6 +2531,7 @@ impl Thumb {
         {
             let mut word = [0; 4];
             word[..N].copy_from_slice(memory);
+            bus.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Read)?;
             return Ok(u32::from_le_bytes(word));
         }
         bus.thumb_read::<N>(address)
@@ -2547,8 +2548,10 @@ impl Thumb {
         if !address.is_multiple_of(width as u32)
             && let Some((slot, hypervisor)) = self.arm_unaligned_context
             && bus.arm_tcm_permits(slot, address, hypervisor)
-            && let Some(memory) = bus.cpu_memory64(slot, u64::from(address), width)
+            && bus.cpu_ram64(slot, u64::from(address), width).is_some()
         {
+            bus.check_arm_v7_thumb_mpu(address, width, crate::arm32::pmsa::Access::Write)?;
+            let memory = bus.cpu_memory64(slot, u64::from(address), width).expect("verified writable RAM");
             memory.copy_from_slice(&value.to_le_bytes()[..width]);
             bus.observe_memory_store(u64::from(address), width, u64::from(value));
             return Ok(());
