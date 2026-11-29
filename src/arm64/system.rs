@@ -101,6 +101,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("ID_AA64PFR2_EL1", 0xd538_0440),
     ("ID_AA64ZFR0_EL1", 0xd538_0480),
     ("ID_AA64SMFR0_EL1", 0xd538_04a0),
+    ("ID_AA64FPFR0_EL1", 0xd538_04e0),
     ("REVIDR_EL1", 0xd538_00c0),
     ("CPACR_EL1", 0xd538_1040),
     ("HSTR_EL2", 0xd53c_1160),
@@ -699,7 +700,10 @@ impl System {
             0xd538_0500 => return Some(read_only(6, value)),
             0xd538_0520 => return Some(read_only(0, value)),
             0xd538_0740 | 0xd538_0760 | 0xd538_0780 => return Some(read_only(0, value)),
-            0xd538_0420 | 0xd538_0440 | 0xd538_0480 | 0xd538_04a0 => return Some(read_only(0, value)),
+            // Unimplemented AArch64 feature slots are read as zero.
+            0xd538_0420..=0xd538_04e0 | 0xd538_0540..=0xd538_05e0
+            | 0xd538_0680..=0xd538_06e0 | 0xd538_07a0..=0xd538_07e0 =>
+                return Some(read_only(0, value)),
             0xd538_00c0 => return Some(read_only(0, value)),
             0xd538_f000 if cortex_a75_family => return Some(read_only(0, value)),
             0xd538_f100 if cortex_a75_family => (&mut self.implementation_control[1], u64::MAX),
