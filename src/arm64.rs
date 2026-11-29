@@ -2,6 +2,7 @@
 use crate::{bus::Bus, machine::Step};
 use std::io::Write;
 
+mod vector;
 mod fp;
 mod mmu;
 mod pmu;
@@ -596,6 +597,26 @@ impl Cpu {
                 };
                 self.write(rd, address, true, false);
             }
+            word if matches!(word & 0xbfe0_fc00, 0x0e00_3c00 | 0x0e00_2c00) => {
+                let wide = word & (1 << 30) != 0;
+                let signed = word & (1 << 12) == 0;
+                let encoded = (word >> 16) & 31;
+                let size = encoded.trailing_zeros();
+                if size > 3 || signed && (!wide && size > 1 || wide && size > 2)
+                    || !signed && wide != (size == 3)
+                {
+                    return Err(self.unsupported(word));
+                }
+                let bits = 8 << size;
+                let index = encoded >> (size + 1);
+                let value = (self.vector[rn as usize] >> (index * bits)) as u64;
+                let value = if signed {
+                    ((value << (64 - bits)) as i64 >> (64 - bits)) as u64
+                } else {
+                    value & (u64::MAX >> (64 - bits))
+                };
+                self.write(rd, value, wide, false);
+            }
             word if word & 0xbfe0_fc00 == 0x0e00_0c00 => {
                 let quad = word & (1 << 30) != 0;
                 let size = (word >> 16) & 31;
@@ -954,6 +975,14 @@ impl Cpu {
                 || word & 0x3b20_0c00 == 0x3820_0800 =>
             {
                 self.memory_single(bus, slot, word, output)?;
+            }
+            word if word & 0x1e00_0000 == 0x0e00_0000 => {
+                let Some(result) = vector::integer(
+                    word, self.vector[rn as usize], self.vector[rm as usize], self.vector[rd as usize],
+                ) else {
+                    return Err(self.unsupported(word));
+                };
+                self.vector[rd as usize] = result;
             }
             word if word & 0x5f00_0000 == 0x1e00_0000 && self.scalar_fp(word) => {}
             word => return Err(self.unsupported(word)),
