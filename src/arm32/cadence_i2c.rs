@@ -228,21 +228,25 @@ impl Device {
 
     fn finish(&mut self) {
         match self {
-            Self::Echo(device) => device.access = None,
+            Self::Echo(device) => device.finish(),
             Self::Temperature(device) => device.finish(),
         }
     }
 }
 
 #[derive(Default)]
-struct EchoDevice {
+pub(crate) struct EchoDevice {
     value: Vec<u8>,
     access: Option<bool>,
     read_index: usize,
 }
 
 impl EchoDevice {
-    fn read(&mut self) -> u8 {
+    pub(crate) fn finish(&mut self) {
+        self.access = None;
+    }
+
+    pub(crate) fn read(&mut self) -> u8 {
         if self.access != Some(true) {
             self.read_index = 0;
         }
@@ -252,7 +256,7 @@ impl EchoDevice {
         value
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         if self.access != Some(false) {
             self.value.clear();
         }

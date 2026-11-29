@@ -5787,7 +5787,8 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
         };
         return Ok(Action::SpiFlashOverlay(parent.into(), chip_select, model, size));
     }
-    if let [gpio, led] = entries.as_slice()
+    if let [first, second] = entries.as_slice()
+        && let (gpio, led) = if first.model.is_empty() { (first, second) } else { (second, first) }
         && gpio.model.is_empty() && led.model == "Miscellaneous.LED" && led.body.is_empty()
         && let Some((parent, _)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
         && gpio.name == parent && let [(_, wire)] = gpio.body.as_slice()

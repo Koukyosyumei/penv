@@ -103,7 +103,8 @@ pub(super) fn construct(
                     (entry, Nvic::new(priority, None), frequency),
                 );
             }
-            "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" | "UART.NXP_FLEXCOMM" => {}
+            "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" | "UART.NXP_FLEXCOMM"
+            | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" => {}
             "" if entry.name == "sysbus" => {}
             _ => {
                 return Err(entry.error("unsupported peripheral in multicore Cortex-M platform"));
@@ -354,6 +355,35 @@ pub(super) fn construct(
                 fifo,
                 presence,
             )?)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "I2C.S32K3XX_LowPowerInterIntegratedCircuit") {
+        let windows = registrations(entry)?.into_iter().map(|registration| {
+            let (base, context) = bus_point(entry, registration)?;
+            let slot = context.map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
+            Ok((u32::try_from(base).map_err(|_| entry.error("LPI2C address exceeds 32 bits"))?, slot))
+        }).collect::<Result<_, String>>()?;
+        let mut routes = Vec::new();
+        for (_, line) in &entry.body {
+            let wire = crate::repl_parser::irq_connection(line)?;
+            if !matches!(wire.sources.as_deref(), None | Some([crate::repl_parser::IrqEnd::Property("IRQ")])) {
+                return Err(entry.error("unknown LPI2C signal"));
+            }
+            for destination in wire.destinations {
+                let slot = machine.bus.scoped_nvic_slot(destination.name).ok_or_else(|| entry.error("unknown LPI2C NVIC"))?;
+                let [crate::repl_parser::IrqEnd::Number(irq)] = destination.groups.as_slice() else {
+                    return Err(entry.error("expected one LPI2C interrupt destination"));
+                };
+                let irq = u8::try_from(*irq).map_err(|_| entry.error("invalid LPI2C IRQ index"))?;
+                routes.push((slot, irq));
+            }
+        }
+        machine.bus.map_nxp_lpi2c(crate::nxp_lpi2c::Lpi2c::new(entry.name.clone(), windows, routes))?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Mocks.EchoI2CDevice") {
+        let (controller, address) = super::cadence_i2c_device_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        ).map_err(|error| entry.error(&error))?;
+        machine.bus.attach_cadence_i2c_echo(controller, address)?;
     }
     for entry in entries
         .iter()

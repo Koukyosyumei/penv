@@ -662,7 +662,7 @@ impl Thumb {
                 stacking_fault = true;
                 break;
             }
-            let Ok(word) = bus.memory(address, 4) else {
+            let Ok(word) = bus.cortex_m_stack_memory(address, 4) else {
                 stacking_fault = true;
                 break;
             };
@@ -832,7 +832,7 @@ impl Thumb {
             }
             let mut frame = [0; 8];
             for (index, word) in frame.iter_mut().enumerate() {
-                match bus.read_ram::<4>(stack.wrapping_add(index as u32 * 4)) {
+                match bus.read_cortex_m_stack_word(stack.wrapping_add(index as u32 * 4)) {
                     Ok(value) => *word = value,
                     Err(_) => {
                         let pc = self.unstack_fault(target, stack, &frame[..index], r, bus);
@@ -1713,7 +1713,7 @@ impl Thumb {
                 let register = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let value = bus
-                    .read_ram::<4>(address)
+                    .read_cortex_m_stack_word(address)
                     .map_err(|error| error.to_string())?;
                 if register == 15 {
                     target = Some(value);
@@ -1731,7 +1731,7 @@ impl Thumb {
             let new_sp = sp.wrapping_sub(bytes);
             bus.check_thumb_access(new_sp, bytes as usize, true, false)?;
             let stack = bus
-                .memory(new_sp, bytes as usize)
+                .cortex_m_stack_memory(new_sp, bytes as usize)
                 .map_err(|error| error.to_string())?;
             for word in stack.as_chunks_mut::<4>().0 {
                 let register = mask.trailing_zeros() as usize;

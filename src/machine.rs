@@ -1286,7 +1286,7 @@ impl Machine {
             } else {
                 ("thumbv6m-none-eabi", "")
             };
-            return Ok((None, triple, features.to_owned()));
+            return Ok((Some(hart.slot), triple, features.to_owned()));
         }
         if hart.csr.embedded_base {
             return Err("unsupported monitor assembler target".into());

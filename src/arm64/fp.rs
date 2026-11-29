@@ -43,6 +43,38 @@ impl Cpu {
             }
             _ => {}
         }
+        match word & 0x7fbf_fc00 {
+            0x1e22_0000 | 0x1e23_0000 => {
+                let wide = word >> 31 != 0;
+                let signed = word & (1 << 16) == 0;
+                let raw = self.read(source as u32, false);
+                self.vector[target] = match (double, wide, signed) {
+                    (true, true, true) => u128::from((raw as i64 as f64).to_bits()),
+                    (true, true, false) => u128::from((raw as f64).to_bits()),
+                    (true, false, true) => u128::from((raw as i32 as f64).to_bits()),
+                    (true, false, false) => u128::from((raw as u32 as f64).to_bits()),
+                    (false, true, true) => u128::from((raw as i64 as f32).to_bits()),
+                    (false, true, false) => u128::from((raw as f32).to_bits()),
+                    (false, false, true) => u128::from((raw as i32 as f32).to_bits()),
+                    (false, false, false) => u128::from((raw as u32 as f32).to_bits()),
+                };
+                return true;
+            }
+            0x1e38_0000 | 0x1e39_0000 => {
+                let wide = word >> 31 != 0;
+                let signed = word & (1 << 16) == 0;
+                let value = read(lhs);
+                let result = match (wide, signed) {
+                    (true, true) => value as i64 as u64,
+                    (true, false) => value as u64,
+                    (false, true) => u64::from(value as i32 as u32),
+                    (false, false) => u64::from(value as u32),
+                };
+                self.write(target as u32, result, wide, false);
+                return true;
+            }
+            _ => {}
+        }
         let sign = 1 << if double { 63 } else { 31 };
         let magnitude = sign - 1;
         match word & 0xff3f_fc00 {

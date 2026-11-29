@@ -748,6 +748,7 @@ pub struct Bus {
     pub nvic: Option<Nvic>,
     nvic_mapped: bool,
     scoped_nvics: BTreeMap<(usize, u32), (Nvic, SysTick, u32)>,
+    nxp_lpi2cs: Vec<crate::nxp_lpi2c::Lpi2c>,
     nxp_flexcomms: Vec<crate::nxp_flexcomm::Flexcomm>,
     active_scoped_nvic: Option<usize>,
     scoped_nvic_names: BTreeMap<usize, String>,
@@ -3859,6 +3860,9 @@ impl Bus {
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.nxp_lpi2cs.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_lpi2c::Lpi2c::SIZE)
+            }))
             || self.nxp_flexcomms.iter().any(|device| device.windows.iter().any(|&(base, _)| {
                 overlaps_range(start, end, base, crate::nxp_flexcomm::Flexcomm::SIZE)
             }))
@@ -5239,9 +5243,13 @@ impl Bus {
 
     pub(crate) fn attach_cadence_i2c_echo(&mut self, controller: &str, address: u16) -> Result<(), String> {
         let controller = controller.trim_start_matches("sysbus.");
-        self.cadence_i2cs.iter_mut().find(|device| device.name == controller)
-            .ok_or_else(|| format!("unknown Cadence I2C controller {controller:?}"))?
-            .attach_echo(address)
+        if let Some(device) = self.nxp_lpi2cs.iter_mut().find(|device| device.name == controller) {
+            device.attach_echo(address)
+        } else {
+            self.cadence_i2cs.iter_mut().find(|device| device.name == controller)
+                .ok_or_else(|| format!("unknown I2C controller {controller:?}"))?
+                .attach_echo(address)
+        }
     }
 
     pub(crate) fn attach_cadence_max30208(&mut self, controller: &str, address: u16, temperature: i32) -> Result<(), String> {
@@ -5741,6 +5749,22 @@ impl Bus {
     pub(crate) fn scoped_nvic_slot(&self, target: &str) -> Option<usize> {
         let bare = target.strip_prefix("sysbus.").unwrap_or(target);
         self.scoped_nvic_names.iter().find_map(|(&slot, name)| (bare == name).then_some(slot))
+    }
+
+    pub(crate) fn map_nxp_lpi2c(&mut self, device: crate::nxp_lpi2c::Lpi2c) -> Result<(), String> {
+        for &(base, slot) in &device.windows {
+            self.check_scoped_peripheral_range(base, crate::nxp_lpi2c::Lpi2c::SIZE, slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_lpi2cs.push(device);
+        Ok(())
+    }
+
+    fn refresh_nxp_lpi2c_irq(&mut self, index: usize) {
+        let level = self.nxp_lpi2cs[index].irq();
+        for route in 0..self.nxp_lpi2cs[index].routes.len() {
+            let (slot, irq) = self.nxp_lpi2cs[index].routes[route];
+            self.route_rzg_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, level);
+        }
     }
 
     pub(crate) fn map_nxp_flexcomm(&mut self, device: crate::nxp_flexcomm::Flexcomm) -> Result<(), String> {
@@ -10594,6 +10618,13 @@ impl Bus {
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
+        if let Some((index, offset)) = self.nxp_lpi2cs.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let value = self.nxp_lpi2cs[index].read(offset);
+            self.refresh_nxp_lpi2c_irq(index);
+            return Ok(value);
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.nxp_flexcomms.iter().enumerate().find_map(|(index, device)| {
                 device.offset(address, self.active_scoped_nvic).map(|offset| (index, offset))
@@ -11493,6 +11524,18 @@ impl Bus {
         })())
     }
 
+    pub(crate) fn cortex_m_stack_memory(&mut self, address: u32, width: usize) -> Result<&mut [u8], BusError> {
+        self.memory_for_store(address, width, self.active_scoped_nvic)
+    }
+
+    pub(crate) fn read_cortex_m_stack_word(&self, address: u32) -> Result<u32, BusError> {
+        if let Some(slot) = self.active_scoped_nvic {
+            self.read_cpu_ram::<4>(slot, address)
+        } else {
+            self.read_ram::<4>(address)
+        }
+    }
+
     pub fn write_cortex_m_exception_stack(
         &mut self,
         stack: u32,
@@ -11931,6 +11974,13 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.nxp_lpi2cs.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            self.nxp_lpi2cs[index].write(offset, value);
+            self.refresh_nxp_lpi2c_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

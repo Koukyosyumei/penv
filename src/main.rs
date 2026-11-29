@@ -105,6 +105,7 @@ mod nrf_repl;
 mod ns16550;
 mod nvic;
 mod nxp_flexcomm;
+mod nxp_lpi2c;
 mod platform;
 mod plic;
 mod pl011;
