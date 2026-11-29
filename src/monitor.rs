@@ -1034,6 +1034,7 @@ enum Action {
     ClicGpio(String, u32, bool),
     LogUart(String),
     GpioWire(String, u8, String, u8),
+    CadenceI2cEcho(String, u16),
     GpioOverlay(Vec<(String, u8, String, u8)>),
     RamOverlay(String, Option<String>, u64, u32),
     ExternalPmpOverlay(String, String, usize),
@@ -2269,6 +2270,8 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
+            Action::CadenceI2cEcho(controller, address) =>
+                machine.bus.attach_cadence_i2c_echo(controller, *address).map(|()| None),
             Action::GpioOverlay(links) => machine.bus.connect_stm32_gpios(
                 links.iter().map(|(from, output, to, input)| (from.as_str(), *output, to.as_str(), *input)),
             ).map(|()| None),
@@ -5532,6 +5535,12 @@ fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [entry] = entries.as_slice() && entry.model == "Mocks.EchoI2CDevice" {
+        let (controller, address) = crate::platform::cadence_i2c_echo_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        )?;
+        return Ok(Action::CadenceI2cEcho(controller.into(), address));
+    }
     if let [entry] = entries.as_slice()
         && entry.model == "Miscellaneous.RiscVExternalPMP"
     {

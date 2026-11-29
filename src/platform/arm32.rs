@@ -180,7 +180,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
-            "CPU.Cluster" => {}
+            "CPU.Cluster" | "Mocks.EchoI2CDevice" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -229,6 +229,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
@@ -241,6 +242,12 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             }
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Mocks.EchoI2CDevice") {
+        let (controller, address) = cadence_i2c_echo_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        ).map_err(|error| entry.error(&error))?;
+        machine.bus.attach_cadence_i2c_echo(controller, address)?;
     }
     if let Some((_, memory, _)) = tcm.first().or_else(|| r5_tcm.first()) {
         return Err(format!(
@@ -311,6 +318,42 @@ fn map_cadence_uart(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate
     bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
         name: entry.name.clone(), base: entry.address()?, gic_inputs: interrupts, registers,
     }).map_err(|error| entry.error(&error))
+}
+
+pub(crate) fn cadence_i2c_echo_registration(registration: &str, body_empty: bool) -> Result<(&str, u16), String> {
+    let fields: Vec<_> = registration.split_ascii_whitespace().collect();
+    if let [controller, address] = fields.as_slice() && body_empty {
+        let address = number(address)?;
+        if address <= 0x3ff {
+            return Ok((controller, address as u16));
+        }
+    }
+    Err("expected I2C echo device registered at a target address".into())
+}
+
+fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let (base, aperture) = super::sysbus_range(entry, 0x40)?;
+    let mut routes = Vec::new();
+    for (_, wire) in &entry.body {
+        let (source, targets) = wire.split_once("->").ok_or_else(|| entry.error("unsupported Cadence I2C property"))?;
+        if !matches!(source.trim(), "" | "IRQ") {
+            return Err(entry.error("unknown Cadence I2C output"));
+        }
+        for target in targets.split('|') {
+            let (name, pin) = target.trim().split_once('@')
+                .ok_or_else(|| entry.error("expected Cadence I2C interrupt pin"))?;
+            let slot = controllers.iter().position(|&controller| controller == Some(name.trim()))
+                .ok_or_else(|| entry.error("unknown Cadence I2C interrupt controller"))?;
+            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+            if pin >= 988 || routes.contains(&(slot, pin as usize)) {
+                return Err(entry.error("invalid Cadence I2C interrupt pin"));
+            }
+            routes.push((slot, pin as usize));
+        }
+    }
+    bus.map_cadence_i2c(crate::arm32::cadence_i2c::CadenceI2c::new(
+        entry.name.clone(), base, aperture, routes,
+    )).map_err(|error| entry.error(&error))
 }
 
 fn map_zynqmp_dma(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
@@ -743,7 +786,7 @@ fn map_memory(
                 .bus
                 .register_traceable_memory(&entry.name, &[address], length);
         }
-        machine.bus.map_ram_backing64(base, size, size)
+        machine.bus.map_arm_ram_backing64(base, size)
     } else {
         machine.bus.allocate_ram_backing(size)
     }

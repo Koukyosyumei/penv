@@ -518,6 +518,7 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
     zynqmp_dmas: Vec<crate::arm32::zynqmp_dma::ZynqmpDma>,
     arm_scus: Vec<crate::arm32::scu::SnoopControlUnit>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
@@ -1062,6 +1063,16 @@ impl Bus {
         self.check_ram_range(base, mapped)?;
         let index = self.regions.len();
         self.regions.push(Region::new(base, size, mapped)?);
+        Ok(index)
+    }
+
+    pub(crate) fn map_arm_ram_backing64(&mut self, base: u64, size: usize) -> Result<usize, String> {
+        let end = base.checked_add(size as u64).ok_or("RAM range overflow")?;
+        if size == 0 || self.unscoped_overlaps(base, end) {
+            return Err(format!("invalid or overlapping ARM RAM range at {base:#x}"));
+        }
+        let index = self.regions.len();
+        self.regions.push(Region::new(base, size, size)?);
         Ok(index)
     }
 
@@ -3664,6 +3675,7 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.cadence_i2cs.iter().any(|i2c| overlaps_range(start, end, i2c.base, i2c.aperture))
             || self.zynqmp_dmas.iter().any(|dma| overlaps_range(start, end, dma.base, dma.size()))
             || self.arm_scus.iter().any(|scu| {
                 overlaps_range(start, end, scu.base, crate::arm32::scu::SnoopControlUnit::SIZE)
@@ -3964,6 +3976,13 @@ impl Bus {
     }
 
     pub(crate) fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.unscoped_overlaps(start, end)
+            || self.aliases.iter().any(|alias| {
+                alias.harts != 0 && start < alias.base + alias.length as u64 && alias.base < end
+            })
+    }
+
+    fn unscoped_overlaps(&self, start: u64, end: u64) -> bool {
         self.peripheral_overlaps(start, end)
             || self.regions.iter().any(|region| {
                 let other = region.base;
@@ -3976,7 +3995,7 @@ impl Bus {
             || self
                 .aliases
                 .iter()
-                .any(|alias| start < alias.base + alias.length as u64 && alias.base < end)
+                .any(|alias| alias.harts == 0 && start < alias.base + alias.length as u64 && alias.base < end)
     }
 
     pub(crate) fn map_riscv_machine_timer(
@@ -4169,6 +4188,29 @@ impl Bus {
             let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
             Some((gic, cpu, kind, offset))
         })
+    }
+
+    pub(crate) fn map_cadence_i2c(&mut self, i2c: crate::arm32::cadence_i2c::CadenceI2c) -> Result<(), String> {
+        self.check_peripheral_range(i2c.base, i2c.aperture)?;
+        self.cadence_i2cs.push(i2c);
+        Ok(())
+    }
+
+    pub(crate) fn attach_cadence_i2c_echo(&mut self, controller: &str, address: u16) -> Result<(), String> {
+        let controller = controller.trim_start_matches("sysbus.");
+        self.cadence_i2cs.iter_mut().find(|device| device.name == controller)
+            .ok_or_else(|| format!("unknown Cadence I2C controller {controller:?}"))?
+            .attach_echo(address)
+    }
+
+    fn refresh_cadence_i2c_irq(&mut self, index: usize) {
+        let level = self.cadence_i2cs[index].irq();
+        for route in 0..self.cadence_i2cs[index].routes.len() {
+            let (slot, pin) = self.cadence_i2cs[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
     }
 
     pub(crate) fn map_zynqmp_dma(&mut self, dma: crate::arm32::zynqmp_dma::ZynqmpDma) -> Result<(), String> {
@@ -7759,7 +7801,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8932,6 +8974,15 @@ impl Bus {
                 return Ok(timer.read(offset));
             }
         }
+        if matches!(N, 2 | 4) && address.is_multiple_of(N as u32)
+            && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let value = self.cadence_i2cs[index].read(offset & !3);
+            self.refresh_cadence_i2c_irq(index);
+            let shift = (offset & 3) * 8;
+            return Ok((value >> shift) & (u32::MAX >> (32 - N * 8)));
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((dma, channel, offset)) = self.zynqmp_dmas.iter_mut()
                 .find_map(|dma| dma.offset(address).map(|(channel, offset)| (dma, channel, offset)))
@@ -9975,6 +10026,14 @@ impl Bus {
                 timer.write(offset, value);
                 return Ok(());
             }
+        }
+        if matches!(width, 2 | 4) && address.is_multiple_of(width as u32)
+            && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.cadence_i2cs[index].write(offset & !3, value << ((offset & 3) * 8));
+            self.refresh_cadence_i2c_irq(index);
+            return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
             && let Some((index, channel, offset)) = self.zynqmp_dmas.iter().enumerate()
