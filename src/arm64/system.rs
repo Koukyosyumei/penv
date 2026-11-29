@@ -11,6 +11,10 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("TPIDRRO_EL0", 0xd53b_d060),
     ("TPIDR_EL1", 0xd538_d080),
     ("DCZID_EL0", 0xd53b_00e0),
+    ("CTR_EL0", 0xd53b_0020),
+    ("CLIDR_EL1", 0xd539_0020),
+    ("CCSIDR_EL1", 0xd539_0000),
+    ("CSSELR_EL1", 0xd53a_0000),
     ("DAIF", 0xd53b_4220),
     ("NZCV", 0xd53b_4200),
     ("CurrentEL", 0xd538_4240),
@@ -69,6 +73,7 @@ pub(super) struct System {
     sp: [u64; 4],
     coprocessor_control: [u64; 3],
     thread_id: [u64; 3],
+    cache_selector: u64,
 }
 
 impl Default for System {
@@ -91,6 +96,7 @@ impl Default for System {
             sp: [0; 4],
             coprocessor_control: [0; 3],
             thread_id: [0; 3],
+            cache_selector: 0,
         }
     }
 }
@@ -263,6 +269,18 @@ impl System {
         let (register, mask) = match key {
             0xd538_0000 => return Some(read_only(self.midr, value)),
             0xd53b_00e0 => return Some(read_only(4, value)),
+            0xd53b_0020 => return Some(read_only(0x8444_8004, value)),
+            0xd539_0020 => return Some(read_only(0x0a20_0023, value)),
+            0xd539_0000 => {
+                return Some(read_only(
+                    [0x700f_e01a, 0x201f_e01a, 0x707f_e07a]
+                        .get(self.cache_selector as usize)
+                        .copied()
+                        .unwrap_or(0),
+                    value,
+                ));
+            }
+            0xd53a_0000 => (&mut self.cache_selector, 15),
             0xd538_00a0 => return Some(read_only(self.mpidr, value)),
             0xd538_0400 => {
                 let features =
