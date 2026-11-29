@@ -83,6 +83,7 @@ impl Cpu {
     }
 
     pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize) -> Result<Step, String> {
+        bus.refresh_arm_gic_inputs();
         let timer_now = self
             .timer
             .as_ref()

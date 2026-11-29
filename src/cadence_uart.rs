@@ -10,7 +10,7 @@ const IRQ_FLAGS: u32 = 0x1d3f;
 pub(crate) struct MappedCadenceUart {
     pub name: String,
     pub base: u32,
-    pub gic_input: Option<usize>,
+    pub gic_inputs: Vec<(usize, usize)>,
     pub registers: CadenceUart,
 }
 

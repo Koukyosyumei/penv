@@ -174,7 +174,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 map_memory(&mut machine, entry, &mut tcm, &mut r5_tcm)?;
                 mapped = true;
             }
-            "UART.PL011" | "UART.Cadence_UART" => {
+            "UART.PL011" => {
                 let target = entry.body.iter().find_map(|(_, line)| {
                     let (_, destination) = line.split_once("->")?;
                     destination.split_once('@').map(|(target, _)| target.trim())
@@ -182,17 +182,14 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 let uart_controller = target.and_then(|name| entries.iter().find(|entry| {
                     entry.name == name && entry.model == "IRQControllers.ARM_GenericInterruptController"
                 }));
-                if entry.model == "UART.PL011" {
-                    map_pl011(entry, uart_controller, &mut machine.bus)?;
-                } else {
-                    map_cadence_uart(entry, uart_controller, &mut machine.bus)?;
-                }
+                map_pl011(entry, uart_controller, &mut machine.bus)?;
                 if let Some(controller) = uart_controller {
                     let slot = cpu_controllers.iter().position(|&name| name == Some(controller.name.as_str()))
                         .ok_or_else(|| entry.error("UART interrupt controller has no CPU"))?;
                     machine.bus.assign_uart_gic(entry.address()?, slot);
                 }
             }
+            "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
@@ -228,20 +225,26 @@ fn split_init(entry: &Entry) -> (&[(usize, String)], &[(usize, String)]) {
         })
 }
 
-fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::bus::Bus) -> Result<(), String> {
+fn map_cadence_uart(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
     let mut clear_on_read = false;
     let mut capacity = 64;
     let mut overflow = false;
-    let mut interrupt = None;
+    let mut interrupts = Vec::new();
     for (_, line) in &entry.body {
         if let Some((source, destination)) = line.split_once("->") {
-            let (target, pin) = destination.trim().split_once('@')
-                .ok_or_else(|| entry.error("expected a Cadence UART interrupt destination"))?;
-            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
-            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target.trim())
-                || pin >= 988 || interrupt.replace(pin as usize).is_some()
-            {
-                return Err(entry.error("invalid Cadence UART GIC connection"));
+            if !matches!(source.trim(), "" | "IRQ") {
+                return Err(entry.error("invalid Cadence UART IRQ output"));
+            }
+            for destination in destination.split('|') {
+                let (target, pin) = destination.trim().split_once('@')
+                    .ok_or_else(|| entry.error("expected a Cadence UART interrupt destination"))?;
+                let pin = number(pin.trim()).map_err(|error| entry.error(&error))? as usize;
+                let cpu = controllers.iter().position(|&controller| controller == Some(target.trim()))
+                    .ok_or_else(|| entry.error("unknown Cadence UART interrupt controller"))?;
+                if pin >= 988 || interrupts.contains(&(cpu, pin)) {
+                    return Err(entry.error("invalid Cadence UART GIC connection"));
+                }
+                interrupts.push((cpu, pin));
             }
             continue;
         }
@@ -265,7 +268,7 @@ fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::
     let mut registers = crate::cadence_uart::CadenceUart::new(clear_on_read, capacity);
     registers.enable_rx_overflow = overflow;
     bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
-        name: entry.name.clone(), base: entry.address()?, gic_input: interrupt, registers,
+        name: entry.name.clone(), base: entry.address()?, gic_inputs: interrupts, registers,
     }).map_err(|error| entry.error(&error))
 }
 

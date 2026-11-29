@@ -4106,6 +4106,9 @@ impl Bus {
     }
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
+        if self.arm_private_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty() {
+            return;
+        }
         let now = if self.arm_private_timers.is_empty() { 0 } else {
             self.monitor_time_ns(self.uart_clock_step)
         };
@@ -4121,8 +4124,10 @@ impl Bus {
             let owns_uart = |base| self.arm_uart_gic_cpu.get(&base)
                 .map_or(index == 0, |slot| slots.contains(slot));
             for uart in &self.cadence_uarts {
-                if let Some(input) = uart.gic_input.filter(|_| owns_uart(uart.base)) {
-                    gic.set_shared(input, uart.registers.irq());
+                for &(cpu, input) in &uart.gic_inputs {
+                    if slots.contains(&cpu) {
+                        gic.set_shared(input, uart.registers.irq());
+                    }
                 }
             }
             for uart in &self.pl011_uarts {
