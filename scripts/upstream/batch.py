@@ -5,6 +5,7 @@ from functools import partial
 import os
 from pathlib import Path
 import re
+from subprocess import TimeoutExpired
 from threading import Thread
 import xml.etree.ElementTree as ET
 
@@ -91,10 +92,11 @@ def assess(test, endpoint):
 class SuiteListener:
     ROBOT_LISTENER_API_VERSION = 3
 
-    def __init__(self, endpoint, active, out, xml, case_timeouts):
+    def __init__(self, endpoint, active, out, xml, case_timeouts, gdb_suite=False):
         self.endpoint, self.active, self.out, self.xml = endpoint, active, out, xml
         self.results = {}
         self.case_timeouts = case_timeouts
+        self.gdb_suite = gdb_suite
         self.endpoint.states = {}
         self.blocked = {}
 
@@ -124,6 +126,31 @@ class SuiteListener:
         record["evidence"] = str(self.xml)
         self.results[data.name] = record
         write_case(case, dict(record, provisional=True), directory)
+        if self.gdb_suite:
+            self.reap_gdb()
+
+    @staticmethod
+    def reap_gdb():
+        from robot.libraries.BuiltIn import BuiltIn, RobotNotRunningError
+
+        try:
+            library = BuiltIn().get_library_instance("gdb_library")
+        except (RuntimeError, RobotNotRunningError):
+            return
+        process = getattr(library, "gdb_process", None)
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except TimeoutExpired:
+                process.kill()
+                process.wait()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        library.gdb_process = None
 
 
 class VirtualSleepListener:
@@ -198,7 +225,8 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
             xml = out / "robot.xml"
             endpoint = LiveEndpoint(renode, binary, out, assets, False)
             endpoint.rust_monitor = rust_monitor
-            listener = SuiteListener(endpoint, active, out, xml, case_timeouts)
+            listener = SuiteListener(endpoint, active, out, xml, case_timeouts,
+                                     path.startswith("tests/unit-tests/gdb/"))
             # This suite sleeps while a GPIO button is held. Advance its single
             # Cortex-M machine during the same keyword before releasing the button.
             virtual_sleep = (VirtualSleepListener(endpoint)
