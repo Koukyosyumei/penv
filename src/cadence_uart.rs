@@ -120,6 +120,13 @@ impl CadenceUart {
         self.sticky |= self.levels();
     }
 
+    pub(crate) fn clear_interrupt_status_on_read(&mut self, value: Option<bool>) -> bool {
+        if let Some(value) = value {
+            self.clear_on_read = value;
+        }
+        self.clear_on_read
+    }
+
     pub fn irq(&self) -> bool {
         self.mask & self.sticky != 0
     }

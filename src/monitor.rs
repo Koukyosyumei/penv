@@ -1181,6 +1181,7 @@ enum Action {
     I2cAccelerationRead(String, usize),
     I2cSampleRate(String, u32),
     UartWriteChar(String, u8),
+    UartClearInterruptStatusOnRead(String, Option<bool>),
     BusFaultingProperty(String, String, String),
     AllowPrivates(bool),
     MachineReset(Vec<ResetHook>),
@@ -2520,6 +2521,14 @@ fn run_commands<'a>(
             }
             Action::BusFaultingProperty(target, property, value) =>
                 machine.bus.set_bus_faulting_property(target, property, value).map(|()| None),
+            Action::UartClearInterruptStatusOnRead(target, value) => {
+                let enabled = machine.bus.cadence_uart_clear_on_read(target, *value)?;
+                if value.is_none() {
+                    write!(output.reply(), "{}\r\n", if enabled { "True" } else { "False" })
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            }
             Action::UartWriteChar(target, value) =>
                 machine.bus.write_uart_char(target, *value).map(|()| None),
             Action::I2cSampleRate(target, rate) => {
@@ -6193,7 +6202,7 @@ fn execute(
         ["sysbus", "LoadELF", value, options @ ..]
             if boot.started || boot.has_platform() && (options.iter().any(|option| option.starts_with("cpu="))
                 || boot.runtime.iter().any(|entry| matches!(entry.action,
-                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)))) =>
+                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)))) =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let (virtual_addresses, cpu) = monitor_elf_options(options, variables)?;
@@ -6634,6 +6643,10 @@ fn execute(
         }
         [target, property @ ("FaultOffset" | "FaultOnWrites"), value] => {
             Some(Action::BusFaultingProperty(resolve(target)?.into(), (*property).into(), resolve(value)?.into()))
+        }
+        [target, "ClearInterruptStatusOnRead", value @ ..] if value.len() <= 1 => {
+            let value = value.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?;
+            Some(Action::UartClearInterruptStatusOnRead(resolve(target)?.into(), value))
         }
         [target, "WriteChar", value] => {
             let value = u8::try_from(crate::parse_address(resolve(value)?)?)
@@ -7420,7 +7433,7 @@ fn execute(
                         | Action::WaitForBytes(..)
                         | Action::WaitForTester(..)
                         | Action::WaitForTesterLines(..)
-                        | Action::UartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
+                        | Action::UartWriteChar(..) | Action::UartClearInterruptStatusOnRead(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
                         | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::CameraImageSource(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)

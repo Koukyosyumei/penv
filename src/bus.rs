@@ -4030,6 +4030,13 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn cadence_uart_clear_on_read(&mut self, name: &str, value: Option<bool>) -> Result<bool, String> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        self.cadence_uarts.iter_mut().find(|uart| uart.name == name)
+            .map(|uart| uart.registers.clear_interrupt_status_on_read(value))
+            .ok_or_else(|| format!("unknown Cadence UART {name:?}"))
+    }
+
     pub(crate) fn map_arm_gic_for_cpus(
         &mut self, gic: crate::arm_gic::Gic, windows: Vec<crate::arm_gic::Window>, slots: Vec<usize>,
     ) -> Result<(), String> {
