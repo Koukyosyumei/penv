@@ -1139,3 +1139,7 @@ mod tests {
         );
     }
 }
+
+crate::snapshot::device_state!(Phy {
+    registers,
+});

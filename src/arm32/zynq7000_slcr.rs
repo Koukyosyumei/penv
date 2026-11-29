@@ -69,3 +69,7 @@ impl Slcr {
         }
     }
 }
+
+crate::snapshot::device_state!(Slcr {
+    base, cpus, write_protected, cpu_control,
+});

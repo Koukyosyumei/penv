@@ -242,3 +242,12 @@ impl NativePeripheral for CadenceUart {
         self.write_register(offset, value as u32);
     }
 }
+
+crate::snapshot::device_state!(MappedCadenceUart {
+    name, base, gic_inputs, registers,
+});
+
+crate::snapshot::device_state!(CadenceUart {
+    capacity, clear_on_read, enable_rx_overflow, control, mode, mask, sticky, rx_trigger,
+    tx_trigger, rx, tx, transmitted, transmit_delay_ns, tx_deadline_ns,
+});

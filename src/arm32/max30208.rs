@@ -131,3 +131,7 @@ impl Max30208 {
         }
     }
 }
+
+crate::snapshot::device_state!(Max30208 {
+    temperature_millidegrees, register, fifo, sample_tail, deadline_ns, registers,
+});

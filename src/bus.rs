@@ -5,6 +5,9 @@ pub use cpu_registration::CpuRegistrationPoint;
 mod children;
 pub use children::NULL_REGISTRATION_POINT;
 
+#[path = "bus_arm32_snapshot.rs"]
+mod arm32_snapshot;
+
 use std::{
     alloc::{Layout, alloc_zeroed},
     cell::RefCell,
@@ -232,6 +235,12 @@ struct UartTester {
     port: TesterPort,
     history: TesterHistory,
     timeout: u64,
+}
+
+struct VirtualConsole {
+    name: String,
+    input: std::collections::VecDeque<u8>,
+    echo: bool,
 }
 
 struct UartFileBackend {
@@ -587,7 +596,7 @@ pub struct Bus {
     rzg_gpios: Vec<crate::arm32::rzg_gpio::Gpio>,
     rzg_irq_controllers: Vec<crate::arm32::rzg_irq::Interrupts>,
     pub(crate) rzg_cpu_actions: std::collections::VecDeque<crate::arm32::rzg_cpg::CpuAction>,
-    virtual_consoles: Vec<(String, std::collections::VecDeque<u8>)>,
+    virtual_consoles: Vec<VirtualConsole>,
     rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -748,6 +757,10 @@ pub struct Bus {
     pub nvic: Option<Nvic>,
     nvic_mapped: bool,
     scoped_nvics: BTreeMap<(usize, u32), (Nvic, SysTick, u32)>,
+    nxp_clocks: Vec<crate::nxp_clock::ClockControl>,
+    nxp_syscons: Vec<crate::nxp_clock::SystemControl>,
+    nxp_mus: Vec<crate::nxp_mu::MessagingUnit>,
+    nxp_edmas: Vec<crate::nxp_edma::Edma>,
     nxp_os_timers: Vec<crate::nxp_os_timer::OsTimer>,
     nxp_lpi2cs: Vec<crate::nxp_lpi2c::Lpi2c>,
     nxp_flexcomms: Vec<crate::nxp_flexcomm::Flexcomm>,
@@ -1399,7 +1412,7 @@ impl Bus {
             .chain(self.rv64_devices.uarts.iter().map(|uart| uart.name()))
             .chain(self.cadence_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.rzg_scifas.iter().map(|uart| uart.name.as_str()))
-            .chain(self.virtual_consoles.iter().map(|(name, _)| name.as_str()))
+            .chain(self.virtual_consoles.iter().map(|console| console.name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
             .chain(self.samd5_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_icu.iter().map(|icu| icu.name.as_str()))
@@ -3861,6 +3874,18 @@ impl Bus {
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.nxp_clocks.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_clock::ClockControl::SIZE)
+            }))
+            || self.nxp_syscons.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_clock::SystemControl::SIZE)
+            }))
+            || self.nxp_mus.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, window.length)
+            }))
+            || self.nxp_edmas.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, window.length)
+            }))
             || self.nxp_os_timers.iter().any(|device| device.windows.iter().any(|&(base, _)| {
                 overlaps_range(start, end, base, crate::nxp_os_timer::OsTimer::SIZE)
             }))
@@ -5776,6 +5801,64 @@ impl Bus {
     pub(crate) fn scoped_nvic_slot(&self, target: &str) -> Option<usize> {
         let bare = target.strip_prefix("sysbus.").unwrap_or(target);
         self.scoped_nvic_names.iter().find_map(|(&slot, name)| (bare == name).then_some(slot))
+    }
+
+    pub(crate) fn map_nxp_clock(&mut self, device: crate::nxp_clock::ClockControl) -> Result<(), String> {
+        for &(base, slot) in &device.windows {
+            self.check_scoped_peripheral_range(base, crate::nxp_clock::ClockControl::SIZE, slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_clocks.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_nxp_syscon(&mut self, device: crate::nxp_clock::SystemControl) -> Result<(), String> {
+        for &(base, slot) in &device.windows {
+            self.check_scoped_peripheral_range(base, crate::nxp_clock::SystemControl::SIZE, slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_syscons.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_nxp_mu(&mut self, device: crate::nxp_mu::MessagingUnit) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, window.length, window.slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_mus.push(device);
+        Ok(())
+    }
+
+    fn refresh_nxp_mu_irq(&mut self, index: usize) {
+        for route in 0..self.nxp_mus[index].routes.len() {
+            let (side, slot, irq) = self.nxp_mus[index].routes[route];
+            let high = self.nxp_mus[index].irq(side);
+            self.route_level_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, high);
+        }
+    }
+
+    pub(crate) fn map_nxp_edma(&mut self, device: crate::nxp_edma::Edma) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, window.length, window.slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_edmas.push(device);
+        Ok(())
+    }
+
+    fn refresh_nxp_edma_irq(&mut self, device: &crate::nxp_edma::Edma) {
+        for &(channel, slot, irq) in &device.routes {
+            self.route_level_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, device.irq(channel));
+        }
+    }
+
+    pub(crate) fn nxp_dma_request(&mut self, mux: u32, source: u8, output: &mut impl Write) {
+        if !self.nxp_syscons.iter().any(|syscon| syscon.request_enabled(mux, source)) {
+            return;
+        }
+        let mut devices = std::mem::take(&mut self.nxp_edmas);
+        for device in devices.iter_mut().filter(|device| device.mux == Some(mux)) {
+            device.request(source, self, output);
+            self.refresh_nxp_edma_irq(device);
+        }
+        self.nxp_edmas = devices;
     }
 
     pub(crate) fn map_nxp_os_timer(&mut self, device: crate::nxp_os_timer::OsTimer) -> Result<(), String> {
@@ -8180,22 +8263,22 @@ impl Bus {
         if self.tester_port(name).is_ok() || name.is_empty() || name.contains('.') {
             return Err(format!("invalid or occupied virtual console name {name:?}"));
         }
-        self.virtual_consoles.push((name.to_owned(), Default::default()));
+        self.virtual_consoles.push(VirtualConsole { name: name.to_owned(), input: Default::default(), echo: true });
         Ok(())
     }
 
     pub(crate) fn virtual_console_index(&self, name: &str) -> Result<usize, String> {
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
-        self.virtual_consoles.iter().position(|(candidate, _)| candidate == name)
+        self.virtual_consoles.iter().position(|console| console.name == name)
             .ok_or_else(|| format!("unknown virtual console {name:?}"))
     }
 
     pub(crate) fn virtual_console_has_line(&self, index: usize) -> bool {
-        self.virtual_consoles[index].1.contains(&b'\r')
+        self.virtual_consoles[index].input.contains(&b'\r')
     }
 
     pub(crate) fn virtual_console_read(&mut self, index: usize, length: usize) -> Vec<u8> {
-        let input = &mut self.virtual_consoles[index].1;
+        let input = &mut self.virtual_consoles[index].input;
         input.drain(..input.len().min(length)).collect()
     }
 
@@ -8239,7 +8322,13 @@ impl Bus {
     fn write_uart_input(&mut self, name: &str, bytes: impl Iterator<Item = u8>, tester: bool) -> Result<(), String> {
         let port = self.tester_port(name)?;
         if let TesterPort::VirtualConsole(index) = port {
-            self.virtual_consoles[index].1.extend(bytes);
+            if self.virtual_consoles[index].echo {
+                let bytes = bytes.collect::<Vec<_>>();
+                self.virtual_consoles[index].input.extend(&bytes);
+                self.virtual_console_output(index, &bytes);
+            } else {
+                self.virtual_consoles[index].input.extend(bytes);
+            }
             return Ok(());
         }
         if port == TesterPort::LiteX {
@@ -9235,7 +9324,7 @@ impl Bus {
     }
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
-        self.supports_arm_snapshot_state() && self.arm_pl031.is_empty()
+        self.supports_arm32_device_snapshot()
             && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot)
     }
 
@@ -9258,6 +9347,9 @@ impl Bus {
         }
         for uart in &self.pl011_uarts {
             uart.save_snapshot(output)?;
+        }
+        if !extended {
+            self.save_arm32_device_snapshot(output)?;
         }
         self.save_sparse_memory(output)
     }
@@ -9285,8 +9377,9 @@ impl Bus {
         if uart_count != self.pl011_uarts.len() as u64 {
             return Err(invalid("snapshot PL011 count differs from the platform"));
         }
+        let device_state = !extended && version >= 21;
         let testers = (version >= 2)
-            .then(|| self.read_uart_testers_snapshot(input, uart_count))
+            .then(|| self.read_uart_testers_snapshot(input, if device_state { 256 } else { uart_count }))
             .transpose()?;
         let mut gic = self.arm_gic.as_ref().unwrap().clone();
         gic.load_snapshot(input, version)?;
@@ -9308,6 +9401,7 @@ impl Bus {
         for uart in &mut uarts {
             uart.load_snapshot(input)?;
         }
+        let devices = device_state.then(|| self.load_arm32_device_snapshot(input)).transpose()?;
         let contents = self.read_sparse_memory(input)?;
         for (region, contents) in self.regions.iter_mut().zip(contents) {
             region.bytes = contents;
@@ -9318,6 +9412,9 @@ impl Bus {
         if let Some((rtcs, epoch)) = rtc_state {
             self.arm_pl031 = rtcs;
             self.arm_rtc_epoch = epoch;
+        }
+        if let Some(devices) = devices {
+            self.restore_arm32_device_snapshot(devices);
         }
         self.arm_events = events;
         self.arm_gic = Some(gic);
@@ -10660,6 +10757,28 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
+        }
+        if let Some((device, offset)) = self.nxp_clocks.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && let Some((device, offset)) = self.nxp_syscons.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && let Some((index, (side, offset))) = self.nxp_mus.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|location| (index, location))
+        }) {
+            let value = self.nxp_mus[index].read(side, offset);
+            self.refresh_nxp_mu_irq(index);
+            return Ok(value);
+        }
+        if matches!(N, 2 | 4) && let Some((device, (channel, offset))) = self.nxp_edmas.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|location| (device, location))
+        }) {
+            return Ok(device.read(channel, offset, N));
         }
         if N == 4 && let Some((device, offset)) = self.nxp_os_timers.iter().find_map(|device| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
@@ -12024,6 +12143,35 @@ impl Bus {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
             return Ok(());
         }
+        if width == 4 && let Some((device, offset)) = self.nxp_clocks.iter_mut().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && let Some((device, offset)) = self.nxp_syscons.iter_mut().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && let Some((index, (side, offset))) = self.nxp_mus.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|location| (index, location))
+        }) {
+            self.nxp_mus[index].write(side, offset, value);
+            self.refresh_nxp_mu_irq(index);
+            return Ok(());
+        }
+        if matches!(width, 2 | 4) && let Some((index, location)) = self.nxp_edmas.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|location| (index, location))
+        }) {
+            let mut devices = std::mem::take(&mut self.nxp_edmas);
+            let device = &mut devices[index];
+            device.write(location, width, value, self, uart);
+            self.refresh_nxp_edma_irq(device);
+            self.nxp_edmas = devices;
+            return Ok(());
+        }
         if width == 4 && let Some((index, offset)) = self.nxp_os_timers.iter().enumerate().find_map(|(index, device)| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
@@ -13230,12 +13378,19 @@ impl Bus {
     }
 }
 
+impl Bus {
+    fn dma_ram(&self, address: u64, length: usize) -> Option<&[u8]> {
+        let (index, offset) = self.ram_location(address, length, self.guest_access.map(|(slot, _)| slot))?;
+        Some(&self.regions[index].bytes[offset..offset + length])
+    }
+}
+
 impl crate::dma_engine::DmaBus for Bus {
     type Error = BusError;
 
     fn mapping(&self, address: u64) -> crate::dma_engine::Mapping {
         use crate::dma_engine::Mapping;
-        if let Some((index, _)) = self.ram_location64(address, 1) {
+        if let Some((index, _)) = self.ram_location(address, 1, self.guest_access.map(|(slot, _)| slot)) {
             return if self.regions[index].array_memory {
                 Mapping::Peripheral
             } else {
@@ -13259,7 +13414,7 @@ impl crate::dma_engine::DmaBus for Bus {
         let count = width as usize;
         if address > u32::MAX.into() || width == QuadWord {
             let mut unit = [0; 8];
-            let memory = self.ram64(address, count)
+            let memory = self.dma_ram(address, count)
                 .ok_or(BusError::Unmapped(address as u32, count))?;
             unit[..count].copy_from_slice(memory);
             return Ok(u64::from_le_bytes(unit));
@@ -13283,7 +13438,7 @@ impl crate::dma_engine::DmaBus for Bus {
         }
         let count = width as usize;
         if address > u32::MAX.into() || count == 8 {
-            let memory = self.memory64(address, count)
+            let memory = self.ram_write64(address, count, self.guest_access.map(|(slot, _)| slot))
                 .ok_or(BusError::Unmapped(address as u32, count))?;
             memory.copy_from_slice(&value.to_le_bytes()[..count]);
             return Ok(());
@@ -13292,7 +13447,7 @@ impl crate::dma_engine::DmaBus for Bus {
     }
 
     fn read_block(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), BusError> {
-        if let Some(memory) = self.ram64(address, bytes.len()) {
+        if let Some(memory) = self.dma_ram(address, bytes.len()) {
             bytes.copy_from_slice(memory);
             return Ok(());
         }
@@ -13308,7 +13463,7 @@ impl crate::dma_engine::DmaBus for Bus {
     fn write_block(
         &mut self, address: u64, bytes: &[u8], mut output: &mut dyn Write,
     ) -> Result<(), BusError> {
-        if let Some(memory) = self.memory64(address, bytes.len()) {
+        if let Some(memory) = self.ram_write64(address, bytes.len(), self.guest_access.map(|(slot, _)| slot)) {
             memory.copy_from_slice(bytes);
             return Ok(());
         }
@@ -14630,3 +14785,7 @@ mod gpio_connector_tests {
         );
     }
 }
+
+crate::snapshot::device_state!(Reservation64 {
+    guest, backing, offset, width,
+});

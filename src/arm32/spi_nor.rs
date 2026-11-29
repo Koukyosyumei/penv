@@ -182,3 +182,8 @@ impl Flash {
         }
     }
 }
+
+crate::snapshot::device_state!(Flash {
+    data, size, id, sfdp, sector_size, opcode, address, position, address_width, use_four_bytes,
+    write_enabled, reset_enabled, extended_address, status,
+});

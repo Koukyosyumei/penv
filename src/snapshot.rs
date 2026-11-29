@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
 pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x08";
-pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x14";
+pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x15";
 pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
@@ -16,7 +16,7 @@ pub(crate) fn arm64_version(header: &[u8]) -> Option<u8> {
 }
 
 pub(crate) fn arm32_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=20, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
+    let &[version @ 1..=21, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
     Some(version)
 }
 
@@ -65,4 +65,207 @@ pub(crate) fn read_text(input: &mut impl Read) -> io::Result<String> {
     let mut data = vec![0; size as usize];
     input.read_exact(&mut data)?;
     String::from_utf8(data).map_err(io::Error::other)
+}
+
+pub(crate) trait DeviceState: Sized {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()>;
+    fn load_state(input: &mut impl Read) -> io::Result<Self>;
+}
+
+macro_rules! device_state {
+    ($type:ident { $($field:ident),+ $(,)? }) => {
+        impl $crate::snapshot::DeviceState for $type {
+            fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+                $( $crate::snapshot::DeviceState::save_state(&self.$field, output)?; )+
+                Ok(())
+            }
+
+            fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+                Ok(Self { $($field: $crate::snapshot::DeviceState::load_state(input)?),+ })
+            }
+        }
+    };
+}
+pub(crate) use device_state;
+
+macro_rules! scalar_state {
+    ($($type:ty),+) => {
+        $(impl DeviceState for $type {
+            fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+                output.write_all(&self.to_le_bytes())
+            }
+
+            fn load_state(input: &mut impl Read) -> io::Result<Self> {
+                let mut bytes = [0; std::mem::size_of::<Self>()];
+                input.read_exact(&mut bytes)?;
+                Ok(Self::from_le_bytes(bytes))
+            }
+        })+
+    };
+}
+scalar_state!(u8, u16, u32, u64, u128, i16, i32);
+
+impl DeviceState for bool {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        u8::from(*self).save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        read_bool(u64::from(u8::load_state(input)?))
+    }
+}
+
+impl DeviceState for usize {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        (*self as u64).save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Self::try_from(u64::load_state(input)?).map_err(io::Error::other)
+    }
+}
+
+impl DeviceState for String {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        write_text(output, self)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        read_text(input)
+    }
+}
+
+impl<T: DeviceState> DeviceState for Option<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.is_some().save_state(output)?;
+        if let Some(value) = self {
+            value.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        bool::load_state(input)?.then(|| T::load_state(input)).transpose()
+    }
+}
+
+impl<T: DeviceState> DeviceState for Box<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        (**self).save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        T::load_state(input).map(Box::new)
+    }
+}
+
+fn read_collection_len(input: &mut impl Read) -> io::Result<usize> {
+    let count = usize::load_state(input)?;
+    if count > 1_000_000 {
+        return Err(invalid("snapshot device collection exceeds size limit"));
+    }
+    Ok(count)
+}
+
+impl<T: DeviceState> DeviceState for Vec<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.len().save_state(output)?;
+        for value in self {
+            value.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        let count = read_collection_len(input)?;
+        let mut values = Self::new();
+        for _ in 0..count {
+            values.push(T::load_state(input)?);
+        }
+        Ok(values)
+    }
+}
+
+impl<T: DeviceState, const N: usize> DeviceState for [T; N] {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        for value in self {
+            value.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        let values = (0..N).map(|_| T::load_state(input)).collect::<io::Result<Vec<_>>>()?;
+        values.try_into().map_err(|_| invalid("invalid snapshot array length"))
+    }
+}
+
+impl<T: DeviceState> DeviceState for std::collections::VecDeque<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.len().save_state(output)?;
+        for value in self {
+            value.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Vec::load_state(input).map(Self::from)
+    }
+}
+
+impl<K: DeviceState + Ord, V: DeviceState> DeviceState for std::collections::BTreeMap<K, V> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.len().save_state(output)?;
+        for (key, value) in self {
+            key.save_state(output)?;
+            value.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        let count = read_collection_len(input)?;
+        let mut values = Self::new();
+        for _ in 0..count {
+            if values.insert(K::load_state(input)?, V::load_state(input)?).is_some() {
+                return Err(invalid("duplicate snapshot device map key"));
+            }
+        }
+        Ok(values)
+    }
+}
+
+impl<A: DeviceState, B: DeviceState> DeviceState for (A, B) {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.0.save_state(output)?;
+        self.1.save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Ok((A::load_state(input)?, B::load_state(input)?))
+    }
+}
+
+impl<A: DeviceState, B: DeviceState, C: DeviceState> DeviceState for (A, B, C) {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.0.save_state(output)?;
+        self.1.save_state(output)?;
+        self.2.save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Ok((A::load_state(input)?, B::load_state(input)?, C::load_state(input)?))
+    }
+}
+
+impl<T: DeviceState> DeviceState for std::ops::Range<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.start.save_state(output)?;
+        self.end.save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Ok(T::load_state(input)?..T::load_state(input)?)
+    }
 }

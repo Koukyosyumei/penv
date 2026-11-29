@@ -126,3 +126,7 @@ mod tests {
         assert_eq!(bounded.as_slice(), &[(0x4800_0400, 2)]);
     }
 }
+
+crate::snapshot::device_state!(GpioLed {
+    name, pin, parent, invert, state, transitions,
+});

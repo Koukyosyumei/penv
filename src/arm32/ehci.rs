@@ -152,3 +152,8 @@ impl Ehci {
         }
     }
 }
+
+crate::snapshot::device_state!(Ehci {
+    base, aperture, routes, capability_offset, capability_length, command, status, interrupt_mask,
+    frame_index, periodic_list, async_list, config, mode, ports,
+});

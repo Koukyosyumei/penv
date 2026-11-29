@@ -46,6 +46,8 @@ pub(crate) enum DebugStep {
 struct SecurityBank {
     msp: u32,
     psp: u32,
+    msplim: u32,
+    psplim: u32,
     thread_uses_psp: bool,
     thread_unprivileged: bool,
     interrupts_masked: bool,
@@ -108,6 +110,8 @@ pub struct Thumb {
     thread_unprivileged: bool,
     msp: u32,
     psp: u32,
+    msplim: u32,
+    psplim: u32,
 }
 
 const LOCKUP_PC: u32 = 0xefff_fffe;
@@ -169,7 +173,8 @@ impl Thumb {
             u64::from(self.event), self.system_pending, u64::from(self.invalid_thumb_state),
             u64::from(self.locked_up), u64::from(self.instruction_lockup), self.branch_exception as u64,
             u64::from(self.thread_uses_psp) | (u64::from(self.thread_unprivileged) << 1) | (u64::from(self.secure_fp_active) << 2),
-            u64::from(self.msp), u64::from(self.psp),
+            u64::from(self.msp) | (u64::from(self.msplim) << 32),
+            u64::from(self.psp) | (u64::from(self.psplim) << 32),
         ])?;
         write_words(output, &self.fp.map(u64::from))?;
         let (pending, active) = self.snapshot_exception_banks();
@@ -231,8 +236,10 @@ impl Thumb {
         self.thread_uses_psp = use_psp & 1 != 0;
         self.thread_unprivileged = use_psp & 2 != 0;
         self.secure_fp_active = use_psp & 4 != 0;
-        self.msp = word(msp)?;
-        self.psp = word(psp)?;
+        self.msp = msp as u32;
+        self.psp = psp as u32;
+        self.msplim = (msp >> 32) as u32;
+        self.psplim = (psp >> 32) as u32;
         for state in &mut self.fp {
             let [value] = read_words(input)?;
             *state = word(value)?;
@@ -303,6 +310,8 @@ impl Thumb {
             self.inactive_security_bank = SecurityBank {
                 msp,
                 psp,
+                msplim: self.msplim,
+                psplim: self.psplim,
                 thread_uses_psp: self.thread_uses_psp,
                 thread_unprivileged: self.thread_unprivileged,
                 interrupts_masked: self.interrupts_masked,
@@ -312,6 +321,8 @@ impl Thumb {
             self.secure = secure;
             self.msp = bank.msp;
             self.psp = bank.psp;
+            self.msplim = bank.msplim;
+            self.psplim = bank.psplim;
             self.thread_uses_psp = bank.thread_uses_psp;
             self.thread_unprivileged = bank.thread_unprivileged;
             self.interrupts_masked = bank.interrupts_masked;
@@ -573,6 +584,11 @@ impl Thumb {
                     self.psp
                 }
             }
+            10 | 11 if self.cortex_m33 || self.armv81m => {
+                if self.unprivileged() { 0 } else if register == 10 { self.msplim } else { self.psplim }
+            }
+            0x8a if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msplim,
+            0x8b if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psplim,
             16 => u32::from(self.interrupts_masked),
             17 if self.thumb2 => u32::from(self.basepri),
             19 if self.thumb2 => self.faultmask.into(),
@@ -591,6 +607,13 @@ impl Thumb {
             8 => r[13] = value & !3,
             9 if self.uses_psp() => r[13] = value & !3,
             9 => self.psp = value & !3,
+            10 | 11 if self.cortex_m33 || self.armv81m => {
+                if !self.unprivileged() {
+                    if register == 10 { self.msplim = value & !7; } else { self.psplim = value & !7; }
+                }
+            }
+            0x8a if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msplim = value & !7,
+            0x8b if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psplim = value & !7,
             16 => self.interrupts_masked = value & 1 != 0,
             17 if self.thumb2 => self.basepri = value as u8,
             18 if self.thumb2 => {

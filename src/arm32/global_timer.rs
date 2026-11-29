@@ -123,3 +123,11 @@ impl GlobalTimer {
         }
     }
 }
+
+crate::snapshot::device_state!(GlobalTimer {
+    base, routes, comparators, counter, control, frequency, last_ns, phase,
+});
+
+crate::snapshot::device_state!(Comparator {
+    control, value, increment, event,
+});

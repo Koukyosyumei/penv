@@ -137,3 +137,8 @@ impl Pmu {
         }
     }
 }
+
+crate::snapshot::device_state!(Pmu {
+    routes, control, enabled, overflow, interrupt, selected, user, divider_phase, cycles, events,
+    counters,
+});

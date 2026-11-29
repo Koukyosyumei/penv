@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 use super::{Cpu, Sleep};
-use crate::snapshot::{invalid, read_bool, read_words, write_words};
+use crate::snapshot::{DeviceState, invalid, read_bool, read_words, write_words};
 
 impl Cpu {
     pub(crate) fn save_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -51,6 +51,7 @@ impl Cpu {
         }
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size),
             u64::from(self.should_enter_debug_mode), u64::from(self.domain_access_control), u64::from(self.debug_os_lock), u64::from(self.a9_diagnostic)])?;
+        self.pmu.save_state(output)?;
         Ok(())
     }
 
@@ -152,6 +153,13 @@ impl Cpu {
             self.debug_os_lock = read_bool(lock)?;
         }
         [self.a9_diagnostic] = if version >= 20 { read_u32s(input)? } else { [0] };
+        if version >= 21 {
+            let pmu: Option<super::pmu::Pmu> = Option::load_state(input)?;
+            if pmu.as_ref().map(|pmu| &pmu.routes) != self.pmu.as_ref().map(|pmu| &pmu.routes) {
+                return Err(invalid("AArch32 PMU registration differs from the platform"));
+            }
+            self.pmu = pmu;
+        }
         Ok(())
     }
 }

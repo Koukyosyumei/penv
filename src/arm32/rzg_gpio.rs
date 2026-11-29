@@ -127,7 +127,7 @@ impl Gpio {
                     1 => pin.mode.into(),
                     2 => pin.function_enabled.into(),
                     3 => pin.function.into(),
-                    4 => u32::from(matches!(pin.mode, 1 | 3) && pin.input),
+                    4 => u32::from(pin.mode == 1 && pin.input || pin.mode == 3 && (pin.input || pin.output)),
                     _ => pin.irq.into(),
                 };
                 word | value << (local * bits)

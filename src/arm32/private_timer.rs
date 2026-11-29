@@ -130,3 +130,7 @@ mod tests {
         assert_eq!(timer.read(8, 12_000), 4);
     }
 }
+
+crate::snapshot::device_state!(PrivateTimer {
+    base, slot, interrupt, frequency, load, counter, control, pending, last_ns, fraction,
+});

@@ -330,3 +330,43 @@ mod tests {
         assert_eq!(gem.read(b + 0x1000, 4), None);
     }
 }
+
+crate::snapshot::device_state!(Queue {
+    base, current, status,
+});
+
+impl crate::snapshot::DeviceState for Gem {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.connected() {
+            return Err(crate::snapshot::invalid("cannot save an active Ethernet link"));
+        }
+        self.name.save_state(output)?;
+        self.windows.save_state(output)?;
+        self.phys.save_state(output)?;
+        [
+            self.control, self.configuration, self.dma_configuration, self.interrupt_mask,
+            self.interrupt_status, self.address_low, self.address_high, self.module_id,
+        ].save_state(output)?;
+        self.management_result.save_state(output)?;
+        self.gic_routes.save_state(output)?;
+        self.receive.save_state(output)?;
+        self.transmit.save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let name = String::load_state(input)?;
+        let windows = Vec::load_state(input)?;
+        let phys = <[Option<Phy>; 32]>::load_state(input)?;
+        let [control, configuration, dma_configuration, interrupt_mask, interrupt_status,
+            address_low, address_high, module_id] = <[u32; 8]>::load_state(input)?;
+        Ok(Self {
+            name, windows, phys, control, configuration, dma_configuration, interrupt_mask,
+            interrupt_status, address_low, address_high, module_id,
+            management_result: u16::load_state(input)?,
+            gic_routes: Vec::load_state(input)?,
+            receive: Queue::load_state(input)?,
+            transmit: Queue::load_state(input)?,
+            switch_port: None,
+        })
+    }
+}

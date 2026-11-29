@@ -104,7 +104,10 @@ pub(super) fn construct(
                 );
             }
             "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" | "UART.NXP_FLEXCOMM"
-            | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" | "Timers.NXP_OsTimer" => {}
+            | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" | "Timers.NXP_OsTimer"
+            | "DMA.NXP_eDMA" | "DMA.NXP_eDMA_Channels" | "DMA.IMXRT700_DmaMux"
+            | "Miscellaneous.IMXRT700_MessagingUnit" | "Miscellaneous.IMXRT700_ClockControl"
+            | "Miscellaneous.IMXRT700_SYSCON0" | "Miscellaneous.IMXRT700_SYSCON1" | "Timers.IMXRT700_OSC32KNP" => {}
             "" if entry.name == "sysbus" => {}
             _ => {
                 return Err(entry.error("unsupported peripheral in multicore Cortex-M platform"));
@@ -356,6 +359,43 @@ pub(super) fn construct(
                 presence,
             )?)?;
     }
+    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "Miscellaneous.IMXRT700_ClockControl"
+        | "Miscellaneous.IMXRT700_SYSCON0" | "Miscellaneous.IMXRT700_SYSCON1" | "Timers.IMXRT700_OSC32KNP"))
+    {
+        let windows = registrations(entry)?.into_iter().map(|registration| {
+            let (base, context) = bus_point(entry, registration)?;
+            let slot = context.map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
+            Ok((u32::try_from(base).map_err(|_| entry.error("clock control address exceeds 32 bits"))?, slot))
+        }).collect::<Result<_, String>>()?;
+        match entry.model.as_str() {
+            "Miscellaneous.IMXRT700_ClockControl" => {
+                let fields = keys(entry, &["instanceIndex"])?;
+                let instance = fields.first().map(|&(_, value)| number(value)).transpose()?
+                    .filter(|&instance| instance < 5).ok_or_else(|| entry.error("invalid clock control instance"))?;
+                machine.bus.map_nxp_clock(crate::nxp_clock::ClockControl::new(windows, instance as usize))?;
+            }
+            "Timers.IMXRT700_OSC32KNP" => {
+                keys(entry, &[])?;
+                machine.bus.map_nxp_clock(crate::nxp_clock::ClockControl::new(windows, 5))?;
+            }
+            model => {
+                let fields = keys(entry, &["dmaMux"])?;
+                if let Some(&(_, parent)) = fields.first()
+                    && !entries.iter().any(|candidate| candidate.name == parent && candidate.model == "DMA.IMXRT700_DmaMux")
+                {
+                    return Err(entry.error("unknown i.MX DMA mux"));
+                }
+                let instance = usize::from(model.ends_with('1'));
+                machine.bus.map_nxp_syscon(crate::nxp_clock::SystemControl::new(windows, instance))?;
+            }
+        }
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Miscellaneous.IMXRT700_MessagingUnit") {
+        map_messaging_unit(&mut machine, entry)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "DMA.NXP_eDMA") {
+        map_edma(&mut machine, entry, entries)?;
+    }
     for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Timers.NXP_OsTimer")) {
         let windows = registrations(entry)?.into_iter().map(|registration| {
             let (base, context) = bus_point(entry, registration)?;
@@ -401,4 +441,126 @@ pub(super) fn construct(
         super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?;
     }
     Ok(machine)
+}
+
+
+fn map_edma(machine: &mut Machine, entry: &Entry, entries: &[Entry]) -> Result<(), String> {
+    use crate::{nxp_edma::{Edma, Window}, repl_parser::{IrqEnd, irq_range}};
+    let (properties, connections): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
+    let fields = super::keys_in(entry, &properties, &["numberOfChannels"])?;
+    let count = fields.first().map(|&(_, value)| number(value)).transpose()?
+        .filter(|count| (1..=32).contains(count)).ok_or_else(|| entry.error("eDMA requires 1 to 32 channels"))? as usize;
+    let mut windows = Vec::new();
+    let mut mux = None;
+    let mut definitions = vec![false; count];
+    let window = |entry: &Entry, registration, length, first_channel| {
+        let (address, cpu) = bus_point(entry, registration)?;
+        let slot = cpu.map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
+        let base = u32::try_from(address).map_err(|_| entry.error("eDMA address exceeds 32 bits"))?;
+        Ok::<_, String>(Window { base, slot, length, first_channel })
+    };
+    for registration in registrations(entry)? {
+        if registration.starts_with("sysbus ") {
+            windows.push(window(entry, registration, 0x1000, None)?);
+        } else {
+            let (parent, number_text) = registration.split_once(' ').ok_or_else(|| entry.error("invalid DMA mux registration"))?;
+            if mux.is_some() || !entries.iter().any(|entry| entry.name == parent && entry.model == "DMA.IMXRT700_DmaMux") {
+                return Err(entry.error("unknown or repeated DMA mux"));
+            }
+            mux = Some(number(number_text.trim())?);
+        }
+    }
+    for channels in entries.iter().filter(|candidate| candidate.model == "DMA.NXP_eDMA_Channels") {
+        let fields = keys(channels, &["dma", "count", "firstChannel", "channelSize", "hasMuxingRegisters", "defaultMasterId"])?;
+        let field = |name| fields.iter().find(|(key, _)| *key == name).map(|&(_, value)| value);
+        if field("dma") != Some(&entry.name) {
+            continue;
+        }
+        let size = field("channelSize").map(number).transpose()?.unwrap_or(0x1000);
+        let first = field("firstChannel").map(number).transpose()?.unwrap_or(0) as usize;
+        let length = field("count").map(number).transpose()?.unwrap_or(0) as usize;
+        if size != 0x1000 || length == 0 || first.checked_add(length).is_none_or(|end| end > count)
+            || definitions[first..first + length].iter().any(|registered| *registered)
+        {
+            return Err(channels.error("invalid or overlapping eDMA channel registrations"));
+        }
+        definitions[first..first + length].fill(true);
+        for registration in registrations(channels)? {
+            windows.push(window(channels, registration, size * length as u32, Some(first))?);
+        }
+    }
+    if definitions.contains(&false) {
+        return Err(entry.error("eDMA has unregistered channels"));
+    }
+    let expand = |groups: &[IrqEnd<'_>]| -> Result<Vec<usize>, String> {
+        let mut lines = Vec::new();
+        for group in groups {
+            match *group {
+                IrqEnd::Number(line) => lines.push(line as usize),
+                IrqEnd::Range(first, last) => lines.extend(irq_range(first, last).map(|line| line as usize)),
+                _ => return Err(entry.error("expected a numbered eDMA interrupt")),
+            }
+        }
+        Ok(lines)
+    };
+    let mut routes = Vec::new();
+    for (_, line) in &connections {
+        let wire = crate::repl_parser::irq_connection(line)?;
+        let sources = expand(wire.sources.as_deref().unwrap_or_default())?;
+        for destination in wire.destinations {
+            let lines = expand(&destination.groups)?;
+            let slot = machine.bus.scoped_nvic_slot(destination.name).ok_or_else(|| entry.error("unknown eDMA NVIC"))?;
+            if destination.local.is_some() || lines.len() != sources.len()
+                || sources.iter().any(|&channel| channel >= count)
+                || lines.iter().any(|&line| line >= crate::nvic::IRQ_LINES)
+            {
+                return Err(entry.error("invalid DMA interrupt routing"));
+            }
+            routes.extend(sources.iter().copied().zip(lines).map(|(channel, line)| (channel, slot, line as u8)));
+        }
+    }
+    machine.bus.map_nxp_edma(Edma::new(windows, routes, mux, count))
+}
+
+
+fn map_messaging_unit(machine: &mut Machine, entry: &Entry) -> Result<(), String> {
+    use crate::{nxp_mu::{MessagingUnit, Window}, repl_parser::{IrqEnd, irq_connection}};
+    let mut windows = Vec::new();
+    for registration in registrations(entry)? {
+        let fields = registration.strip_prefix("sysbus new Bus.BusMultiRegistration")
+            .and_then(|body| body.trim().strip_prefix('{')).and_then(|body| body.strip_suffix('}'))
+            .ok_or_else(|| entry.error("messaging unit requires a bus region"))?;
+        let parsed = object_fields(fields).map_err(|error| entry.error(error))?;
+        let property = |name| parsed.iter().find_map(|&(key, value)| (key == name).then_some(value));
+        let base = property("address").map(number).transpose()?.ok_or_else(|| entry.error("missing messaging unit address"))?;
+        let length = property("size").map(number).transpose()?.ok_or_else(|| entry.error("missing messaging unit size"))?;
+        let slot = property("cpu").map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
+        let side = match property("region") {
+            Some("\"aInstance\"") => 0,
+            Some("\"bInstance\"") => 1,
+            _ => return Err(entry.error("unknown messaging unit region")),
+        };
+        windows.push(Window { base, length, slot, side });
+    }
+    let mut routes = Vec::new();
+    for (_, line) in &entry.body {
+        let wire = irq_connection(line)?;
+        let side = match wire.sources.as_deref() {
+            Some([IrqEnd::Property("AInstanceIRQ")]) => 0,
+            Some([IrqEnd::Property("BInstanceIRQ")]) => 1,
+            _ => return Err(entry.error("unknown messaging unit IRQ source")),
+        };
+        for destination in wire.destinations {
+            let slot = machine.bus.scoped_nvic_slot(destination.name)
+                .ok_or_else(|| entry.error("unknown messaging unit NVIC"))?;
+            let [IrqEnd::Number(irq)] = destination.groups.as_slice() else {
+                return Err(entry.error("expected one messaging unit IRQ destination"));
+            };
+            if destination.local.is_some() || *irq as usize >= crate::nvic::IRQ_LINES {
+                return Err(entry.error("invalid messaging unit IRQ destination"));
+            }
+            routes.push((side, slot, *irq as u8));
+        }
+    }
+    machine.bus.map_nxp_mu(MessagingUnit::new(windows, routes))
 }

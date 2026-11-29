@@ -67,3 +67,7 @@ mod tests {
         assert_eq!(scu.read(0x50), 0xe);
     }
 }
+
+crate::snapshot::device_state!(SnoopControlUnit {
+    base, cpus, smp_mask, control, unlocked,
+});

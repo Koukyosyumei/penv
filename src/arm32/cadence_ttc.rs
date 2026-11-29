@@ -174,3 +174,11 @@ impl Channel {
         };
     }
 }
+
+crate::snapshot::device_state!(CadenceTtc {
+    name, base, routes, frequency, last_ns, channels,
+});
+
+crate::snapshot::device_state!(Channel {
+    clocks, clock_control, control, count, interval, matches, status, enable,
+});

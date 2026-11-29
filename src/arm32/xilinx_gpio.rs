@@ -197,3 +197,12 @@ impl XilinxGpio {
             .any(|bank| bank.pending & !bank.interrupt_mask != 0)
     }
 }
+
+crate::snapshot::device_state!(XilinxGpio {
+    name, base, routes, banks,
+});
+
+crate::snapshot::device_state!(Bank {
+    pins, mio, reserved_inputs, input, output, readback, direction, enables, interrupt_mask,
+    pending, edge, polarity, both_edges,
+});

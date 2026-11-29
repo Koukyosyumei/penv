@@ -74,3 +74,7 @@ impl Xadc {
         }
     }
 }
+
+crate::snapshot::device_state!(Xadc {
+    base, routes, configuration, status, interrupt_mask, misc, control, words,
+});

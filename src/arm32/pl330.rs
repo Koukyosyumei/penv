@@ -356,3 +356,15 @@ impl Pl330 {
         Ok(None)
     }
 }
+
+crate::snapshot::device_state!(Pl330 {
+    base, routes, config, channels, enabled, events, pending, debug, manager_fault,
+});
+
+crate::snapshot::device_state!(Channel {
+    pc, source, destination, control, loops, fifo, state, waiting_for, fault,
+});
+
+crate::snapshot::device_state!(Config {
+    events, peripherals, revision, cache, dma,
+});

@@ -2795,9 +2795,8 @@ impl Machine {
     }
 
     pub(crate) fn arm32_snapshot_platform(&self) -> Result<&std::path::Path, String> {
-        if self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.is_v8r())
+        if self.primary.arm32.is_none()
             || !self.secondary.is_empty() || !self.bus.supports_arm_snapshot()
-            || self.primary.arm32.as_ref().is_some_and(|cpu| cpu.pmu.is_some())
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()

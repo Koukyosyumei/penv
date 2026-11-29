@@ -90,3 +90,7 @@ impl Watchdog {
         }
     }
 }
+
+crate::snapshot::device_state!(Watchdog {
+    base, routes, frequency, mode, control, remaining, prescaler, enabled, last_ns, phase,
+});

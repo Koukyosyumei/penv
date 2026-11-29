@@ -1152,6 +1152,12 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
         positional = ("testerId", "waitForEcho")
         if self.rust_monitor:
             positional += ("pauseEmulation",)
+        key, separator, value = str(content).partition("=")
+        if separator and key in positional:
+            args = (str(content), *args)
+            content = ""
+        elif separator and key == "content":
+            content = value
         options = self.log_options(args, set(positional), positional)
         if self.rust_monitor:
             echo = self.log_bool(options["waitForEcho"]) if "waitForEcho" in options else None

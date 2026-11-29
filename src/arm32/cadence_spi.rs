@@ -184,3 +184,8 @@ impl CadenceSpi {
         }
     }
 }
+
+crate::snapshot::device_state!(CadenceSpi {
+    name, base, routes, config, enabled, interrupt_mask, pending, tx_capacity, rx_capacity,
+    tx_threshold, rx_threshold, tx, rx, selected, devices,
+});

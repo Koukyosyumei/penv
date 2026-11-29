@@ -293,3 +293,35 @@ mod tests {
         assert!(i2c.irq());
     }
 }
+
+crate::snapshot::device_state!(CadenceI2c {
+    name, base, aperture, routes, devices, now, control, address, direction, size, interrupts,
+    mask, rx, tx,
+});
+
+crate::snapshot::device_state!(EchoDevice {
+    value, access, read_index,
+});
+
+impl crate::snapshot::DeviceState for Device {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Echo(device) => {
+                0u8.save_state(output)?;
+                device.save_state(output)
+            }
+            Self::Temperature(device) => {
+                1u8.save_state(output)?;
+                device.save_state(output)
+            }
+        }
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => EchoDevice::load_state(input).map(Self::Echo),
+            1 => Max30208::load_state(input).map(Self::Temperature),
+            _ => Err(crate::snapshot::invalid("invalid snapshot I2C device")),
+        }
+    }
+}

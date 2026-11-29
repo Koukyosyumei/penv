@@ -96,3 +96,8 @@ impl Qspi {
         self.irq = self.mask & (level | transmitted) != 0;
     }
 }
+
+crate::snapshot::device_state!(Qspi {
+    base, aperture, routes, config, status, mask, tx, tx_count, rx, rx_count, rx_threshold,
+    transmitted, irq,
+});
