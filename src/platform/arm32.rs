@@ -16,6 +16,26 @@ fn is_cpu(entry: &Entry) -> bool {
     )
 }
 
+fn cluster_path(entries: &[Entry], entry: &Entry) -> Result<Option<String>, String> {
+    let mut parent = entry.registration.as_deref();
+    let mut ancestors = Vec::new();
+    while let Some(name) = parent {
+        if name == "sysbus" {
+            ancestors.reverse();
+            return Ok((!ancestors.is_empty()).then(|| ancestors.join(".")));
+        }
+        if ancestors.contains(&name) {
+            return Err(entry.error("cycle in CPU cluster registrations"));
+        }
+        let cluster = entries.iter()
+            .find(|cluster| cluster.name == name && cluster.model == "CPU.Cluster")
+            .ok_or_else(|| entry.error("CPU or cluster parent must be sysbus or a CPU.Cluster"))?;
+        ancestors.push(name);
+        parent = cluster.registration.as_deref();
+    }
+    Err(entry.error("CPU or cluster must be registered"))
+}
+
 pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine, String> {
     let mut machine = Machine::without_default_ram();
     let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry)).collect();
@@ -29,9 +49,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     let mut affinities = Vec::new();
     let mut tcm = Vec::new();
     for (hart, entry) in cpus.iter().enumerate() {
-        if entry.registration.as_deref() != Some("sysbus") {
-            return Err(entry.error("ARMv7 CPU must be registered on sysbus"));
-        }
+        let cluster = cluster_path(entries, entry)?;
         let (properties, init) = split_init(entry);
         let fields = keys_in(
             entry,
@@ -93,6 +111,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         }
         let cpu = machine.hart_mut(hart);
         cpu.name = Some(entry.name.clone());
+        cpu.monitor_cluster = cluster;
         cpu.configure_reset_vector(0);
         cpu.initialize_reset_pc();
         cpu.arm32 = Some(Box::new(processor));
@@ -122,6 +141,11 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" => {}
+            "CPU.Cluster" => {
+                let parent = cluster_path(entries, entry)?;
+                let path = parent.map_or_else(|| entry.name.clone(), |parent| format!("{parent}.{}", entry.name));
+                machine.monitor_cpu_clusters.push(path);
+            }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
                 map_memory(&mut machine, entry, &mut tcm)?;
                 mapped = true;

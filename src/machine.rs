@@ -132,6 +132,7 @@ pub struct Machine {
     egis_reset_cpu: Option<Box<Hart>>,
     egis_reset_entry: Option<u32>,
     pub(crate) monitor_single_step_blocking: bool,
+    pub(crate) monitor_cpu_clusters: Vec<String>,
     pub bus: Bus,
     pub primary: Hart,
     pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
@@ -200,6 +201,7 @@ enum Input {
 #[derive(Clone)]
 pub struct Hart {
     pub name: Option<String>,
+    pub(crate) monitor_cluster: Option<String>,
     slot: usize,
     csr: Csr,
     translations: TranslationCache,
@@ -401,6 +403,7 @@ impl Machine {
             function_symbols: None,
             primary: Hart {
                 name: None,
+                monitor_cluster: None,
                 slot: 0,
                 csr: Csr::default(),
                 translations: TranslationCache::default(),
@@ -454,6 +457,7 @@ impl Machine {
             egis_reset_cpu: None,
             egis_reset_entry: None,
             monitor_single_step_blocking: true,
+            monitor_cpu_clusters: Vec::new(),
             boot_memory_cleared: false,
             monitor_firmware: None,
             monitor_platform_root: None,
@@ -1386,10 +1390,30 @@ impl Machine {
         if self.cpu_less {
             return Err("the platform has no CPU".into());
         }
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let qualified = name.rsplit_once('.');
         std::iter::once(&mut self.primary)
             .chain(&mut self.secondary)
-            .find(|hart| hart.name.as_deref() == Some(name))
+            .find(|hart| match qualified {
+                Some((cluster, child)) => hart.monitor_cluster.as_deref() == Some(cluster)
+                    && hart.name.as_deref() == Some(child),
+                None => hart.name.as_deref() == Some(name),
+            })
             .ok_or_else(|| format!("unknown CPU {name:?}"))
+    }
+
+    pub(crate) fn monitor_cluster_members(&self, name: &str) -> Result<Vec<String>, String> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let cluster = self.monitor_cpu_clusters.iter().find(|cluster| *cluster == name)
+            .or_else(|| self.monitor_cpu_clusters.iter().find(|cluster| cluster.rsplit('.').next() == Some(name)))
+            .ok_or_else(|| format!("unknown CPU cluster {name:?}"))?;
+        let members = std::iter::once(&self.primary).chain(&self.secondary)
+            .filter(|hart| hart.monitor_cluster.as_deref().is_some_and(|parent| {
+                parent == cluster || parent.strip_prefix(cluster).is_some_and(|rest| rest.starts_with('.'))
+            }))
+            .filter_map(|hart| hart.name.clone())
+            .collect();
+        Ok(members)
     }
 
     pub fn set_named_vector_table(&mut self, name: &str, address: u32) -> Result<(), String> {

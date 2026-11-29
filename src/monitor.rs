@@ -1120,6 +1120,7 @@ enum Action {
     CpuWait(String, Option<bool>),
     CpuPaused(String, Option<bool>),
     CpuHalted(String, Option<bool>),
+    ClusterHalted(String, bool),
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
     CpuRegister(String, String, Option<u64>),
@@ -2106,6 +2107,12 @@ fn run_commands<'a>(
                     }
                     Ok(None)
                 })
+            }
+            Action::ClusterHalted(cluster, halted) => {
+                for cpu in machine.monitor_cluster_members(cluster)? {
+                    machine.named_hart(&cpu)?.monitor_halted = *halted;
+                }
+                Ok(None)
             }
             Action::CpuPaused(cpu, requested) | Action::CpuHalted(cpu, requested) => {
                 machine.named_hart(cpu).and_then(|hart| {
@@ -5598,7 +5605,11 @@ fn execute(
     }
     match words {
         [] => return Ok(()),
-        ["using", "sysbus"] => return Ok(()),
+        ["using", prefix] if *prefix == "-" || *prefix == "sysbus"
+            || prefix.strip_prefix("sysbus.").is_some_and(|path| {
+                path.trim_end_matches('.').split('.').all(|part| !part.is_empty()
+                    && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            }) => return Ok(()),
         ["Clear"] if !*machine && !boot.has_platform() => return Ok(()),
         ["mach" | "machine", "set", selector] if !boot.session.machine_cleared && !boot.multiple_machines => {
             return validate_machine_selection(selector, variables, boot.session.machine.as_deref(), *machine);
@@ -7120,6 +7131,9 @@ fn execute(
             };
             Some(Action::ExecutionMode(cpu.trim_start_matches("sysbus.").into(), single_step))
         }
+        [cluster, "ForEach", "IsHalted", value] => Some(Action::ClusterHalted(
+            resolve(cluster)?.to_owned(), parse_tester_bool(resolve(value)?)?,
+        )),
         [target, "IsHalted", value @ ..] if value.len() <= 1 => {
             let cpu = resolve(target)?;
             let requested = value
@@ -7296,7 +7310,7 @@ fn execute(
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
-                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::CpuPaused(..) | Action::CpuWait(..)
+                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::CpuPaused(..) | Action::CpuWait(..)
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
@@ -7356,7 +7370,7 @@ fn execute(
         words,
         ["sysbus", "LoadBinary" | "LoadFdt", _, _] | ["sysbus", "LoadSymbolsFrom", _]
     ) && boot.runtime.iter().all(|entry| matches!(
-        entry.action, Action::CpuHalted(_, Some(_)) | Action::CpuPaused(_, Some(_))
+        entry.action, Action::CpuHalted(_, Some(_)) | Action::ClusterHalted(..) | Action::CpuPaused(_, Some(_))
             | Action::SetAdvanceImmediately { .. }
     ) || is_console_action(&entry.action) || is_log_capture_setup(&entry.action));
     if boot.started || !static_image_after_cpu_state
