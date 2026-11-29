@@ -508,6 +508,7 @@ pub struct Bus {
     pydevs: Vec<crate::pydev::Peripheral>,
     pub(crate) gdb_watchpoints: Vec<crate::gdb_remote::Watchpoint>,
     pub(crate) gdb_watch_hit: Option<(u64, u8)>,
+    pub(crate) gdb_watch_restart: Option<(usize, u64, u64, u8)>,
     pub(crate) memory_watch: Option<crate::memory_watch::MemoryWatch>,
     thumb_read_watchpoints: BTreeSet<(u32, usize)>,
     pub thumb_read_watchpoint_hit: bool,
@@ -8875,6 +8876,21 @@ impl Bus {
         }
         self.rv64_tohost = Some(address);
         Ok(())
+    }
+
+    pub(crate) fn stop_before_gdb_access(
+        &mut self, slot: usize, pc: u64, address: u64, width: usize, write: bool,
+    ) -> bool {
+        let Some(point) = self.gdb_watchpoints.iter()
+            .find(|point| point.matches(address, width, write)) else { return false };
+        let previous = self.gdb_watch_restart.take();
+        let restart = (slot, pc, point.address, point.kind);
+        if previous == Some(restart) {
+            return false;
+        }
+        self.gdb_watch_restart = Some(restart);
+        self.gdb_watch_hit = Some((point.address, point.kind));
+        true
     }
 
     pub(crate) fn observe_gdb_access(&mut self, address: u64, width: usize, write: bool) {

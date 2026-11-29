@@ -25,6 +25,15 @@ impl Rv32Vector {
         })
     }
 
+    pub(crate) fn register_bytes(&self) -> usize {
+        self.registers.len() / 32
+    }
+
+    pub(crate) fn debug_register(&mut self, index: usize) -> Option<&mut [u8]> {
+        let width = self.register_bytes();
+        self.registers.chunks_exact_mut(width).nth(index)
+    }
+
     pub(crate) fn set_length(&mut self, bits: u64) -> Result<(), &'static str> {
         if u64::from(self.csrs.read(0xc22).unwrap()) * 8 == bits {
             return Ok(());

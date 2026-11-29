@@ -391,6 +391,7 @@ pub(crate) fn configure_rv32_cpu(
         hart.enable_supervisor_mode();
     }
     if entry.model == "CPU.RiscV32" {
+        hart.configure_renode_non_leaf_ptes();
         hart.enable_address_triggers();
         let reset = if entry.body.iter().any(|(_, line)| line == "reset:") {
             0x7000_0000

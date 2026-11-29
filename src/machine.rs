@@ -2054,6 +2054,24 @@ impl Machine {
         Ok(result)
     }
 
+    pub(crate) fn gdb_rv32_vector_width(&mut self, slot: usize) -> Option<usize> {
+        self.hart_mut(slot).csr.vector_bootstrap.as_ref().map(crate::rv32_vector::Rv32Vector::register_bytes)
+    }
+
+    pub(crate) fn gdb_rv32_vector(
+        &mut self, slot: usize, index: usize, value: Option<&[u8]>,
+    ) -> Result<&[u8], ()> {
+        let register = self.hart_mut(slot).csr.vector_bootstrap.as_mut().ok_or(())?
+            .debug_register(index).ok_or(())?;
+        if let Some(value) = value {
+            if value.len() != register.len() {
+                return Err(());
+            }
+            register.copy_from_slice(value);
+        }
+        Ok(register)
+    }
+
     pub(crate) fn gdb_cpu_name(&self, slot: usize) -> Option<&str> {
         if slot == 0 { self.primary.name.as_deref() }
         else { self.secondary.get(slot - 1)?.name.as_deref() }
@@ -4152,6 +4170,10 @@ impl Hart {
 
     pub fn set_zmmul(&mut self, enabled: bool) {
         self.csr.zmmul = enabled;
+    }
+
+    pub(crate) fn configure_renode_non_leaf_ptes(&mut self) {
+        self.csr.renode_non_leaf_ptes = true;
     }
 
     pub fn enable_vector_bootstrap(&mut self) {

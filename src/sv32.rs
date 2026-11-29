@@ -90,7 +90,9 @@ fn walk(
             return Err(BusError::Page(va));
         }
         if permissions == 0 {
-            if shift == 12 || pte & (USER | ACCESSED | DIRTY) != 0 {
+            // Renode's tlib treats all valid entries with R/W/X clear as
+            // table pointers, including older guests that set U on a pointer.
+            if shift == 12 || (!csr.renode_non_leaf_ptes && pte & (USER | ACCESSED | DIRTY) != 0) {
                 return Err(BusError::Page(va));
             }
             table = u64::from(pte >> 10) << 12;

@@ -2895,15 +2895,20 @@ impl Cpu {
                         *pc = vector;
                         return Ok(Step::Trap);
                     }
+                    if bus.stop_before_gdb_access(
+                        slot, u64::from(address), u64::from(target), width, access == pmsa::Access::Write,
+                    ) {
+                        return Ok(Step::Stop(Stop::Paused));
+                    }
                     if instruction & (1 << 20) != 0 {
-                        let value = self.load(bus, slot, target, width)?;
+                        let value = self.load_guest(bus, slot, target, width)?;
                         if rd == 15 {
                             next = self.exchange(value);
                         } else {
                             registers[rd] = value;
                         }
                     } else {
-                        self.store(
+                        self.store_guest(
                             bus,
                             slot,
                             target,

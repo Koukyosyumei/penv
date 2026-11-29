@@ -759,6 +759,11 @@ impl Client {
         let Some(cpu) = machine.gdb_cpu_name(self.cpus[slot]).map(str::to_owned) else {
             return (Err(format!("invalid GDB CPU slot {slot}")), None);
         };
+        if machine.bus.gdb_watch_restart.is_some_and(|(last_slot, pc, _, _)| {
+            last_slot != self.cpus[slot] || machine.hart_mut(self.cpus[slot]).program_counter() != pc
+        }) {
+            machine.bus.gdb_watch_restart = None;
+        }
         let start = machine.elapsed_steps();
         let mut reverse_step = if self.history.is_some() {
             match machine.begin_rv32_reverse_step() {
@@ -795,7 +800,11 @@ impl Client {
         }
         *points = std::mem::take(&mut machine.bus.gdb_watchpoints);
         let result = result.and_then(|stop| machine.record_auto_snapshot().map(|()| stop));
-        (result, machine.bus.gdb_watch_hit.take())
+        let hit = machine.bus.gdb_watch_hit.take();
+        if hit.is_none() && result.as_ref().is_ok_and(|(_, retired)| *retired != 0) {
+            machine.bus.gdb_watch_restart = None;
+        }
+        (result, hit)
     }
 
     fn watch_reply(&mut self, slot: usize, (address, kind): (u64, u8)) -> String {
@@ -942,6 +951,27 @@ fn read_xml_chunk(xml: &str, range: &str) -> Result<String, ()> {
     Ok(format!("{}{chunk}", if end == xml.len() { 'l' } else { 'm' }))
 }
 
+const RV_VECTOR_START: u32 = 68;
+
+fn rv32_vector_xml(xml: &mut String, width: usize) -> Result<(), ()> {
+    xml.push_str("<feature name=\"org.gnu.gdb.riscv.vector\">");
+    let fields = [('b', 8), ('s', 16), ('w', 32), ('l', 64), ('q', 128)];
+    for (_, bits) in fields {
+        write!(xml, "<vector id=\"rv_u{bits}\" type=\"uint{bits}\" count=\"{}\"/>", width * 8 / bits).map_err(|_| ())?;
+    }
+    xml.push_str("<union id=\"riscv_vector\">");
+    for (name, bits) in fields {
+        write!(xml, "<field name=\"{name}\" type=\"rv_u{bits}\"/>").map_err(|_| ())?;
+    }
+    xml.push_str("</union>");
+    for index in 0..32 {
+        write!(xml, "<reg name=\"v{index}\" bitsize=\"{}\" regnum=\"{}\" type=\"riscv_vector\" group=\"vector\"/>",
+            width * 8, RV_VECTOR_START + index).map_err(|_| ())?;
+    }
+    xml.push_str("</feature>");
+    Ok(())
+}
+
 fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
         let features = "PacketSize=1000;qXfer:features:read+;qXfer:threads:read+;vContSupported+";
@@ -985,6 +1015,9 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
             }
             xml.push_str("</feature>");
         }
+        if arch == Architecture::Rv32 && let Some(width) = machine.gdb_rv32_vector_width(slot) {
+            rv32_vector_xml(&mut xml, width)?;
+        }
         xml.push_str("</target>");
         return read_xml_chunk(&xml, range);
     }
@@ -1013,6 +1046,10 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
     match verb {
         "p" => {
             let index = hex_number(arguments.as_bytes())?;
+            if arch == Architecture::Rv32 && (RV_VECTOR_START..RV_VECTOR_START + 32).contains(&index) {
+                let bytes = machine.gdb_rv32_vector(slot, (index - RV_VECTOR_START) as usize, None)?;
+                return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
+            }
             let bytes = register(machine, arch, slot, index, None)?.to_le_bytes();
             Ok(bytes[..arch.register_width(index)].iter().map(|b| format!("{b:02x}")).collect())
         }
@@ -1033,7 +1070,12 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
         "P" => {
             let (index, value) = arguments.split_once('=').ok_or(())?;
             let index = hex_number(index.as_bytes())?;
-            let value = read_register_bytes(&hex_bytes(value.as_bytes())?, arch.register_width(index))?;
+            let bytes = hex_bytes(value.as_bytes())?;
+            if arch == Architecture::Rv32 && (RV_VECTOR_START..RV_VECTOR_START + 32).contains(&index) {
+                machine.gdb_rv32_vector(slot, (index - RV_VECTOR_START) as usize, Some(&bytes))?;
+                return Ok("OK".into());
+            }
+            let value = read_register_bytes(&bytes, arch.register_width(index))?;
             register(machine, arch, slot, index, Some(value))?;
             Ok("OK".into())
         }

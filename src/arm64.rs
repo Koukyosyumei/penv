@@ -613,6 +613,20 @@ impl Cpu {
                     self.x[30] = self.pc.wrapping_add(4);
                 }
             }
+            word if word & 0x7fa0_0000 == 0x1380_0000 => {
+                let width = if wide { 64 } else { 32 };
+                let shift = (word >> 10) & 63;
+                if (word & (1 << 22) != 0) != wide || shift >= width {
+                    return Err(self.unsupported(word));
+                }
+                let low = reg_width(self.read(rm, false), wide);
+                let result = if shift == 0 {
+                    low
+                } else {
+                    (self.read(rn, false) << (width - shift)) | (low >> shift)
+                };
+                self.write(rd, result, wide, false);
+            }
             word if word & 0x1f00_0000 == 0x0a00_0000 || word & 0x1f80_0000 == 0x1200_0000 => {
                 let width = if wide { 64 } else { 32 };
                 let rhs = if word & (1 << 28) != 0 {
@@ -849,9 +863,7 @@ impl Cpu {
                 )?;
                 self.write(rd, old, width == 8, false);
             }
-            word if word & 0x3a00_0000 == 0x2800_0000
-                && (word & (1 << 26) != 0 || word & (1 << 30) == 0) =>
-            {
+            word if word & 0x3a00_0000 == 0x2800_0000 => {
                 self.memory_pair(bus, slot, word)?;
             }
             word if word & 0x3b00_0000 == 0x3900_0000
@@ -1044,7 +1056,10 @@ impl Cpu {
         let wide = word >> 31 != 0;
         let vector = word & (1 << 26) != 0;
         let size = word >> 30;
-        if vector && size == 3 {
+        let load = word & (1 << 22) != 0;
+        let mode = word >> 23 & 3;
+        let signed_words = !vector && size == 1;
+        if size == 3 || (!vector && size & 1 != 0 && (!load || mode == 0)) {
             return Err(self.unsupported(word));
         }
         let width = if vector {
@@ -1058,11 +1073,9 @@ impl Cpu {
         let base = word >> 5 & 31;
         let second = word >> 10 & 31;
         let offset = sign_extend((word >> 15) & 0x7f, 7) * width as i64;
-        let mode = word >> 23 & 3;
         let original = self.read(base, true);
         let updated = original.wrapping_add_signed(offset);
         let address = if mode == 1 { original } else { updated };
-        let load = word & (1 << 22) != 0;
         if vector {
             let access = if load {
                 mmu::Access::Read
@@ -1084,8 +1097,12 @@ impl Cpu {
             let bytes = bus
                 .cpu_ram64(slot, address, width * 2)
                 .ok_or_else(|| format!("unmapped AArch64 pair load at {address:#x}"))?;
-            self.write(first, unpack(&bytes[..width]), wide, false);
-            self.write(second, unpack(&bytes[width..]), wide, false);
+            let decode = |bytes: &[u8]| {
+                let value = unpack(bytes);
+                if signed_words { (value as i32 as i64) as u64 } else { value }
+            };
+            self.write(first, decode(&bytes[..width]), wide || signed_words, false);
+            self.write(second, decode(&bytes[width..]), wide || signed_words, false);
         } else {
             let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Write)?;
             let bytes = bus
