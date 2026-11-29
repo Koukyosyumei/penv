@@ -36,6 +36,64 @@ impl Timer {
         }
     }
 
+    pub(super) fn save_snapshot(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        use crate::snapshot::write_words;
+        write_words(
+            output,
+            &[
+                u64::from(self.frequency),
+                u64::from(self.counter_frequency),
+                self.virtual_offset,
+                self.physical_offset,
+                u64::from(self.hypervisor_control),
+                u64::from(self.kernel_control),
+                u64::from(self.log_reads),
+                u64::from(self.log_counts),
+            ],
+        )?;
+        for channel in &self.channels {
+            write_words(output, &[channel.compare, u64::from(channel.control)])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
+        use crate::snapshot::{invalid, read_bool, read_words};
+        let [
+            frequency,
+            advertised,
+            virtual_offset,
+            physical_offset,
+            hypervisor,
+            kernel,
+            log,
+            counts,
+        ] = read_words(input)?;
+        if frequency != u64::from(self.frequency)
+            || [advertised, hypervisor, kernel]
+                .into_iter()
+                .any(|value| value > u64::from(u32::MAX))
+        {
+            return Err(invalid("invalid AArch64 snapshot timer configuration"));
+        }
+        self.counter_frequency = advertised as u32;
+        self.virtual_offset = virtual_offset;
+        self.physical_offset = physical_offset;
+        self.hypervisor_control = hypervisor as u32;
+        self.kernel_control = kernel as u32;
+        self.log_reads = read_bool(log)?;
+        self.log_counts = read_bool(counts)?;
+        for channel in &mut self.channels {
+            let [compare, control] = read_words(input)?;
+            if control > 3 {
+                return Err(invalid("invalid AArch64 snapshot timer control"));
+            }
+            channel.compare = compare;
+            channel.control = control as u32;
+        }
+        Ok(())
+    }
+
     fn count(&self, now: u128, virtual_timer: bool) -> u64 {
         let count = (now.saturating_mul(u128::from(self.frequency)) / 1_000_000_000) as u64;
         if virtual_timer {

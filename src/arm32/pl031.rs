@@ -1,3 +1,4 @@
+#[derive(Clone)]
 pub(crate) struct Pl031 {
     pub(crate) base: u32,
     pub(crate) routes: Vec<(usize, usize)>,
@@ -23,6 +24,37 @@ impl Pl031 {
             pending: false,
             enabled: false,
         }
+    }
+
+    pub(crate) fn save_snapshot(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        crate::snapshot::write_words(
+            output,
+            &[
+                u64::from(self.base),
+                u64::from(self.offset),
+                u64::from(self.alarm),
+                self.previous.map_or(u64::MAX, u64::from),
+                u64::from(self.alarm_set),
+                u64::from(self.pending),
+                u64::from(self.enabled),
+            ],
+        )
+    }
+
+    pub(crate) fn load_snapshot(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
+        use crate::snapshot::{invalid, read_bool, read_words};
+        let [base, offset, alarm, previous, alarm_set, pending, enabled] = read_words(input)?;
+        if base != u64::from(self.base) {
+            return Err(invalid("PL031 address differs from snapshot"));
+        }
+        let word = |value| u32::try_from(value).map_err(std::io::Error::other);
+        self.offset = word(offset)?;
+        self.alarm = word(alarm)?;
+        self.previous = (previous != u64::MAX).then(|| word(previous)).transpose()?;
+        self.alarm_set = read_bool(alarm_set)?;
+        self.pending = read_bool(pending)?;
+        self.enabled = read_bool(enabled)?;
+        Ok(())
     }
 
     pub(crate) fn offset(&self, address: u32) -> Option<u32> {

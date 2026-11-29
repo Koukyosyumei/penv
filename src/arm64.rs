@@ -2,7 +2,9 @@
 use crate::{bus::Bus, machine::Step};
 use std::io::Write;
 
+mod fp;
 mod mmu;
+mod snapshot;
 mod system;
 pub(crate) mod timer;
 
@@ -301,6 +303,12 @@ impl Cpu {
         }
         let physical = self.physical_range(bus, slot, self.pc, 4, mmu::Access::Fetch)?;
         let instruction = self.fetch_at(bus, slot, physical)?;
+        if fp_access(instruction)
+            && let Some(vector) = self.system.trap_fp_access(self.pc, self.nzcv)
+        {
+            self.pc = vector;
+            return Ok(Step::Trap);
+        }
         let rd = instruction & 31;
         let rn = (instruction >> 5) & 31;
         let rm = (instruction >> 16) & 31;
@@ -545,6 +553,18 @@ impl Cpu {
                 };
                 self.write(rd, result, wide, false);
             }
+            word if word & 0x3fe0_0410 == 0x3a40_0000 => {
+                if self.condition((word >> 12) & 15) {
+                    let rhs = if word & (1 << 11) != 0 {
+                        u64::from(rm)
+                    } else {
+                        self.read(rm, false)
+                    };
+                    self.add_sub(word, self.read(rn, false), rhs, false, 31);
+                } else {
+                    self.nzcv = (word & 15) as u8;
+                }
+            }
             word if word & 0x1fe0_0800 == 0x1a80_0000 => {
                 let value = if self.condition((word >> 12) & 15) {
                     self.read(rn, false)
@@ -693,6 +713,7 @@ impl Cpu {
             {
                 self.memory_single(bus, slot, word, output)?;
             }
+            word if word & 0x5f00_0000 == 0x1e00_0000 && self.scalar_fp(word) => {}
             word => return Err(self.unsupported(word)),
         }
         self.pc = next;
@@ -1008,6 +1029,16 @@ impl Cpu {
             self.pc
         )
     }
+}
+
+fn fp_access(instruction: u32) -> bool {
+    let key = (instruction | (1 << 21)) & !31;
+    matches!(key, 0xd53b_4400 | 0xd53b_4420)
+        || instruction & 0x5e00_0000 == 0x1e00_0000
+        || instruction & 0x1e00_0000 == 0x0e00_0000
+        || instruction & 0x3f00_0000 == 0x1c00_0000
+        || instruction & 0x3e00_0000 == 0x2c00_0000
+        || matches!(instruction & 0x3f00_0000, 0x3c00_0000 | 0x3d00_0000)
 }
 
 fn changes_translation(key: u32) -> bool {

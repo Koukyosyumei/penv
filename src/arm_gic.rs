@@ -738,6 +738,40 @@ impl Gic {
         Ok(())
     }
 
+    pub(crate) fn save_security_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+        use crate::snapshot::write_words;
+        write_words(output, &[u64::from(self.security_extensions)])?;
+        for irq in &self.shared {
+            write_words(output, &[u64::from(irq.secure_group_one)])?;
+        }
+        for cpu in &self.cpus {
+            write_words(output, &[u64::from(cpu.secure), u64::from(cpu.fiq_enabled)])?;
+            for irq in &cpu.private {
+                write_words(output, &[u64::from(irq.secure_group_one)])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_security_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+        use crate::snapshot::{invalid, read_bool, read_words};
+        if read_bool(read_words::<1>(input)?[0])? != self.security_extensions {
+            return Err(invalid("GIC security configuration differs from snapshot"));
+        }
+        for irq in &mut self.shared {
+            irq.secure_group_one = read_bool(read_words::<1>(input)?[0])?;
+        }
+        for cpu in &mut self.cpus {
+            let [secure, fiq] = read_words(input)?;
+            cpu.secure = read_bool(secure)?;
+            cpu.fiq_enabled = read_bool(fiq)?;
+            for irq in &mut cpu.private {
+                irq.secure_group_one = read_bool(read_words::<1>(input)?[0])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_window(&mut self, cpu: usize, kind: WindowKind, offset: u32) -> u32 {
         let secure = self.secure_access(cpu);
         match kind {

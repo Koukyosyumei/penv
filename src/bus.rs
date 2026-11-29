@@ -7861,16 +7861,35 @@ impl Bus {
         self.default_uart_pause = snapshot.pause;
     }
 
-    pub(crate) fn supports_arm_snapshot(&self) -> bool {
+    fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_pl031.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot) && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
+            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty()
+            && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
-    pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn supports_arm_snapshot(&self) -> bool {
+        self.supports_arm_snapshot_state() && self.arm_pl031.is_empty()
+            && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot)
+    }
+
+    pub(crate) fn supports_arm64_snapshot(&self) -> bool {
+        self.supports_arm_snapshot_state() && self.arm_gic.is_some()
+    }
+
+    pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write, extended: bool) -> io::Result<()> {
         use crate::snapshot::write_words;
         write_words(output, &[self.arm_events, self.pl011_uarts.len() as u64])?;
         self.save_uart_testers(output)?;
-        self.arm_gic.as_ref().unwrap().save_snapshot(output)?;
+        let gic = self.arm_gic.as_ref().unwrap();
+        gic.save_snapshot(output)?;
+        if extended {
+            gic.save_security_snapshot(output)?;
+            write_words(output, &[self.arm_pl031.len() as u64, u64::from(self.arm_rtc_epoch)])?;
+            for rtc in &self.arm_pl031 {
+                rtc.save_snapshot(output)?;
+            }
+        }
         for uart in &self.pl011_uarts {
             uart.save_snapshot(output)?;
         }
@@ -7894,7 +7913,7 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn load_arm_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
+    pub(crate) fn load_arm_snapshot(&mut self, input: &mut impl Read, version: u8, extended: bool) -> io::Result<()> {
         use crate::snapshot::{invalid, read_bool, read_text, read_words};
         let [events, uart_count] = read_words(input)?;
         if uart_count != self.pl011_uarts.len() as u64 {
@@ -7905,6 +7924,20 @@ impl Bus {
             .transpose()?;
         let mut gic = self.arm_gic.as_ref().unwrap().clone();
         gic.load_snapshot(input, version)?;
+        let rtc_state = if extended {
+            gic.load_security_snapshot(input)?;
+            let [count, epoch] = read_words(input)?;
+            if count != self.arm_pl031.len() as u64 || epoch > u64::from(u32::MAX) {
+                return Err(invalid("snapshot RTC configuration differs from platform"));
+            }
+            let mut rtcs = self.arm_pl031.clone();
+            for rtc in &mut rtcs {
+                rtc.load_snapshot(input)?;
+            }
+            Some((rtcs, epoch as u32))
+        } else {
+            None
+        };
         let mut uarts = self.pl011_uarts.clone();
         for uart in &mut uarts {
             uart.load_snapshot(input)?;
@@ -7915,6 +7948,10 @@ impl Bus {
         }
         if let Some(testers) = testers {
             self.restore_uart_testers_snapshot(testers);
+        }
+        if let Some((rtcs, epoch)) = rtc_state {
+            self.arm_pl031 = rtcs;
+            self.arm_rtc_epoch = epoch;
         }
         self.arm_events = events;
         self.arm_gic = Some(gic);

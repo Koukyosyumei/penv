@@ -2252,7 +2252,7 @@ impl Machine {
                 u64::from(self.primary.pc_written), u64::from(self.primary.pc)])?;
             write_words(output, &self.primary.registers.map(u64::from))?;
             self.primary.arm32.as_ref().unwrap().save_snapshot(output)?;
-            self.bus.save_arm_snapshot(output)
+            self.bus.save_arm_snapshot(output, false)
         };
         write().map_err(|error| error.to_string())
     }
@@ -2284,7 +2284,7 @@ impl Machine {
             }
             let mut arm32 = self.primary.arm32.as_ref().unwrap().clone();
             arm32.load_snapshot(input, version)?;
-            self.bus.load_arm_snapshot(input, version)?;
+            self.bus.load_arm_snapshot(input, version, false)?;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_step = steps;
             self.bus.monitor_clock_ns = u128::from(ns_low) | (u128::from(ns_high) << 64);
@@ -2301,9 +2301,79 @@ impl Machine {
         read().map_err(|error| error.to_string())
     }
 
+    pub(crate) fn arm64_snapshot_platform(&self) -> Result<&std::path::Path, String> {
+        if self.primary.arm64.is_none() || !self.secondary.is_empty()
+            || self.bus.has_redirects() || !self.bus.supports_arm64_snapshot()
+            || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
+            || !self.python_hooks.is_empty() || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
+            || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()
+        {
+            return Err("unsupported snapshot platform or pending AArch64 operations".into());
+        }
+        self.monitor_platform.as_deref().ok_or_else(|| "unsupported snapshot platform without a REPL file".into())
+    }
+
+    fn write_arm64_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
+        use crate::snapshot::{ARM64_MAGIC, write_text, write_words};
+        let platform = self.arm64_snapshot_platform()?;
+        let mut write = || -> std::io::Result<()> {
+            output.write_all(ARM64_MAGIC)?;
+            write_text(output, &platform.to_string_lossy())?;
+            write_text(output, self.primary.name.as_deref().unwrap_or_default())?;
+            let nanos = self.monitor_elapsed_ns();
+            write_words(output, &[self.elapsed_steps(), nanos as u64, (nanos >> 64) as u64,
+                u64::from(self.monitor_active), u64::from(self.halted), u64::from(self.stop_when_halted),
+                u64::from(self.primary.monitor_paused), u64::from(self.primary.monitor_halted),
+                u64::from(self.primary.monitor_single_step), u64::from(self.monitor_single_step_blocking),
+                u64::from(self.primary.pc_written), u64::from(self.monitor_cpu_rate_divisor()),
+            ])?;
+            self.primary.arm64.as_ref().unwrap().save_snapshot(output)?;
+            self.bus.save_arm_snapshot(output, true)
+        };
+        write().map_err(|error| error.to_string())
+    }
+
+    fn read_arm64_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
+        use crate::snapshot::{invalid, read_bool, read_text, read_words};
+        let platform = self.arm64_snapshot_platform()?.to_owned();
+        let mut read = || -> std::io::Result<()> {
+            if std::path::Path::new(&read_text(input)?) != platform
+                || read_text(input)? != self.primary.name.as_deref().unwrap_or_default()
+            {
+                return Err(invalid("AArch64 snapshot platform is different"));
+            }
+            let [steps, ns_low, ns_high, active, halted, stop_when_halted, paused, hart_halted,
+                single_step, step_blocking, pc_written, rate] = read_words(input)?;
+            let halted = u8::try_from(halted).map_err(std::io::Error::other)?;
+            let rate = u32::try_from(rate).map_err(std::io::Error::other)?;
+            if halted > 1 || rate == 0 {
+                return Err(invalid("invalid AArch64 snapshot scheduler configuration"));
+            }
+            let flags = [active, stop_when_halted, paused, hart_halted, single_step, step_blocking, pc_written]
+                .map(read_bool);
+            let [active, stop_when_halted, paused, hart_halted, single_step, step_blocking, pc_written] = flags;
+            let flags = [active?, stop_when_halted?, paused?, hart_halted?, single_step?, step_blocking?, pc_written?];
+            let mut arm64 = self.primary.arm64.as_ref().unwrap().clone();
+            arm64.load_snapshot(input)?;
+            self.bus.load_arm_snapshot(input, 16, true)?;
+            self.reset_monitor_time(steps, self.monitor_quantum);
+            self.set_monitor_cpu_rate(rate).map_err(std::io::Error::other)?;
+            self.bus.monitor_clock_step = steps;
+            self.bus.monitor_clock_ns = u128::from(ns_low) | (u128::from(ns_high) << 64);
+            self.halted = halted;
+            [self.monitor_active, self.stop_when_halted, self.primary.monitor_paused,
+                self.primary.monitor_halted, self.primary.monitor_single_step, self.monitor_single_step_blocking,
+                self.primary.pc_written] = flags;
+            self.primary.arm64 = Some(arm64);
+            self.boot_memory_cleared = false;
+            Ok(())
+        };
+        read().map_err(|error| error.to_string())
+    }
+
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        if self.bus.has_redirects() || self.has_aarch64_cpu() {
-            return Err("unsupported snapshot platform with bus redirects or AArch64 CPUs".into());
+        if self.bus.has_redirects() {
+            return Err("unsupported snapshot platform with bus redirects".into());
         }
         if self.boot_memory_cleared {
             return Err("Load a boot snapshot after Clear".into());
@@ -2313,6 +2383,9 @@ impl Machine {
         }
         if self.primary.rv64.is_some() {
             return self.write_rv64_snapshot(output);
+        }
+        if self.primary.arm64.is_some() {
+            return self.write_arm64_snapshot(output);
         }
         if self.primary.arm32.is_some() {
             return self.write_arm32_snapshot(output);
@@ -2359,6 +2432,9 @@ impl Machine {
         }
         let mut header = [0; 9];
         input.read_exact(&mut header).map_err(|error| error.to_string())?;
+        if &header == crate::snapshot::ARM64_MAGIC {
+            return self.read_arm64_snapshot(input);
+        }
         if let Some(version) = crate::snapshot::arm32_version(&header) {
             return self.read_arm32_snapshot(input, version);
         }

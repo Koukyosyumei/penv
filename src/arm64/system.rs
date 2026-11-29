@@ -5,6 +5,9 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MPIDR_EL1", 0xd538_00a0),
     ("ID_AA64PFR0_EL1", 0xd538_0400),
     ("CPACR_EL1", 0xd538_1040),
+    ("HSTR_EL2", 0xd53c_1160),
+    ("FPCR", 0xd53b_4400),
+    ("FPSR", 0xd53b_4420),
     ("CPTR_EL2", 0xd53c_1140),
     ("CPTR_EL3", 0xd53e_1140),
     ("TPIDR_EL0", 0xd53b_d040),
@@ -64,6 +67,9 @@ pub(super) struct System {
     sctlr: [u64; 4],
     scr: u64,
     hcr: u64,
+    hstr: u64,
+    fpcr: u64,
+    fpsr: u64,
     vbar: [u64; 4],
     elr: [u64; 4],
     spsr: [u64; 4],
@@ -87,6 +93,9 @@ impl Default for System {
             sctlr: [0, 0x00c5_0838, 0x30c5_0830, 0x00c5_0838],
             scr: 0,
             hcr: 0,
+            hstr: 0,
+            fpcr: 0,
+            fpsr: 0,
             vbar: [0; 4],
             elr: [0; 4],
             spsr: [0; 4],
@@ -102,6 +111,105 @@ impl Default for System {
 }
 
 impl System {
+    pub(super) fn save_snapshot(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        use crate::snapshot::write_words;
+        write_words(
+            output,
+            &[
+                self.midr,
+                self.mpidr,
+                u64::from(self.el2),
+                u64::from(self.el3),
+                u64::from(self.pstate),
+                self.scr,
+                self.hcr,
+                self.hstr,
+                self.fpcr,
+                self.fpsr,
+                self.cache_selector,
+            ],
+        )?;
+        for bank in [
+            &self.sctlr,
+            &self.vbar,
+            &self.elr,
+            &self.spsr,
+            &self.esr,
+            &self.far,
+            &self.sp,
+        ] {
+            write_words(output, bank)?;
+        }
+        write_words(output, &self.coprocessor_control)?;
+        write_words(output, &self.thread_id)?;
+        for stage in &self.translations {
+            write_words(
+                output,
+                &[
+                    stage.control,
+                    stage.ttbr[0],
+                    stage.ttbr[1],
+                    stage.memory_attributes,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
+        use crate::snapshot::{invalid, read_bool, read_words};
+        let [
+            midr,
+            mpidr,
+            el2,
+            el3,
+            pstate,
+            scr,
+            hcr,
+            hstr,
+            fpcr,
+            fpsr,
+            cache_selector,
+        ] = read_words(input)?;
+        if midr != self.midr || mpidr != self.mpidr || pstate > 0x003f_ffff || cache_selector > 15 {
+            return Err(invalid("invalid AArch64 snapshot system state"));
+        }
+        self.el2 = read_bool(el2)?;
+        self.el3 = read_bool(el3)?;
+        self.pstate = pstate as u32;
+        if self.level() == 2 && !self.el2 || self.level() == 3 && !self.el3 {
+            return Err(invalid("invalid AArch64 snapshot exception level"));
+        }
+        [
+            self.scr,
+            self.hcr,
+            self.hstr,
+            self.fpcr,
+            self.fpsr,
+            self.cache_selector,
+        ] = [scr, hcr, hstr, fpcr, fpsr, cache_selector];
+        for bank in [
+            &mut self.sctlr,
+            &mut self.vbar,
+            &mut self.elr,
+            &mut self.spsr,
+            &mut self.esr,
+            &mut self.far,
+            &mut self.sp,
+        ] {
+            *bank = read_words(input)?;
+        }
+        self.coprocessor_control = read_words(input)?;
+        self.thread_id = read_words(input)?;
+        for stage in &mut self.translations {
+            let [control, low, high, attributes] = read_words(input)?;
+            stage.control = control;
+            stage.ttbr = [low, high];
+            stage.memory_attributes = attributes;
+        }
+        Ok(())
+    }
+
     pub(super) fn set_identity(&mut self, model: &str, affinity: u32) {
         self.midr = match model {
             "cortex-a53" => 0x410f_d034,
@@ -148,6 +256,26 @@ impl System {
         let level = self.level();
         let regime = level.max(1);
         (self.sctlr[regime] & 1 != 0).then_some((&self.translations[regime], regime, level == 0))
+    }
+
+    pub(super) fn trap_fp_access(&mut self, pc: u64, flags: u8) -> Option<u64> {
+        let source = self.level();
+        let fpen = (self.coprocessor_control[0] >> 20) & 3;
+        let target = if source < 3 && self.el3 && self.coprocessor_control[2] & (1 << 10) != 0 {
+            3
+        } else if source < 2
+            && self.el2
+            && !self.secure()
+            && self.coprocessor_control[1] & (1 << 10) != 0
+        {
+            2
+        } else if source <= 1 && fpen != 3 && (fpen != 1 || source == 0) {
+            1
+        } else {
+            return None;
+        };
+        self.esr[target] = (0x07 << 26) | (1 << 25);
+        Some(self.enter(target, pc, flags))
     }
 
     pub(super) fn memory_abort(&mut self, fault: Fault, pc: u64, flags: u8) -> u64 {
@@ -316,6 +444,9 @@ impl System {
             }
             0xd53e_1100 => (&mut self.scr, 0x3fff),
             0xd53c_1100 => (&mut self.hcr, u64::MAX),
+            0xd53c_1160 => (&mut self.hstr, 0xffff),
+            0xd53b_4400 => (&mut self.fpcr, 0x07f7_9f00),
+            0xd53b_4420 => (&mut self.fpsr, 0xf800_009f),
             0xd538_4100 => (&mut self.sp[0], u64::MAX),
             0xd53c_4100 => (&mut self.sp[1], u64::MAX),
             0xd53e_4100 => (&mut self.sp[2], u64::MAX),

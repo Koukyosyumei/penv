@@ -332,11 +332,12 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         return Ok(((!metadata.selected.is_empty()).then_some(metadata.selected), Some(SnapshotPlatform::Inline(repl))));
     }
     let rv64_version = crate::snapshot::rv64_version(header);
-    if rv64_version.is_some() || crate::snapshot::arm32_version(header).is_some() {
-
+    if rv64_version.is_some() || crate::snapshot::arm32_version(header).is_some()
+        || header.starts_with(crate::snapshot::ARM64_MAGIC)
+    {
         let metadata = metadata.ok_or("native CPU snapshot requires monitor metadata")?;
         if metadata.cpu_mips.is_none_or(|mips| mips == 0) {
-            return Err("invalid RV64 snapshot rate".into());
+            return Err("invalid native CPU snapshot rate".into());
         }
         input.consume(crate::snapshot::RV64_MAGIC.len());
         let repl = PathBuf::from(crate::snapshot::read_text(&mut input).map_err(|error| error.to_string())?);
@@ -3785,6 +3786,9 @@ fn describe_snapshot_platform(machine: &Machine, session: &Session) -> Result<St
 fn snapshot_platform(machine: &Machine) -> Result<Option<SnapshotPlatform>, String> {
     if machine.is_cortex_m() && machine.elapsed_steps() != 0 {
         return machine.cortex_snapshot_platform().map(|repl| Some(SnapshotPlatform::Inline(repl)));
+    }
+    if machine.primary.arm64.is_some() {
+        return machine.arm64_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
     }
     if machine.primary.arm32.is_some() {
         return machine.arm32_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
