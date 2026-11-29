@@ -548,6 +548,9 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
+    arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
+    pub(crate) arm_sysctl_reset_requested: bool,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -3725,6 +3728,8 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_sp804.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::sp804::Sp804::SIZE))
             || self.arm_ehci.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
@@ -4279,6 +4284,34 @@ impl Bus {
             let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
             Some((gic, cpu, kind, offset))
         })
+    }
+
+    pub(crate) fn map_cadence_spi(&mut self, device: crate::arm32::cadence_spi::CadenceSpi) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE)?;
+        self.arm_cadence_spi.push(device);
+        Ok(())
+    }
+
+    fn refresh_cadence_spi_irq(&mut self, index: usize) {
+        let level = self.arm_cadence_spi[index].irq();
+        for route in 0..self.arm_cadence_spi[index].routes.len() {
+            let (slot, pin) = self.arm_cadence_spi[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
+    pub(crate) fn map_arm_sysctl(&mut self, device: crate::arm32::sysctl::SysCtl) -> Result<(), String> {
+        self.check_peripheral_range(device.base, device.aperture)?;
+        self.arm_sysctl.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn reset_arm_sysctl(&mut self) {
+        for device in &mut self.arm_sysctl {
+            device.reset();
+        }
     }
 
     pub(crate) fn map_sp804(&mut self, device: crate::arm32::sp804::Sp804) -> Result<(), String> {
@@ -8221,7 +8254,7 @@ impl Bus {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty()
             && self.arm_ehci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
@@ -9460,6 +9493,20 @@ impl Bus {
                 return Ok(timer.read(offset));
             }
         }
+        if matches!(N, 1 | 2 | 4)
+            && let Some((index, offset)) = self.arm_cadence_spi.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let value = self.arm_cadence_spi[index].read(offset & !3);
+            self.refresh_cadence_spi_irq(index);
+            return Ok((value >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_sysctl.iter()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_sp804.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
@@ -10572,6 +10619,21 @@ impl Bus {
                 timer.write(offset, value);
                 return Ok(());
             }
+        }
+        if matches!(width, 1 | 2 | 4)
+            && let Some((index, offset)) = self.arm_cadence_spi.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.arm_cadence_spi[index].write(offset & !3, value << ((offset & 3) * 8));
+            self.refresh_cadence_spi_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_sysctl.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_sp804.iter().enumerate()

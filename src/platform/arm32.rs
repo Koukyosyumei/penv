@@ -300,6 +300,24 @@ pub(super) fn construct(
                 let routes = arm_irq_routes(entry, &cpu_controllers)?;
                 machine.bus.map_ehci(crate::arm32::ehci::Ehci::new(base, aperture, 0x100, 0x40, 1, routes)?)?;
             }
+            "SPI.Cadence_SPI" => {
+                let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+                let fields = keys_in(entry, &properties, &["txFifoCapacity", "rxFifoCapacity"])?;
+                let capacity = |key| fields.iter().find(|(name, _)| *name == key)
+                    .map(|&(_, value)| number(value)).transpose().map(|size| size.unwrap_or(128) as usize);
+                let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
+                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_spi::CadenceSpi::SIZE)?;
+                machine.bus.map_cadence_spi(crate::arm32::cadence_spi::CadenceSpi::new(
+                    base, routes, capacity("txFifoCapacity")?, capacity("rxFifoCapacity")?,
+                )?)?;
+            }
+            "Miscellaneous.ArmSysCtl" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                let fields = super::keys(entry, &["procId"])?;
+                let processor = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(0x02000000);
+                machine.bus.map_arm_sysctl(crate::arm32::sysctl::SysCtl::new(base, aperture, processor))?;
+            }
             "Cache.PL310" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
                 machine.bus.map_constant_mmio(crate::constant_mmio::ConstantMmio::doubleword(base, aperture, 0x410000c0)?)?;

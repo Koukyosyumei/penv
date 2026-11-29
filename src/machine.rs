@@ -3828,6 +3828,11 @@ impl Machine {
             }
             let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             self.apply_zynq_power_actions()?;
+            if std::mem::take(&mut self.bus.arm_sysctl_reset_requested) {
+                self.bus.reset_arm_sysctl();
+                crate::monitor_log::record(1, "ArmSysCtl: System reset triggered.");
+                return Ok((Stop::Reset, retired));
+            }
             if matched(&self.bus, output) {
                 return Ok((Stop::OutputMatch, retired));
             }
