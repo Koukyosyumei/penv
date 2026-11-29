@@ -14,6 +14,7 @@ pub struct Gem {
     address_low: u32,
     address_high: u32,
     module_id: u32,
+    pub(crate) gic_routes: Vec<(usize, usize)>,
 }
 
 impl Gem {
@@ -33,6 +34,7 @@ impl Gem {
             address_low: 2,
             address_high: u32::from(index) << 8,
             module_id,
+            gic_routes: Vec::new(),
         }
     }
 
@@ -94,6 +96,18 @@ impl Gem {
             _ => return,
         }
         self.interrupt_status |= 1;
+    }
+
+    pub(crate) fn irq(&self) -> bool {
+        self.interrupt_status & !self.interrupt_mask != 0
+    }
+
+    pub(crate) fn read_clear_irq(&mut self, address: u32, width: usize) -> Option<u32> {
+        let value = self.read(address, width)?;
+        if self.offset(address, width) == Some(0x024) {
+            self.interrupt_status = 0;
+        }
+        Some(value)
     }
 
     pub fn attach(&mut self, address: usize, phy: Phy) -> bool {

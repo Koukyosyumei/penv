@@ -687,24 +687,7 @@ fn map_ethernet(
 
 fn ethernet_phy(entry: &Entry) -> Result<Phy, String> {
     let mut phy = Phy::default();
-    let names = [
-        "BasicControl",
-        "BasicStatus",
-        "Id1",
-        "Id2",
-        "AutoNegotiationAdvertisement",
-        "AutoNegotiationLinkPartnerBasePageAbility",
-        "AutoNegotiationExpansion",
-        "AutoNegotiationNextPageTransmit",
-        "AutoNegotiationLinkPartnerReceivedNextPage",
-        "MasterSlaveControl",
-        "MasterSlaveStatus",
-        "PowerSourcingEquipmentControl",
-        "PowerSourcingEquipmentStatus",
-        "MDIOManageableDeviceAccessControl",
-        "MDIOManageableDeviceAcceddAddressData",
-        "ExtendedStatus",
-    ];
+    let names = Phy::REGISTER_NAMES;
     for (index, slot) in phy.registers.iter_mut().enumerate() {
         let vendor;
         let name: &str = if let Some(name) = names.get(index) {

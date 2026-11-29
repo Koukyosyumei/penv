@@ -188,7 +188,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     for entry in entries {
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
-            "CPU.Cluster" | "Mocks.EchoI2CDevice" => {}
+            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Network.EthernetPhysicalLayer" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -237,6 +237,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
@@ -257,6 +258,9 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
         ).map_err(|error| entry.error(&error))?;
         machine.bus.attach_cadence_i2c_echo(controller, address)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Network.EthernetPhysicalLayer") {
+        attach_gem_phy(entry, &mut machine.bus)?;
     }
     if let Some((_, memory, _)) = tcm.first().or_else(|| r5_tcm.first()) {
         return Err(format!(
@@ -338,6 +342,38 @@ pub(crate) fn cadence_i2c_echo_registration(registration: &str, body_empty: bool
         }
     }
     Err("expected I2C echo device registered at a target address".into())
+}
+
+fn map_cadence_gem(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    use crate::rv64_gem::Gem;
+    let (base, aperture) = super::sysbus_range(entry, Gem::SIZE as u32)?;
+    if aperture != Gem::SIZE as u32 || !base.is_multiple_of(4) {
+        return Err(entry.error("invalid Cadence GEM register window"));
+    }
+    let routes = arm_irq_routes(entry, controllers)?;
+    bus.map_arm_gem(entry.name.clone(), base, routes).map_err(|error| entry.error(&error))
+}
+
+fn attach_gem_phy(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    use crate::rv64_ethernet::Phy;
+    let fields: Vec<_> = entry.registration.as_deref().unwrap_or("").split_ascii_whitespace().collect();
+    let [gem, address] = fields.as_slice() else {
+        return Err(entry.error("expected an Ethernet controller and PHY address"));
+    };
+    let address = number(address).ok().filter(|address| *address < 32)
+        .ok_or_else(|| entry.error("invalid PHY address"))?;
+    let mut phy = Phy::default();
+    for (_, line) in &entry.body {
+        let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected a PHY register property"))?;
+        let name = name.trim();
+        let index = Phy::REGISTER_NAMES.iter().position(|&property| name == property)
+            .or_else(|| name.strip_prefix("VendorSpecific")?.parse::<usize>().ok()
+                .filter(|slot| *slot < 16).map(|slot| slot + 16))
+            .ok_or_else(|| entry.error("unknown PHY register property"))?;
+        phy.registers[index] = number(value.trim()).ok().and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| entry.error("invalid PHY register value"))?;
+    }
+    bus.attach_arm_gem_phy(gem, address as usize, phy).map_err(|error| entry.error(&error))
 }
 
 fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {

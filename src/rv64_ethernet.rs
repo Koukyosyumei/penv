@@ -111,6 +111,27 @@ pub struct Phy {
     pub registers: [u16; 32],
 }
 
+impl Phy {
+    pub(crate) const REGISTER_NAMES: [&str; 16] = [
+        "BasicControl",
+        "BasicStatus",
+        "Id1",
+        "Id2",
+        "AutoNegotiationAdvertisement",
+        "AutoNegotiationLinkPartnerBasePageAbility",
+        "AutoNegotiationExpansion",
+        "AutoNegotiationNextPageTransmit",
+        "AutoNegotiationLinkPartnerReceivedNextPage",
+        "MasterSlaveControl",
+        "MasterSlaveStatus",
+        "PowerSourcingEquipmentControl",
+        "PowerSourcingEquipmentStatus",
+        "MDIOManageableDeviceAccessControl",
+        "MDIOManageableDeviceAcceddAddressData",
+        "ExtendedStatus",
+    ];
+}
+
 impl Default for Phy {
     fn default() -> Self {
         let mut registers = [0; 32];
