@@ -541,7 +541,11 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
         }
         let affinity = affinities[slot];
         let first = affinity * 4;
-        if source.trim() != format!("[{first}-{}]", first + 1) || input.trim() != "[0-1]" {
+        let last = first + 1;
+        if ![format!("[{first}-{last}]"), format!("[{first},{last}]")].iter()
+            .any(|range| range == source.trim())
+            || !matches!(input.trim(), "[0-1]" | "[0,1]")
+        {
             return Err(entry.error("unsupported ARM GIC CPU output connection"));
         }
     }

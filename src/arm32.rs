@@ -43,6 +43,23 @@ mod tests {
     use crate::arm_gic::{Gic, Version, Window, WindowKind};
 
     #[test]
+    fn thumb_vmsr_and_vmrs_share_fpexc_with_aarch32() {
+        let mut cpu = Cpu::new(Profile::RealTime);
+        let mut bus = Bus::default();
+        bus.map_ram(0, 0x1000).unwrap();
+        let mut output = std::io::sink();
+        bus.write(0, 4, 0x3a10_eee8, &mut output).unwrap(); // VMSR FPEXC, r3
+        bus.write(4, 4, 0x4a10_eef8, &mut output).unwrap(); // VMRS r4, FPEXC
+        let mut registers = [0; 32];
+        cpu.set_cpsr(0x13 | T, &mut registers).unwrap();
+        registers[3] = 1 << 30;
+        let mut pc = 0;
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut output).unwrap();
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut output).unwrap();
+        assert_eq!((pc, cpu.fpexc, registers[4]), (8, 0x4000_0700, 0x4000_0700));
+    }
+
+    #[test]
     fn gic_distributors_and_local_cpu_indices_are_independent() {
         let mut bus = Bus::default();
         for (base, slot) in [(0x1000, 0), (0x3000, 3)] {
@@ -1750,6 +1767,33 @@ impl Cpu {
         Ok(None)
     }
 
+    fn vfp_system_transfer(
+        &mut self,
+        instruction: u32,
+        next: u32,
+        registers: &mut [u32; 32],
+    ) -> u32 {
+        let rn = ((instruction >> 16) & 15) as usize;
+        let rd = ((instruction >> 12) & 15) as usize;
+        if self.cpsr & 31 == 0x10 || rd == 15 {
+            return self.undefined(next, registers);
+        }
+        if instruction & (1 << 20) != 0 {
+            registers[rd] = match rn {
+                0 => 0x4103_4023,
+                5 => 0x0000_0043,
+                6 => 0x1211_1111,
+                7 => 0x1011_0222,
+                _ => self.fpexc,
+            };
+        } else if rn == 8 {
+            self.fpexc = (registers[rd] & 0xc000_0000) | 0x700;
+        } else {
+            return self.undefined(next, registers);
+        }
+        next
+    }
+
     fn cp15_transfer(
         &mut self, instruction: u32, address: u32, registers: &mut [u32; 32],
         bus: &mut Bus, slot: usize, timer_now: Option<u128>,
@@ -1902,6 +1946,19 @@ impl Cpu {
                 }
                 let low = self.load(bus, slot, pc.wrapping_add(2), 2)?;
                 let instruction = (raw << 16) | low;
+                if instruction & 0xffef_0fff == 0xeee8_0a10 {
+                    if bus.trace_instructions() {
+                        bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
+                    }
+                    self.thumb.set_apsr(self.cpsr);
+                    let next = pc.wrapping_add(4);
+                    *pc = if self.thumb.instruction_condition() {
+                        self.vfp_system_transfer(instruction, next, registers)
+                    } else {
+                        next
+                    };
+                    return Ok(Step::Retired);
+                }
                 if instruction & 0xff00_0f10 == 0xee00_0f10 {
                     if bus.trace_instructions() {
                         bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
@@ -2315,25 +2372,11 @@ impl Cpu {
                         next = self.undefined(next, registers);
                     }
                 }
-                _ if self.is_v8r()
-                    && instruction & 0x0fe0_0fff == 0x0ee0_0a10
-                    && matches!(rn, 0 | 5..=8) =>
+                _ if instruction & 0x0fef_0fff == 0x0ee8_0a10
+                    || self.is_v8r() && instruction & 0x0fe0_0fff == 0x0ee0_0a10
+                        && matches!(rn, 0 | 5..=7) =>
                 {
-                    if self.cpsr & 31 == 0x10 || rd == 15 {
-                        next = self.undefined(next, registers);
-                    } else if instruction & (1 << 20) != 0 {
-                        registers[rd] = match rn {
-                            0 => 0x4103_4023,
-                            5 => 0x0000_0043,
-                            6 => 0x1211_1111,
-                            7 => 0x1011_0222,
-                            _ => self.fpexc,
-                        };
-                    } else if rn == 8 {
-                        self.fpexc = (registers[rd] & 0xc000_0000) | 0x700;
-                    } else {
-                        next = self.undefined(next, registers);
-                    }
+                    next = self.vfp_system_transfer(instruction, next, registers);
                 }
                 _ if self.is_v8r()
                     && Thumb::is_fpu_instruction(
