@@ -93,12 +93,24 @@ fn lanes(word: u32, left: u128, right: u128) -> Option<u128> {
             (0..count).map(|i| lane_at(left, i)).min()?,
         0x2e30_a800 if size < 3 && (quad || size < 2) =>
             (0..count).map(|i| lane_at(left, i)).max()?,
-        _ if word & 0xbf20_fc00 == 0x0e20_bc00 && count > 1 => {
+        _ if matches!(word & 0xbf20_fc00,
+            0x0e20_bc00 | 0x0e20_a400 | 0x0e20_ac00 | 0x2e20_a400 | 0x2e20_ac00)
+            && count > 1 && (size < 3 || word & 0xbf20_fc00 == 0x0e20_bc00) =>
+        {
+            let operation = word & 0xbf20_fc00;
             (0..count).fold(0, |result, index| {
                 let source = if index < count / 2 { left } else { right };
                 let i = (index % (count / 2)) * 2;
-                let sum = (lane_at(source, i) + lane_at(source, i + 1)) & lane_mask;
-                result | sum << (index * element)
+                let (first, second) = (lane_at(source, i), lane_at(source, i + 1));
+                let lane = match operation {
+                    0x0e20_bc00 => (first + second) & lane_mask,
+                    0x0e20_a400 => if signed(first) > signed(second) { first } else { second },
+                    0x0e20_ac00 => if signed(first) < signed(second) { first } else { second },
+                    0x2e20_a400 => first.max(second),
+                    0x2e20_ac00 => first.min(second),
+                    _ => unreachable!(),
+                };
+                result | lane << (index * element)
             })
         }
         _ => return None,
