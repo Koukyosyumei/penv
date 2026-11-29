@@ -110,8 +110,14 @@ class Bus:
     def LoadBinary(self, filename, address):
         rpc(f'load-binary {os.fsencode(filename).hex()} {address}')
 
+class TimeSource:
+    @property
+    def ElapsedVirtualTime(self):
+        return rpc('elapsed-virtual-time')
+
 class Machine:
     SystemBus = Bus()
+    LocalTimeSource = TimeSource()
     def InfoLog(self, message, *args):
         if args:
             message = message.format(*args)
@@ -155,10 +161,22 @@ class CPU(Credential):
             message = message.format(*args)
         rpc('log ' + str(level) + ' ' + message.encode().hex())
 
+legacy_imports = {
+    'SimpleHTTPServer': 'http.server',
+    'SocketServer': 'socketserver',
+}
+
+def compatible_import(name, globals=None, locals=None, fromlist=(), level=0):
+    module = legacy_imports.get(name) if level == 0 else None
+    if module is not None:
+        return builtins.__import__(module, globals, locals, fromlist or ('__name__',))
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
 level = SimpleNamespace(Noisy=-1, Debug=0, Info=1, Warning=2, Error=3)
 cpu = CPU(sys.argv[2])
 scope = dict(machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
-             System=sys.modules['System'])
+             System=sys.modules['System'],
+             __builtins__=dict(vars(builtins), __import__=compatible_import))
 request = SimpleNamespace(Value=0)
 program = compile(sys.argv[1], '<CPU hook>', 'exec')
 print('ready', flush=True)
@@ -234,7 +252,7 @@ pub(crate) struct Hook {
 }
 
 pub(crate) fn symbol(file: &Path, name: &str) -> Result<u64, String> {
-    symbol_addresses(file, name)?.into_iter().next()
+    symbol_addresses(file, name, false)?.into_iter().next()
         .ok_or_else(|| format!("symbol {name:?} not found"))
 }
 
@@ -249,7 +267,7 @@ pub(crate) fn symbol_at_in_files<'a>(
 ) -> Result<u64, String> {
     let mut addresses = Vec::new();
     for file in files {
-        addresses.extend(symbol_addresses(file, name)?);
+        addresses.extend(symbol_addresses(file, name, true)?);
     }
     addresses.sort_unstable();
     addresses.dedup();
@@ -262,14 +280,19 @@ pub(crate) fn symbol_at_in_files<'a>(
     }
 }
 
-fn symbol_addresses(file: &Path, name: &str) -> Result<Vec<u64>, String> {
+fn symbol_addresses(file: &Path, name: &str, normalize_thumb: bool) -> Result<Vec<u64>, String> {
     let mut source = File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut ident = [0; 5];
+    let mut ident = [0; 20];
     source.read_exact(&mut ident).map_err(|e| e.to_string())?;
     source.rewind().map_err(|e| e.to_string())?;
-    match &ident {
-        b"\x7fELF\x01" => Ok(crate::image::find_symbols(source, &[name])?
-            .into_iter().map(|(_, address)| u64::from(address)).collect()),
+    match &ident[..5] {
+        b"\x7fELF\x01" => {
+            // Renode records the Thumb state separately from the symbol address.
+            let arm = u16::from_le_bytes([ident[18], ident[19]]) == 40;
+            let thumb_bit = u32::from(arm && normalize_thumb);
+            Ok(crate::image::find_symbols(source, &[name])?
+                .into_iter().map(|(_, address)| u64::from(address & !thumb_bit)).collect())
+        }
         b"\x7fELF\x02" => {
             let mut image = Vec::new();
             source.read_to_end(&mut image).map_err(|e| e.to_string())?;
@@ -409,6 +432,9 @@ impl Hook {
                     self.monitor_output = decode(argument)?;
                     return Ok(Some(1));
                 }
+                "elapsed-virtual-time" => Ok(crate::monitor::monitor_timestamp(
+                    bus.monitor_time_ns(bus.uart_clock_step),
+                )),
                 "size" => decode(argument).and_then(|name| bus.scoped_peripheral_size(&name))
                     .map(|size| size.to_string()),
                 "lookup" => (|| {

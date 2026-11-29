@@ -134,7 +134,7 @@ pub struct Machine {
     pub(crate) monitor_single_step_blocking: bool,
     pub bus: Bus,
     pub primary: Hart,
-    pub function_symbols: Option<BTreeMap<u32, String>>,
+    pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
     secondary: Vec<Hart>,
     next_hart: usize,
     pc_trace: Option<(usize, PcTrace)>,
@@ -147,6 +147,8 @@ pub struct Machine {
     pub(crate) monitor_firmware: Option<std::path::PathBuf>,
     pub(crate) monitor_platform_root: Option<std::path::PathBuf>,
     pub(crate) monitor_symbol_files: Vec<std::path::PathBuf>,
+    pub(crate) monitor_firmware_symbols: bool,
+    pub(crate) monitor_scoped_symbols: BTreeMap<String, Vec<std::path::PathBuf>>,
     pub(crate) monitor_platform: Option<std::path::PathBuf>,
     pub(crate) monitor_asset_dir: Option<std::path::PathBuf>,
     pub(crate) monitor_quantum: u64,
@@ -216,6 +218,7 @@ pub struct Hart {
     pub rv64: Option<Box<Rv64>>,
     pub(crate) arm32: Option<Box<crate::arm32::Cpu>>,
     busy_wait: Option<BusyWait>,
+    arm_function_log: Option<ArmFunctionLog>,
     zacas: bool,
     zabha: bool,
     zaamo: bool,
@@ -267,10 +270,19 @@ pub enum CpuResetKind {
     Machine,
 }
 
+#[derive(Clone)]
+struct ArmFunctionLog {
+    deduplicate: bool,
+    functions_only: bool,
+    last_symbol: Option<u32>,
+    previous_pc: Option<u32>,
+}
+
 pub(crate) enum Step {
     Retired,
     RetiredAndPaused,
     Trap,
+    CortexMExceptionReturnFault,
     AsynchronousException,
     Stop(Stop),
 }
@@ -406,6 +418,7 @@ impl Machine {
                 zicond: false,
                 rv64: None,
                 arm32: None,
+                arm_function_log: None,
                 busy_wait: None,
                 zacas: false,
                 zabha: false,
@@ -445,6 +458,8 @@ impl Machine {
             monitor_firmware: None,
             monitor_platform_root: None,
             monitor_symbol_files: Vec::new(),
+            monitor_firmware_symbols: true,
+            monitor_scoped_symbols: BTreeMap::new(),
             monitor_platform: None,
             monitor_asset_dir: None,
             monitor_quantum: DEFAULT_MONITOR_QUANTUM,
@@ -474,6 +489,23 @@ impl Machine {
             profile: None,
             adxl_events: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn set_arm_function_logging(
+        &mut self, cpu: &str, enabled: bool, deduplicate: bool, functions_only: bool,
+    ) -> Result<(), String> {
+        if self.named_hart(cpu)?.arm32.is_none() {
+            return Err("named function logging requires an AArch32 CPU".into());
+        }
+        if enabled && self.function_symbols.is_none() {
+            let file = self.monitor_firmware.as_deref().ok_or("function logging requires a loaded ELF32")?;
+            let source = std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
+            self.function_symbols = Some(crate::image::code_symbols(source)?);
+        }
+        self.named_hart(cpu)?.arm_function_log = enabled.then_some(ArmFunctionLog {
+            deduplicate, functions_only, last_symbol: None, previous_pc: None,
+        });
+        Ok(())
     }
 
     pub fn enable_function_logging(&mut self) -> Result<(), String> {
@@ -1228,16 +1260,6 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn monitor_riscv_halted(
-        &mut self, name: &str, halted: Option<bool>,
-    ) -> Result<bool, String> {
-        let hart = self.named_hart(name)?;
-        if let Some(halted) = halted {
-            hart.monitor_halted = halted;
-        }
-        Ok(hart.monitor_halted)
-    }
-
     pub(crate) fn monitor_step_native_cpu(&mut self, name: &str, steps: u64, output: &mut impl Write)
         -> Result<(Stop, u64), String>
     {
@@ -1257,7 +1279,7 @@ impl Machine {
     }
 
     pub(crate) fn monitor_symbol_address(&self, symbol: &str) -> Result<u64, String> {
-        if self.monitor_symbol_files.is_empty() {
+        if self.monitor_firmware_symbols && self.monitor_symbol_files.is_empty() {
             let path = self.monitor_firmware.as_deref().ok_or("no firmware ELF for symbol lookup")?;
             return crate::cpu_python_hook::symbol(path, symbol);
         }
@@ -1265,12 +1287,26 @@ impl Machine {
     }
 
     pub(crate) fn monitor_indexed_symbol_address(&self, symbol: &str, index: Option<i32>) -> Result<u64, String> {
-        if self.monitor_firmware.is_none() && self.monitor_symbol_files.is_empty() {
-            return Err("no firmware ELF for symbol lookup".into());
+        self.monitor_lookup_symbol(symbol, index, None)
+    }
+
+    pub(crate) fn monitor_lookup_symbol(
+        &self, symbol: &str, index: Option<i32>, context: Option<&str>,
+    ) -> Result<u64, String> {
+        if let Some(context) = context {
+            self.bus.scoped_cpu_index(context)?;
+            if let Some(files) = self.monitor_scoped_symbols.get(context) {
+                match crate::cpu_python_hook::symbol_at_in_files(
+                    files.iter().map(|file| file.as_path()), symbol, index,
+                ) {
+                    Err(error) if error.starts_with("Could not find any address for symbol: ") => {}
+                    result => return result,
+                }
+            }
         }
+        let firmware = self.monitor_firmware.as_deref().filter(|_| self.monitor_firmware_symbols);
         crate::cpu_python_hook::symbol_at_in_files(
-            self.monitor_firmware.as_deref().into_iter()
-                .chain(self.monitor_symbol_files.iter().map(|path| path.as_path())),
+            firmware.into_iter().chain(self.monitor_symbol_files.iter().map(|path| path.as_path())),
             symbol,
             index,
         )
@@ -1346,7 +1382,7 @@ impl Machine {
         Ok(())
     }
 
-    fn named_hart(&mut self, name: &str) -> Result<&mut Hart, String> {
+    pub(crate) fn named_hart(&mut self, name: &str) -> Result<&mut Hart, String> {
         if self.cpu_less {
             return Err("the platform has no CPU".into());
         }
@@ -1439,6 +1475,8 @@ impl Machine {
     pub(crate) fn set_elf32_entry(&mut self, entry: u32) {
         for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
             if hart.rv64.is_none() {
+                let name = hart.name.as_deref().unwrap_or("cpu");
+                crate::monitor_log::record(1, &format!("{name}: Setting PC value to 0x{entry:X}."));
                 hart.pc = hart.arm32.as_mut().map_or(entry, |cpu| cpu.image_entry(entry));
                 hart.pc_written = true;
             }
@@ -1528,7 +1566,9 @@ impl Machine {
         if self.is_cortex_m() && self.elapsed_steps() == 0 && self.monitor_firmware.is_none()
             && !self.primary.pc_written
         {
+            let halted = self.primary.monitor_halted;
             self.primary.reset_cortex_m(&mut self.bus)?;
+            self.primary.monitor_halted = halted;
         }
         Ok(())
     }
@@ -2771,7 +2811,7 @@ impl Machine {
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
         if remaining <= 1 || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
-            || self.halted != 0
+            || self.halted != 0 || self.bus.has_active_arm_private_timer()
             || self.cpu_paused || self.cpu_halted || self.cpu_clock_stopped
             || self.profile.is_some() || self.pc_trace.is_some() || self.recorder.is_some()
             || !self.replay.is_empty() || !self.inputs.is_empty() || !self.reset_steps.is_empty()
@@ -3080,6 +3120,9 @@ impl Machine {
             if self.halted & (1 << index) != 0 {
                 continue;
             }
+            if hart.monitor_paused {
+                continue;
+            }
             if hart.thumb.is_none() && (hart.monitor_halted
                 || (selected.is_none() && hart.monitor_single_step))
             {
@@ -3165,6 +3208,13 @@ impl Machine {
                 }
                 Step::RetiredAndPaused => return Ok((Stop::Paused, retired + 1)),
                 Step::Trap => {}
+                Step::CortexMExceptionReturnFault => {
+                    // Monitor stepping ends at the handler selected by the return
+                    // instruction, before attempting to execute its first instruction.
+                    if selected.is_some() {
+                        retired += 1;
+                    }
+                }
                 Step::AsynchronousException => {
                     // A CPU stepping command counts instructions. IRQ and FIQ entry
                     // may both happen before the next instruction can retire.
@@ -3192,7 +3242,7 @@ impl Machine {
             if self.bus.rv64_devices.reset_requested {
                 return Ok((Stop::Reset, retired));
             }
-            let paused = hart.monitor_paused;
+            let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             if self.apply_egis_reset_request()? {
                 return Ok((Stop::Reset, retired));
             }
@@ -3807,13 +3857,36 @@ impl Hart {
         elapsed_steps: u64,
         halted: bool,
         output: &mut impl Write,
-        symbols: Option<&BTreeMap<u32, String>>,
+        symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, String> {
         if let Some(cpu) = &mut self.rv64 {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
         }
         if let Some(cpu) = &mut self.arm32 {
-            return cpu.step(&mut self.pc, &mut self.registers, bus, self.slot, output);
+            let pc = self.pc;
+            let result = cpu.step(&mut self.pc, &mut self.registers, bus, self.slot, output);
+            if matches!(result, Ok(Step::Retired))
+                && let (Some(log), Some(symbols)) = (&mut self.arm_function_log, symbols)
+                && let Some((&start, symbol)) = symbols.range(..=pc).rev()
+                    .find(|(_, symbol)| !log.functions_only || symbol.function)
+            {
+                let previous_pc = log.previous_pc.replace(pc);
+                let offset = pc - start;
+                let at_branch_target = previous_pc.is_none_or(|prev| !matches!(pc.wrapping_sub(prev), 2 | 4));
+                if (symbol.size == 0 || offset < symbol.size)
+                    && if log.deduplicate { log.last_symbol != Some(start) }
+                       else { at_branch_target || log.last_symbol != Some(start) }
+                {
+                    log.last_symbol = Some(start);
+                    let name = &symbol.name;
+                    let label = if offset == 0 { format!("{name} (entry)") }
+                        else if symbol.size == 0 { format!("{name}+0x{offset:X} (guessed)") }
+                        else { name.clone() };
+                    let cpu = self.name.as_deref().unwrap_or("cpu");
+                    crate::monitor_log::record(1, &format!("{cpu}: Entering function {label} at 0x{pc:X}"));
+                }
+            }
+            return result;
         }
         if self.thumb.is_some() && bus.reset_cortex_m_if_requested(false) {
             self.reset_cortex_m(bus)?;
@@ -3912,6 +3985,7 @@ impl Hart {
                     ThumbStep::Retired => Step::Retired,
                     ThumbStep::Breakpoint => Step::Stop(Stop::Ebreak),
                     ThumbStep::Exception => Step::Trap,
+                    ThumbStep::ExceptionReturnFault => Step::CortexMExceptionReturnFault,
                     ThumbStep::Semihosting(exit) => Step::Stop(Stop::Semihosting(exit)),
                 })
                 .map_err(|error| format!("pc={:#010x}: {error}", self.pc));
@@ -4147,7 +4221,7 @@ impl Hart {
         &mut self,
         bus: &mut Bus,
         output: &mut impl Write,
-        symbols: Option<&BTreeMap<u32, String>>,
+        symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, Fault> {
         let pc = self.pc;
         if self.csr.address_trigger_matches(pc, crate::pmp::EXECUTE) {
@@ -4181,7 +4255,7 @@ impl Hart {
             };
         }
         if let Some(name) = symbols.and_then(|symbols| symbols.get(&pc)) {
-            let message = format!("Entering function {name} at 0x{pc:X}");
+            let message = format!("Entering function {} at 0x{pc:X}", name.name);
             crate::monitor_log::record(1, &message);
             if bus.monitor_log_enabled(1) {
                 eprintln!("{message}");
@@ -7589,6 +7663,25 @@ mem: Memory.MappedMemory @ sysbus 0x1000 {{ size: 0x40000 }}
         machine.monitor_single_step_blocking = false;
         assert_eq!(machine.run(2, &mut output).unwrap(), (Stop::Limit, 1));
         assert_eq!(machine.primary.pc, RAM_BASE + 4);
+        assert_eq!(machine.secondary[0].pc, RAM_BASE + 4);
+    }
+
+    #[test]
+    fn paused_secondary_hart_does_not_execute_or_stall_the_primary() {
+        let mut machine = Machine::new(32).unwrap();
+        machine.configure_harts(2);
+        for word in machine.bus.memory(RAM_BASE, 16).unwrap().chunks_exact_mut(4) {
+            word.copy_from_slice(&0x0000_0013u32.to_le_bytes());
+        }
+        machine.secondary[0].monitor_paused = true;
+        let mut output = std::io::sink();
+        assert_eq!(machine.run(4, &mut output).unwrap(), (Stop::Limit, 2));
+        assert_eq!(machine.primary.pc, RAM_BASE + 8);
+        assert_eq!(machine.secondary[0].pc, RAM_BASE);
+
+        machine.secondary[0].monitor_paused = false;
+        assert_eq!(machine.run(2, &mut output).unwrap(), (Stop::Limit, 2));
+        assert_eq!(machine.primary.pc, RAM_BASE + 12);
         assert_eq!(machine.secondary[0].pc, RAM_BASE + 4);
     }
 

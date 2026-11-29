@@ -418,15 +418,15 @@ impl Peripheral {
         }
     }
 
-    pub fn attach_camera(&mut self, gpio: u32, pin: u32) {
+    pub fn attach_camera(&mut self, name: String, gpio: u32, pin: u32) {
         if let Device::Spi(spi) = &mut self.device {
-            spi.attach_camera(gpio, pin);
+            spi.attach_camera(name, gpio, pin);
         }
     }
 
-    pub fn set_camera_image(&mut self, image: &mut Option<Vec<u8>>) -> bool {
+    pub fn set_camera_image(&mut self, name: Option<&str>, image: &mut Option<Vec<u8>>) -> bool {
         match &mut self.device {
-            Device::Spi(spi) => spi.set_camera_image(image),
+            Device::Spi(spi) => spi.set_camera_image(name, image),
             _ => false,
         }
     }
@@ -494,6 +494,7 @@ impl Peripheral {
     pub fn attach_lis2ds12(
         &mut self,
         address: u32,
+        name: String,
         acceleration: [f64; 3],
         gpio: u32,
         pin: u8,
@@ -501,8 +502,9 @@ impl Peripheral {
         let Device::Twi(twi) = &mut self.device else {
             return Err("LIS2DS12 requires TWI".into());
         };
-        twi.attach(
+        twi.attach_named(
             address,
+            name,
             twi::Target::Lis2ds12(Box::new(lis2ds12::Lis2ds12::new(acceleration, gpio, pin))),
         )
     }

@@ -795,6 +795,12 @@ pub fn load(path: &Path, root: Option<&Path>, stm32f0_console: bool) -> Result<M
             }
         }
         for led in gpio_leds {
+            if let Some((parent, _)) = led.registration.as_deref().and_then(|value| value.split_once(char::is_whitespace))
+                && entries.iter().any(|gpio| gpio.name == parent && gpio.model == "GPIOPort.NRF52840_GPIO")
+            {
+                nrf52840::map_gpio_attachment(led, &entries, &mut machine.bus)?;
+                continue;
+            }
             let invert = keys(led, &["invert"])?
                 .first()
                 .map_or(Ok(false), |(_, value)| value.parse())

@@ -7,6 +7,22 @@ const RX_TIMEOUT: u32 = 1 << 8;
 const TX_OVERFLOW: u32 = 1 << 12;
 const IRQ_FLAGS: u32 = 0x1d3f;
 
+pub(crate) struct MappedCadenceUart {
+    pub name: String,
+    pub base: u32,
+    pub gic_input: Option<usize>,
+    pub registers: CadenceUart,
+}
+
+impl MappedCadenceUart {
+    pub const SIZE: u32 = 0x80;
+
+    pub fn offset(&self, address: u32) -> Option<u64> {
+        let offset = address.checked_sub(self.base)?;
+        (offset < Self::SIZE).then_some(u64::from(offset))
+    }
+}
+
 pub struct CadenceUart {
     capacity: usize,
     clear_on_read: bool,

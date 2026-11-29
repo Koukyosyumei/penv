@@ -85,6 +85,7 @@ pub struct Session {
     seed: u32,
     memory_symbols: HashMap<String, std::collections::BTreeSet<(u64, u64)>>,
     named_machines: NamedMachines,
+    host_terminals: HashMap<String, crate::host_pty::HostPty>,
     python: Option<crate::cpu_python_hook::SharedHook>,
     led_testers: Vec<(Option<String>, String, u64)>,
     uart_testers: Vec<(Option<String>, usize)>,
@@ -373,6 +374,19 @@ impl Session {
         }
         let address = crate::parse_address(resolve(&self.variables, address).ok()?).ok()?;
         Some((name.strip_prefix("sysbus.").unwrap_or(name), address))
+    }
+
+    fn clear_emulation(&mut self, machine: &mut Machine) {
+        let mut empty = Machine::without_default_ram();
+        empty.cpu_less = true;
+        empty.empty_monitor = true;
+        empty.monitor_asset_dir = machine.monitor_asset_dir.take();
+        *machine = empty;
+        let origin = self.variables.remove("global.ORIGIN");
+        *self = Self::default();
+        if let Some(origin) = origin {
+            self.variables.insert("global.ORIGIN".into(), origin);
+        }
     }
 
     fn create_named_machine(&mut self, machine: &mut Machine, requested: Option<&str>) -> Result<(), String> {
@@ -1055,6 +1069,9 @@ enum Action {
     MonitorEcho(String, PathBuf),
     SaveMemory(SnapshotPath, bool),
     ClearMemory,
+    LogFile(PathBuf),
+    ArmFunctionLog(String, bool, bool, bool),
+    UartFileBackend(String, PathBuf, bool),
     LoadMemory(SnapshotPath),
     SetMachineCleared(bool),
     FindBytes(FindBytes),
@@ -1063,7 +1080,8 @@ enum Action {
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf),
     LoadMonitorBinary(Asset, u64, PathBuf),
-    LoadMonitorSymbols(Asset, PathBuf),
+    LoadMonitorSymbols(Asset, PathBuf, Option<String>),
+    ClearMonitorSymbols(Option<String>),
     DisassembleBlock(String, Option<u64>, usize, String),
     BusEndianness,
     BusWhatIsAt(u64, Option<String>),
@@ -1141,13 +1159,15 @@ enum Action {
     CpuNonsecureVectorTable(String, u32),
     NvicLockup(String, bool),
     NvicSignal(String, String),
-    SymbolAddress(String, Option<i32>),
+    SymbolAddress(String, Option<i32>, Option<String>),
     I2cSensorProperty(String, String, String),
     I2cAcceleration(String, usize, i32, bool),
     I2cAccelerationFeed(String, PathBuf, bool),
+    CameraImageSource(String, Asset, PathBuf),
+    I2cAngularRateFeed(String, PathBuf),
     I2cAccelerationRead(String, usize),
     I2cSampleRate(String, u32),
-    UsartWriteChar(String, u8),
+    UartWriteChar(String, u8),
     BusFaultingProperty(String, String, String),
     AllowPrivates(bool),
     MachineReset(Vec<ResetHook>),
@@ -1464,7 +1484,6 @@ fn run_commands<'a>(
         }
     }
     let mut retired = 0;
-    let mut host_terminals = HashMap::new();
     let mut cleared = false;
     for command in commands {
         if !matches!(command.action, Action::PlatformFragment(..)) {
@@ -1512,8 +1531,9 @@ fn run_commands<'a>(
                     match &command.action {
                         Action::LoadMonitorElf(asset, _, root)
                         | Action::LoadMonitorBinary(asset, _, root)
-                        | Action::LoadMonitorSymbols(asset, root)
-                        | Action::LoadScopedHex(asset, _, root) => {
+                        | Action::LoadMonitorSymbols(asset, root, _)
+                        | Action::LoadScopedHex(asset, _, root)
+                        | Action::CameraImageSource(_, asset, root) => {
                             asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                         }
                         _ => {}
@@ -1568,7 +1588,7 @@ fn run_commands<'a>(
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 load_monitor_elf(machine, path, *virtual_addresses).map(|()| None)
             }
-            Action::LoadMonitorSymbols(asset, root) => {
+            Action::LoadMonitorSymbols(asset, root, context) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 let mut file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 let mut ident = [0; 5];
@@ -1577,8 +1597,24 @@ fn run_commands<'a>(
                 if !matches!(&ident, b"\x7fELF\x01" | b"\x7fELF\x02") {
                     return Err(format!("{}: LoadSymbolsFrom requires ELF", path.display()));
                 }
-                if !machine.monitor_symbol_files.contains(&path) {
-                    machine.monitor_symbol_files.push(path);
+                let files = if let Some(context) = context {
+                    machine.bus.scoped_cpu_index(context)?;
+                    machine.monitor_scoped_symbols.entry(context.clone()).or_default()
+                } else {
+                    &mut machine.monitor_symbol_files
+                };
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+                Ok(None)
+            }
+            Action::ClearMonitorSymbols(context) => {
+                if let Some(context) = context {
+                    machine.bus.scoped_cpu_index(context)?;
+                    machine.monitor_scoped_symbols.remove(context);
+                } else {
+                    machine.monitor_symbol_files.clear();
+                    machine.monitor_firmware_symbols = false;
                 }
                 Ok(None)
             }
@@ -1789,7 +1825,7 @@ fn run_commands<'a>(
                     .map_err(|e| e.to_string())
                     .map(|()| None)
             }
-            Action::CreateHostPty(name, path, force) => match host_terminals.entry(name) {
+            Action::CreateHostPty(name, path, force) => match session.host_terminals.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(_) => {
                     Err(format!("host terminal {name:?} already exists"))
                 }
@@ -1913,6 +1949,7 @@ fn run_commands<'a>(
                 } else if machine.monitor_is_active() {
                     "Emulation is already started. Ignoring command"
                 } else {
+                    machine.prepare_monitor_cortex_run()?;
                     machine.set_monitor_active(true);
                     "Starting emulation..."
                 };
@@ -2060,17 +2097,8 @@ fn run_commands<'a>(
                     Ok(None)
                 })
             }
-            Action::CpuHalted(cpu, requested) if !machine.is_cortex_m() => {
-                machine.monitor_riscv_halted(cpu, *requested).and_then(|state| {
-                    if requested.is_none() {
-                        let state = if state { "True" } else { "False" };
-                        writeln!(output.output, "{state}").map_err(|error| error.to_string())?;
-                    }
-                    Ok(None)
-                })
-            }
             Action::CpuPaused(cpu, requested) | Action::CpuHalted(cpu, requested) => {
-                machine.cortex_m_monitor_cpu(cpu).and_then(|hart| {
+                machine.named_hart(cpu).and_then(|hart| {
                     let paused = matches!(command.action, Action::CpuPaused(..));
                     if let Some(requested) = requested {
                         let state = if paused { &mut hart.monitor_paused } else { &mut hart.monitor_halted };
@@ -2079,7 +2107,7 @@ fn run_commands<'a>(
                     } else {
                         let state = if paused { hart.monitor_paused } else { hart.monitor_is_halted() };
                         let value = if state { "True" } else { "False" };
-                        writeln!(output.reply(), "{value}")
+                        write!(output.reply(), "{value}\r\n")
                             .map_err(|e| e.to_string())
                             .map(|()| None)
                     }
@@ -2153,6 +2181,9 @@ fn run_commands<'a>(
                 crate::network_repl::write_peripheral_map(platform, Some(root), path).map(|()| None)
             }
             Action::PeripheralList => {
+                if !machine.empty_monitor {
+                    writeln!(output.reply(), "sysbus").map_err(|error| error.to_string())?;
+                }
                 for name in machine.bus.monitor_bus_device_names() {
                     writeln!(output.reply(), "{name}").map_err(|error| error.to_string())?;
                 }
@@ -2212,6 +2243,11 @@ fn run_commands<'a>(
                         .map_err(|error| error.to_string())
                 }
             }
+            Action::LogFile(path) => crate::monitor_log::open_file(path).map(|()| None),
+            Action::ArmFunctionLog(cpu, enabled, deduplicate, functions_only) =>
+                machine.set_arm_function_logging(cpu, *enabled, *deduplicate, *functions_only).map(|()| None),
+            Action::UartFileBackend(target, path, create) =>
+                machine.bus.uart_file_backend(target, path, *create).map(|()| None),
             Action::ScriptLog(level, message) => {
                 crate::monitor_log::record(*level, message);
                 Ok(None)
@@ -2390,20 +2426,32 @@ fn run_commands<'a>(
             Action::I2cAcceleration(target, axis, value, default) => {
                 if let Ok(sensor) = machine.bus.lis2dw12(target) {
                     sensor.set_axis(*axis, *value, *default);
-                } else if !default {
-                    let property = ["AccelerationX", "AccelerationY", "AccelerationZ"][*axis];
+                } else {
+                    let property = if *default {
+                        ["DefaultAccelerationX", "DefaultAccelerationY", "DefaultAccelerationZ"][*axis]
+                    } else {
+                        ["AccelerationX", "AccelerationY", "AccelerationZ"][*axis]
+                    };
                     let value = (f64::from(*value) / 1_000_000.0).to_string();
                     machine.bus.set_i2c_sensor_property(target, property, &value)?;
-                } else {
-                    return Err(format!("unknown LIS2DW12 sensor {target:?}"));
                 }
                 Ok(None)
             }
             Action::I2cAccelerationFeed(target, path, multi_frequency) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
-                machine.bus.lis2dw12(target).and_then(|sensor| sensor.feed(path, now_ns, *multi_frequency))
-                    .map(|()| None)
+                if !multi_frequency && let Ok(sensor) = machine.bus.find_imu(target) {
+                    sensor.feed_resd(path, false).map(|()| None)
+                } else {
+                    machine.bus.lis2dw12(target)?.feed(path, now_ns, *multi_frequency).map(|()| None)
+                }
             }
+            Action::CameraImageSource(target, asset, root) => {
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                let image = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                machine.bus.set_nrf_camera_source(Some(target), image).map(|()| None)
+            }
+            Action::I2cAngularRateFeed(target, path) =>
+                machine.bus.find_imu(target)?.feed_resd(path, true).map(|()| None),
             Action::I2cAccelerationRead(target, axis) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
                 let value = machine.bus.lis2dw12(target)?.axis(*axis, now_ns);
@@ -2412,8 +2460,8 @@ fn run_commands<'a>(
             }
             Action::BusFaultingProperty(target, property, value) =>
                 machine.bus.set_bus_faulting_property(target, property, value).map(|()| None),
-            Action::UsartWriteChar(target, value) =>
-                machine.bus.write_usart_char(target, *value).map(|()| None),
+            Action::UartWriteChar(target, value) =>
+                machine.bus.write_uart_char(target, *value).map(|()| None),
             Action::I2cSampleRate(target, rate) => {
                 if !session.allow_privates {
                     return Err("setting the sensor sample rate requires allowPrivates".into());
@@ -2430,8 +2478,8 @@ fn run_commands<'a>(
                 machine.bus.set_stm32l0_voltage(target, *voltage).map(|()| None),
             Action::I2cSensorProperty(target, property, value) =>
                 machine.bus.set_i2c_sensor_property(target, property, value).map(|()| None),
-            Action::SymbolAddress(symbol, index) => (|| {
-                let address = machine.monitor_indexed_symbol_address(symbol, *index)?;
+            Action::SymbolAddress(symbol, index, context) => (|| {
+                let address = machine.monitor_lookup_symbol(symbol, *index, context.as_deref())?;
                 writeln!(output.reply(), "0x{address:x}").map_err(|error| error.to_string())?;
                 Ok(None)
             })(),
@@ -2461,17 +2509,26 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::MachineReset(hooks) => machine.reset_cortex_m_machine().and_then(|()| {
+            Action::MachineReset(hooks) => (|| {
+                let mut live_hooks = Vec::new();
+                let hooks = if hooks.is_empty() && let Some(body) = session.macros.get("reset") {
+                    read_reset_hooks(body, &mut live_hooks)?;
+                    live_hooks.as_slice()
+                } else {
+                    hooks.as_slice()
+                };
+                machine.reset_cortex_m_machine()?;
                 for hook in hooks {
                     match hook {
                         ResetHook::Sleep(duration) => std::thread::sleep(*duration),
                         ResetHook::Log(message) => {
+                            crate::monitor_log::record(1, message);
                             writeln!(output.output, "{message}").map_err(|e| e.to_string())?;
                         }
                     }
                 }
                 Ok(None)
-            }),
+            })(),
             Action::ReadScalar(address, width) => width
                 .read(machine, *address)
                 .and_then(|value| {
@@ -3133,6 +3190,7 @@ fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: boo
         machine.validate_entry()?;
     }
     machine.monitor_firmware = Some(path);
+    machine.monitor_firmware_symbols = true;
     Ok(())
 }
 
@@ -3208,6 +3266,11 @@ pub fn serve(
             continue;
         }
         let text = command.trim();
+        if text == "Clear" {
+            session.clear_emulation(machine);
+            frame(&mut output, "OK", &[]).map_err(|error| error.to_string())?;
+            continue;
+        }
         if let Some(result) = live_load_elf(machine, text, &session, root, assets) {
             let reply = match result {
                 Ok(()) => frame(&mut output, "OK", &[]),
@@ -3601,7 +3664,7 @@ fn trivial_uart_snapshot_repl(address: u32, uart: &str) -> Result<String, String
     Ok(format!("{uart}: UART.TrivialUart @ sysbus {address:#x}"))
 }
 
-fn monitor_timestamp(ns: u128) -> String {
+pub(crate) fn monitor_timestamp(ns: u128) -> String {
     let seconds = ns / 1_000_000_000;
     format!("{:02}:{:02}:{:02}.{:09}",
         seconds / 3600, seconds / 60 % 60, seconds % 60, ns % 1_000_000_000)
@@ -4449,7 +4512,7 @@ fn emulation_started_reply(started: bool) -> &'static str {
 }
 
 fn is_console_action(action: &Action) -> bool {
-    matches!(action, Action::ReadLogLevels | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
+    matches!(action, Action::ReadLogLevels | Action::LogFile(..) | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
 }
 
 fn is_log_capture_setup(action: &Action) -> bool {
@@ -4483,6 +4546,7 @@ pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), St
     for command in &boot.runtime {
         match &command.action {
             Action::ReadLogLevels => {}
+            Action::LogFile(path) => crate::monitor_log::open_file(path)?,
             Action::ScriptLog(level, message) => crate::monitor_log::record(*level, message),
             Action::LogLevel(level) => crate::monitor_log::set_level(*level),
             Action::LastLog(count) => write_last_log(*count, output)?,
@@ -4878,6 +4942,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                     Some("cs") if ["BusFaultingPeripheral.cs", "UnimplementedRegistersPeripheral.cs", "SubobjectTester.cs"]
                         .iter().any(|file| fs::canonicalize(root.join("tests/unit-tests").join(file))
                             .is_ok_and(|native| fs::canonicalize(&included).is_ok_and(|source| source == native))) => {}
+                    Some("repl") if is_empty_platform_file(&included) => {}
                     Some("repl" | "cs" | "py") => {
                         return Err(error("unsupported command: include needs an available loader"));
                     }
@@ -4968,10 +5033,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
             && *command_line == line + 1
             && let Some(body) = state.macros.get("reset")
         {
-            for (index, command) in &body.commands {
-                parse_reset_hooks(command.trim(), hooks)
-                    .map_err(|e| format!("{}:{}: {e}", body.script.display(), index + 1))?;
-            }
+            read_reset_hooks(body, hooks)?;
         }
     }
     if let Some(previous_origin) = previous_origin {
@@ -5300,6 +5362,24 @@ fn resolve<'a>(variables: &'a HashMap<String, String>, mut value: &'a str) -> Re
     Ok(value)
 }
 
+fn symbol_context(token: &str) -> Result<String, String> {
+    let value = token.strip_prefix("context=").ok_or("expected context=<cpu>")?;
+    let value = unquote(value);
+    let name = value.strip_prefix("sysbus.").unwrap_or(value);
+    if name.is_empty() {
+        return Err("expected a CPU name for symbol context".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn read_reset_hooks(body: &Macro, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
+    for (index, command) in &body.commands {
+        parse_reset_hooks(command.trim(), hooks)
+            .map_err(|error| format!("{}:{}: {error}", body.script.display(), index + 1))?;
+    }
+    Ok(())
+}
+
 fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(), String> {
     while !commands.is_empty() && !commands.starts_with('#') {
         let (verb, argument) = commands
@@ -5500,9 +5580,16 @@ fn execute(
     {
         return Err(format!("No such command or device: {}", words[0]));
     }
+    if let ["machine", "LoadPlatformDescription", value] = words
+        && *machine && boot.has_platform()
+        && platform_path(value, script, root, variables).is_ok_and(|path| is_empty_platform_file(&path))
+    {
+        return Ok(());
+    }
     match words {
         [] => return Ok(()),
         ["using", "sysbus"] => return Ok(()),
+        ["Clear"] if !*machine && !boot.has_platform() => return Ok(()),
         ["mach" | "machine", "set", selector] if !boot.session.machine_cleared && !boot.multiple_machines => {
             return validate_machine_selection(selector, variables, boot.session.machine.as_deref(), *machine);
         }
@@ -5667,6 +5754,14 @@ fn execute(
             let axis = match *axis { "AccelerationX" => 0, "AccelerationY" => 1, _ => 2 };
             Some(Action::I2cAccelerationRead(resolve(target)?.into(), axis))
         }
+        [target, "ImageSource", file] if boot.started => {
+            let path = monitor_path_token(resolve(file)?).ok_or("expected @camera-image-path")?;
+            Some(Action::CameraImageSource(resolve(target)?.into(), Asset::new(path, script), root.to_owned()))
+        }
+        [target, "FeedAngularRateSamplesFromRESD", file] => {
+            let path = resolve(file)?.strip_prefix('@').ok_or("expected @RESD-path")?;
+            Some(Action::I2cAngularRateFeed(resolve(target)?.into(), PathBuf::from(path_value(path))))
+        }
         [target, "FeedAccelerationSamplesFromRESD", file, options @ ..] => {
             let path = resolve(file)?.strip_prefix('@').ok_or("expected @RESD-path")?;
             let multi = match options {
@@ -5717,6 +5812,29 @@ fn execute(
         ["cpu" | "sysbus.cpu", "PerformanceInMips", value] if boot.started || !boot.runtime.is_empty() => {
             let mips = resolve(value)?.parse().map_err(|_| "PerformanceInMips requires a positive integer")?;
             Some(Action::CpuMips(mips))
+        }
+        [target, operation @ ("CreateFileBackend" | "CloseFileBackend"), value, flush @ ..]
+            if flush.is_empty() || *operation == "CreateFileBackend" && flush.len() == 1 =>
+        {
+            if let Some(value) = flush.first() {
+                parse_tester_bool(resolve(value)?)?;
+            }
+            let path = snapshot_path(value, monitor_origin(variables), variables)?;
+            Some(Action::UartFileBackend(resolve(target)?.into(), path, *operation == "CreateFileBackend"))
+        }
+        [cpu, "LogFunctionNames", enable, options @ ..]
+            if options.len() <= 2 && (!options.is_empty() || boot.started || !matches!(*cpu, "cpu" | "sysbus.cpu")) =>
+        {
+            let enabled = parse_tester_bool(resolve(enable)?)?;
+            let deduplicate = options.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(false);
+            let functions_only = options.get(1).map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            Some(Action::ArmFunctionLog(resolve(cpu)?.trim_start_matches("sysbus.").into(), enabled, deduplicate, functions_only))
+        }
+        ["logFile" | "logF", value, flush @ ..] if flush.len() <= 1 => {
+            if let Some(value) = flush.first() {
+                parse_tester_bool(resolve(value)?)?;
+            }
+            Some(Action::LogFile(snapshot_path(value, monitor_origin(variables), variables)?))
         }
         ["log", value, level @ ..] if level.len() <= 1 => {
             let value = resolve(value)?;
@@ -5972,9 +6090,17 @@ fn execute(
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             Some(Action::LoadMonitorElf(Asset::new(file, script), load_elf_address_mode(options)?, root.to_owned()))
         }
-        ["sysbus", "LoadSymbolsFrom", value] if boot.started => {
+        ["sysbus", "LoadSymbolsFrom", value, context @ ..] if boot.started && context.len() <= 1 => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @symbol-path")?;
-            Some(Action::LoadMonitorSymbols(Asset::new(file, script), root.to_owned()))
+            Some(Action::LoadMonitorSymbols(
+                Asset::new(file, script), root.to_owned(),
+                context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
+            ))
+        }
+        ["sysbus", "ClearSymbols", context @ ..] if context.len() <= 1 => {
+            Some(Action::ClearMonitorSymbols(
+                context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
+            ))
         }
         ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
@@ -6391,7 +6517,7 @@ fn execute(
         [target, "WriteChar", value] => {
             let value = u8::try_from(crate::parse_address(resolve(value)?)?)
                 .map_err(|_| "expected a byte for WriteChar")?;
-            Some(Action::UsartWriteChar(resolve(target)?.into(), value))
+            Some(Action::UartWriteChar(resolve(target)?.into(), value))
         }
         ["addMemorySymbol", name, address, size] => {
             let name = unquote(resolve(name)?);
@@ -6512,6 +6638,7 @@ fn execute(
         }
         [target, property @ ("Temperature" | "Humidity" | "Pressure" | "SerialNumber"
             | "UncompensatedPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
+            | "DefaultAngularRateX" | "DefaultAngularRateY" | "DefaultAngularRateZ"
             | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"), value]
             if target.trim_start_matches("sysbus.").contains('.') =>
         {
@@ -6538,10 +6665,20 @@ fn execute(
             }).collect::<Result<_, _>>()?;
             Some(Action::EnableZephyrMode(cpu.into(), excluded))
         }
-        ["sysbus", "GetSymbolAddress", symbol, index @ ..] if index.len() <= 1 => {
-            let index = index.first().map(|value| resolve(value)?.parse()
-                .map_err(|_| "invalid symbol index".to_owned())).transpose()?;
-            Some(Action::SymbolAddress(unquote(resolve(symbol)?).to_owned(), index))
+        ["sysbus", "GetSymbolAddress", symbol, options @ ..] if options.len() <= 2 => {
+            let mut context = None;
+            let mut index = None;
+            for option in options {
+                let option = resolve(option)?;
+                if option.starts_with("context=") && context.is_none() {
+                    context = Some(symbol_context(option)?);
+                } else if index.is_none() {
+                    index = Some(option.parse().map_err(|_| "invalid symbol index")?);
+                } else {
+                    return Err("duplicate symbol lookup option".into());
+                }
+            }
+            Some(Action::SymbolAddress(unquote(resolve(symbol)?).to_owned(), index, context))
         }
         [target, "VectorTableOffset", expression] if expression.starts_with('`') && expression.ends_with('`') => {
             let expression = &expression[1..expression.len() - 1];
@@ -6988,7 +7125,7 @@ fn execute(
         ["machine" | "mach", "InfoLog", message] => Some(Action::ScriptLog(
             1, unquote(resolve(message)?).to_owned(),
         )),
-        ["emulation", "SetAdvanceImmediately", value] => Some(Action::SetAdvanceImmediately(
+        ["emulation" | "machine", "SetAdvanceImmediately", value] => Some(Action::SetAdvanceImmediately(
             parse_tester_bool(resolve(value)?)?,
         )),
         ["emulation", "RunToNearestSyncPoint"] => Some(Action::RunToSyncPoint),
@@ -7129,14 +7266,14 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::LoadMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
                         | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::CpuPaused(..) | Action::CpuWait(..)
-                        | Action::ExecutionMode(..)
+                        | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
                         | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
@@ -7149,7 +7286,7 @@ fn execute(
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..)
-                        | Action::CreateUartTester(..)
+                        | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)
                         | Action::ClearUartTesterReport(_)
@@ -7157,10 +7294,10 @@ fn execute(
                         | Action::WaitForBytes(..)
                         | Action::WaitForTester(..)
                         | Action::WaitForTesterLines(..)
-                        | Action::UsartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
+                        | Action::UartWriteChar(..) | Action::WaitForMemory(..) | Action::BusFaultingProperty(..)
                         | Action::CheckMemory(..) | Action::AddMemorySymbol(..) | Action::ResolveMemorySymbols(..)
                         | Action::PeripheralLog(..)
-                        | Action::I2cAccelerationFeed(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
+                        | Action::I2cAccelerationFeed(..) | Action::I2cAngularRateFeed(..) | Action::CameraImageSource(..) | Action::I2cAccelerationRead(..) | Action::I2cSampleRate(..) | Action::I2cAcceleration(..)
                         | Action::I2cSensorProperty(..)
                         | Action::PressureValue(..) | Action::PressurePointer(..) | Action::PressureIncrement(..)
                         | Action::FinishI2cSensorTransfer(..) | Action::EnableZephyrMode(..)
@@ -7975,6 +8112,13 @@ fn monitor_path_token(value: &str) -> Option<&str> {
     value.strip_prefix('@').map(|path| path.trim_start_matches('@'))
 }
 
+fn is_empty_platform_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|source| source.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("//")
+    }))
+}
+
 fn platform_path(
     value: &str, script: &Path, root: &Path, variables: &HashMap<String, String>,
 ) -> Result<PathBuf, String> {
@@ -7983,7 +8127,7 @@ fn platform_path(
     }
     let value = resolve(variables, value)?;
     if let Some(path) = monitor_string(value) {
-        return Ok(PathBuf::from(path));
+        return Ok(local_path(&path, script, root));
     }
     let file = monitor_path_token(value).ok_or("expected a platform path")?;
     Ok(local_path(&path_value(unquote(file)), script, root))

@@ -15,6 +15,7 @@ pub(super) struct Spi {
     loopback: bool,
     adxl: Option<(u32, u32, Box<Adxl372>)>,
     camera: Option<(u32, u32, ArduCam)>,
+    camera_name: Option<String>,
     selected: bool,
     mux: Vec<SpiMuxPort>,
     mux_selection: Option<usize>,
@@ -35,6 +36,7 @@ impl Spi {
             loopback,
             adxl: None,
             camera: None,
+            camera_name: None,
             selected: false,
             mux: Vec::new(),
             mux_selection: None,
@@ -55,6 +57,7 @@ impl Spi {
         if let Some((_, _, device)) = &mut adxl {
             device.reset();
         }
+        let camera_name = self.camera_name.take();
         let mut camera = self.camera.take();
         if let Some((_, _, device)) = &mut camera {
             device.reset();
@@ -67,18 +70,21 @@ impl Spi {
         self.mux = mux;
         self.adxl = adxl;
         self.camera = camera;
+        self.camera_name = camera_name;
     }
 
     pub(super) fn attach_adxl(&mut self, gpio: u32, pin: u32, device: Adxl372) {
         self.adxl = Some((gpio, pin, Box::new(device)));
     }
 
-    pub(super) fn attach_camera(&mut self, gpio: u32, pin: u32) {
+    pub(super) fn attach_camera(&mut self, name: String, gpio: u32, pin: u32) {
+        self.camera_name = Some(name);
         self.camera = Some((gpio, pin, ArduCam::default()));
     }
 
-    pub(super) fn set_camera_image(&mut self, image: &mut Option<Vec<u8>>) -> bool {
-        if let Some((_, _, camera)) = &mut self.camera
+    pub(super) fn set_camera_image(&mut self, name: Option<&str>, image: &mut Option<Vec<u8>>) -> bool {
+        if name.is_none_or(|name| self.camera_name.as_deref() == Some(name))
+            && let Some((_, _, camera)) = &mut self.camera
             && let Some(image) = image.take()
         {
             camera.load_image(image);

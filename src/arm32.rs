@@ -1,5 +1,6 @@
 //! AArch32 integer execution and interworking for ARMv7-A and ARMv7-R.
 mod pmsa;
+pub(crate) mod private_timer;
 mod snapshot;
 
 use std::io::Write;
@@ -1684,6 +1685,73 @@ impl Cpu {
         Ok(None)
     }
 
+    fn cp15_transfer(
+        &mut self, instruction: u32, address: u32, registers: &mut [u32; 32],
+        bus: &mut Bus, slot: usize, timer_now: Option<u128>,
+    ) -> u32 {
+        let rd = ((instruction >> 12) & 15) as usize;
+        let mut next = address.wrapping_add(4);
+        let key = instruction & 0x00ef_00ef;
+        let write = instruction & (1 << 20) == 0;
+        let user_thread_id_access = key == 0x000d_0040
+            || key == 0x000d_0060 && !write;
+        let permitted = rd != 15
+            && (self.cpsr & 31 != 0x10 || user_thread_id_access)
+            && (key & (1 << 23) == 0 || self.cpsr & 31 == 0x1a);
+        if permitted
+            && let Some(reply) = self
+                .access_cp15(key, write.then_some(registers[rd]))
+                .or_else(|| {
+                    self.is_v8r()
+                        .then(|| {
+                            Self::access_tcm_register(
+                                bus,
+                                slot,
+                                key,
+                                write.then_some(registers[rd]),
+                            )
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    let gic = bus.arm_gic.as_mut()?;
+                    let value = write.then_some(registers[rd]);
+                    if self.is_v8r() && self.cpsr & 31 != 0x1a
+                        && let Some(reply) = gic.access_virtual_aarch32(
+                            slot, key, value, self.hcr & (1 << 4) != 0, self.hcr & (1 << 3) != 0,
+                        )
+                    {
+                        return Some(reply);
+                    }
+                    gic.access_aarch32(slot, key, value)
+                })
+        {
+            if let Some(value) = reply {
+                registers[rd] = value;
+            }
+        } else if !self
+            .timer
+            .as_mut()
+            .zip(timer_now)
+            .is_some_and(|(timer, now)| {
+                if !permitted {
+                    return false;
+                }
+                if instruction & (1 << 20) == 0 {
+                    timer.write32(key, now, registers[rd])
+                } else if let Some(value) = timer.read32(key, now) {
+                    registers[rd] = value;
+                    true
+                } else {
+                    false
+                }
+            })
+        {
+            next = self.undefined(address.wrapping_add(4), registers);
+        }
+        next
+    }
+
     pub(crate) fn step(
         &mut self,
         pc: &mut u32,
@@ -1748,7 +1816,7 @@ impl Cpu {
                 return Ok(Step::Trap);
             }
             let raw = self.load(bus, slot, *pc, 2)?;
-            if matches!(raw & 0xffc0, 0xe800 | 0xe980) {
+            if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00 {
                 if let Some(vector) = self.check_protection(
                     pc.wrapping_add(2),
                     2,
@@ -1760,6 +1828,19 @@ impl Cpu {
                     return Ok(Step::Trap);
                 }
                 let low = self.load(bus, slot, pc.wrapping_add(2), 2)?;
+                let instruction = (raw << 16) | low;
+                if instruction & 0xff00_0f10 == 0xee00_0f10 {
+                    if bus.trace_instructions() {
+                        bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
+                    }
+                    self.thumb.set_apsr(self.cpsr);
+                    *pc = if self.thumb.instruction_condition() {
+                        self.cp15_transfer(instruction, *pc, registers, bus, slot, timer_now)
+                    } else {
+                        pc.wrapping_add(4)
+                    };
+                    return Ok(Step::Retired);
+                }
                 if let Some(next) =
                     self.exception_return(raw, low, *pc, registers, bus, slot, output)?
                 {
@@ -2216,64 +2297,7 @@ impl Cpu {
                     }
                 }
                 _ if instruction & 0x0f00_0f10 == 0x0e00_0f10 => {
-                    let key = instruction & 0x00ef_00ef;
-                    let write = instruction & (1 << 20) == 0;
-                    let user_thread_id_access = key == 0x000d_0040
-                        || key == 0x000d_0060 && !write;
-                    let permitted = rd != 15
-                        && (self.cpsr & 31 != 0x10 || user_thread_id_access)
-                        && (key & (1 << 23) == 0 || self.cpsr & 31 == 0x1a);
-                    if permitted
-                        && let Some(reply) = self
-                            .access_cp15(key, write.then_some(registers[rd]))
-                            .or_else(|| {
-                                self.is_v8r()
-                                    .then(|| {
-                                        Self::access_tcm_register(
-                                            bus,
-                                            slot,
-                                            key,
-                                            write.then_some(registers[rd]),
-                                        )
-                                    })
-                                    .flatten()
-                            })
-                            .or_else(|| {
-                                let gic = bus.arm_gic.as_mut()?;
-                                let value = write.then_some(registers[rd]);
-                                if self.is_v8r() && self.cpsr & 31 != 0x1a
-                                    && let Some(reply) = gic.access_virtual_aarch32(
-                                        slot, key, value, self.hcr & (1 << 4) != 0, self.hcr & (1 << 3) != 0,
-                                    )
-                                {
-                                    return Some(reply);
-                                }
-                                gic.access_aarch32(slot, key, value)
-                            })
-                    {
-                        if let Some(value) = reply {
-                            registers[rd] = value;
-                        }
-                    } else if !self
-                        .timer
-                        .as_mut()
-                        .zip(timer_now)
-                        .is_some_and(|(timer, now)| {
-                            if !permitted {
-                                return false;
-                            }
-                            if instruction & (1 << 20) == 0 {
-                                timer.write32(key, now, registers[rd])
-                            } else if let Some(value) = timer.read32(key, now) {
-                                registers[rd] = value;
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                    {
-                        next = self.undefined(address.wrapping_add(4), registers);
-                    }
+                    next = self.cp15_transfer(instruction, address, registers, bus, slot, timer_now);
                 }
                 _ if instruction & 0x0fbf_0fff == 0x010f_0000 && rd != 15 => {
                     registers[rd] = if instruction & (1 << 22) == 0 {

@@ -1436,6 +1436,16 @@ fn load_platform(
         machine.bus.set_step_hz(crate::bus::CORTEX_M_STEP_HZ as u32);
         return Ok(machine);
     }
+    if cpus.is_empty() && !sifive_uarts.is_empty() && entries.len() == sifive_uarts.len() {
+        for uart in sifive_uarts {
+            keys(uart, &[])?;
+            machine.bus.map_sifive_uart(&uart.name, uart.address()?, 0)
+                .map_err(|error| uart.error(&error))?;
+        }
+        machine.cpu_less = true;
+        machine.bus.set_step_hz(crate::bus::CORTEX_M_STEP_HZ as u32);
+        return Ok(machine);
+    }
     if cpus.is_empty() && !stm32_uarts.is_empty() && entries.len() == stm32_uarts.len() {
         for uart in stm32_uarts {
             let mut frequency = None;
@@ -1521,6 +1531,7 @@ fn load_platform(
         let mut vectors = None;
         let mut cpu_wait = false;
         let mut trustzone = false;
+        let mut mpu_regions = None;
         for (key, value) in keys(
             entry,
             &[
@@ -1530,12 +1541,20 @@ fn load_platform(
                 "isCpuWaitSignalSet",
                 "nvic",
                 "enableTrustZone",
+                "numberOfMPURegions",
             ],
         )? {
             match key {
                 "cpuType" => cpu_type = Some(value),
                 "enableTrustZone" => {
                     trustzone = boolean_value(value).ok_or_else(|| entry.error("invalid enableTrustZone"))?;
+                }
+                "numberOfMPURegions" => {
+                    let count = number(value).map_err(|error| entry.error(&error))?;
+                    if count > 16 {
+                        return Err(entry.error("invalid MPU region count"));
+                    }
+                    mpu_regions = Some(count as u8);
                 }
                 "isCpuWaitSignalSet" => {
                     cpu_wait = boolean_value(value)
@@ -2464,22 +2483,14 @@ fn load_platform(
                             continue;
                         }
                         if let Some(&(controller, count)) = dma_controllers.get(target.trim()) {
-                            let source = source.trim();
-                            let sources = if source.starts_with('[') {
-                                irq_list(source, 4).map_err(|e| timer.error(&e))?
-                                    .into_iter().map(|source| source.to_string()).collect::<Vec<_>>()
-                            } else {
-                                vec![source.to_owned()]
-                            };
+                            let sources = stm32_timer_outputs(source.trim()).map_err(|error| timer.error(&error))?;
                             let pins = irq_list(pin, count + 1).map_err(|e| timer.error(&e))?;
                             if pins.len() != sources.len() || pins.contains(&0) {
                                 return Err(
                                     timer.error("invalid STM32 timer DMA wiring width or channel")
                                 );
                             }
-                            for (source, pin) in sources.into_iter().zip(pins) {
-                                let flags =
-                                    stm32_timer_output(&source).map_err(|e| timer.error(e))?;
+                            for (flags, pin) in sources.into_iter().zip(pins) {
                                 for (index, route) in dma_routes.iter_mut().enumerate() {
                                     if flags & (1 << index) != 0 {
                                         *route |= 1 << (controller * 8 + usize::from(pin - 1));
@@ -2618,14 +2629,19 @@ fn load_platform(
             .configure_cortex_m_nvic(
                 priority.unwrap_or(if cortex_m4f { 0xe0 } else { 0xc0 }),
                 uart_irq,
-                cortex_m4f && stm32f4_rcc.is_none(),
+                cortex_m4f && !cortex_m33 && !armv81m && stm32f4_rcc.is_none()
+                    && (mpu_regions.is_none() || cortex_m7),
                 nvic.is_none_or(|controller| controller.registration.is_some()),
             )
             .map_err(|e| entry.error(&e))?;
-        if cortex_m7 || cortex_m4f && stm32f4_rcc.is_some() {
+        if cortex_m33 || armv81m {
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.enable_fpu();
-            nvic.configure_mpu(if cortex_m7 { 16 } else { 8 });
+            nvic.configure_pmsa_v8(mpu_regions.unwrap_or(8));
+        } else if cortex_m7 || cortex_m4f && stm32f4_rcc.is_some() {
+            let nvic = machine.bus.nvic.as_mut().unwrap();
+            nvic.enable_fpu();
+            nvic.configure_mpu(mpu_regions.unwrap_or(if cortex_m7 { 16 } else { 8 }));
         }
         let nvic_lines = (irq_lines as usize).max(machine.bus.renesas_icu_output_count())
             .max(machine.bus.samd5_uart_nvic_lines());
@@ -2639,7 +2655,14 @@ fn load_platform(
             machine.primary.mark_cortex_m3()?;
             let nvic = machine.bus.nvic.as_mut().unwrap();
             nvic.set_cpuid(0x410f_c231);
-            nvic.configure_mpu(8);
+            nvic.configure_mpu(mpu_regions.unwrap_or(8));
+        }
+        if let Some(count) = mpu_regions
+            && cortex_m4f && !(cortex_m33 || armv81m || cortex_m7) && stm32f4_rcc.is_none()
+        {
+            let nvic = machine.bus.nvic.as_mut().unwrap();
+            nvic.enable_fpu();
+            nvic.configure_mpu(count);
         }
         machine.bus.guest_cpu_names = vec![entry.name.clone()];
         if armv81m {
@@ -4117,6 +4140,28 @@ fn i2c_eeprom(entry: &Entry) -> Result<Eeprom, String> {
         return Err(entry.error("invalid I²C EEPROM size, addressBitSize or pageSize"));
     }
     Ok(Eeprom::new(size, address_bits, writable, page_size))
+}
+
+fn stm32_timer_outputs(source: &str) -> Result<Vec<u32>, String> {
+    use crate::repl_parser::{IrqEnd, irq_ends, irq_range};
+
+    if !source.starts_with('[') {
+        return stm32_timer_output(source).map(|flags| vec![flags]).map_err(str::to_owned);
+    }
+
+    let mut outputs = Vec::new();
+    for item in irq_ends(source, true)? {
+        match item {
+            IrqEnd::Property(name) => outputs.push(stm32_timer_output(name)?),
+            IrqEnd::Number(channel) => outputs.push(1 << (checked_irq_index(channel, 4)? + 1)),
+            IrqEnd::Range(start, end) => {
+                checked_irq_index(start, 4)?;
+                checked_irq_index(end, 4)?;
+                outputs.extend(irq_range(start, end).map(|channel| 1 << (channel + 1)));
+            }
+        }
+    }
+    Ok(outputs)
 }
 
 fn stm32_timer_output(source: &str) -> Result<u32, &'static str> {

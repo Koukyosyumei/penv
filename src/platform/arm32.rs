@@ -96,6 +96,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         cpu.configure_reset_vector(0);
         cpu.initialize_reset_pc();
         cpu.arm32 = Some(Box::new(processor));
+        let mut single_step = None;
         for (_, command) in init {
             match command
                 .split_ascii_whitespace()
@@ -103,12 +104,17 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 .as_slice()
             {
                 ["IsHalted", "true"] => cpu.monitor_halted = true,
+                ["ExecutionMode", "SingleStep"] => single_step = Some(true),
+                ["ExecutionMode", "Continuous"] => single_step = Some(false),
                 ["RegisterTCMRegion", memory, index] if cpu.arm32.as_ref().unwrap().is_v8r() => {
                     let index = number(index).map_err(|error| entry.error(&error))? as usize;
                     tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), index));
                 }
                 _ => return Err(entry.error("unsupported AArch32 CPU init command")),
             }
+        }
+        if single_step.is_some() {
+            machine.monitor_execution_mode(&entry.name, single_step)?;
         }
         machine.bus.guest_cpu_names.push(entry.name.clone());
     }
@@ -121,7 +127,9 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 mapped = true;
             }
             "UART.PL011" => map_pl011(entry, controller, &mut machine.bus)?,
+            "UART.Cadence_UART" => map_cadence_uart(entry, controller, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, controller, &affinities)?,
+            "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, controller, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
                 map_gic(&mut machine, entry, &affinities)?
             }
@@ -152,6 +160,97 @@ fn split_init(entry: &Entry) -> (&[(usize, String)], &[(usize, String)]) {
         })
 }
 
+fn map_cadence_uart(entry: &Entry, controller: Option<&Entry>, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut clear_on_read = false;
+    let mut capacity = 64;
+    let mut overflow = false;
+    let mut interrupt = None;
+    for (_, line) in &entry.body {
+        if let Some((source, destination)) = line.split_once("->") {
+            let (target, pin) = destination.trim().split_once('@')
+                .ok_or_else(|| entry.error("expected a Cadence UART interrupt destination"))?;
+            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target.trim())
+                || pin >= 988 || interrupt.replace(pin as usize).is_some()
+            {
+                return Err(entry.error("invalid Cadence UART GIC connection"));
+            }
+            continue;
+        }
+        let (key, value) = line.split_once(':').ok_or_else(|| entry.error("invalid Cadence UART property"))?;
+        let value = value.trim();
+        match key.trim() {
+            "clearInterruptStatusOnRead" => clear_on_read = super::boolean_value(value)
+                .ok_or_else(|| entry.error("invalid Cadence UART clear-on-read option"))?,
+            "EnableRxOverflow" => overflow = super::boolean_value(value)
+                .ok_or_else(|| entry.error("invalid Cadence UART receive overflow option"))?,
+            "fifoCapacity" => {
+                capacity = number(value).map_err(|error| entry.error(&error))? as usize;
+                if capacity == 0 {
+                    return Err(entry.error("Cadence UART FIFO capacity must be positive"));
+                }
+            }
+            "clockFrequency" if value.parse::<u64>().is_ok_and(|frequency| frequency > 0) => {}
+            _ => return Err(entry.error("unsupported Cadence UART property")),
+        }
+    }
+    let mut registers = crate::cadence_uart::CadenceUart::new(clear_on_read, capacity);
+    registers.enable_rx_overflow = overflow;
+    bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
+        name: entry.name.clone(), base: entry.address()?, gic_input: interrupt, registers,
+    }).map_err(|error| entry.error(&error))
+}
+
+fn map_private_timer(
+    machine: &mut Machine, entry: &Entry, controller: Option<&Entry>, affinities: &[u32],
+) -> Result<(), String> {
+    let registrations = entry.registration_list().ok_or_else(|| entry.error("ARM private timer requires a CPU-scoped registration"))?;
+    let [registration] = registrations.as_slice() else {
+        return Err(entry.error("ARM private timer requires exactly one registration"));
+    };
+    let fields = registration.strip_prefix("sysbus new Bus.BusPointRegistration")
+        .and_then(|fields| fields.trim().strip_prefix('{')).and_then(|fields| fields.strip_suffix('}'))
+        .ok_or_else(|| entry.error("expected a CPU-scoped ARM private timer registration"))?;
+    let mut address = None;
+    let mut slot = None;
+    for (name, value) in object_fields(fields).map_err(|error| entry.error(error))? {
+        match name {
+            "address" if address.is_none() => address = Some(number(value).map_err(|error| entry.error(&error))?),
+            "cpu" if slot.is_none() => slot = Some(machine.bus.scoped_cpu_index(value).map_err(|error| entry.error(&error))?),
+            _ => return Err(entry.error("invalid ARM private timer registration property")),
+        }
+    }
+    let (Some(address), Some(slot)) = (address, slot) else {
+        return Err(entry.error("ARM private timer registration requires an address and CPU"));
+    };
+    let mut interrupt = None;
+    let mut frequency = None;
+    for (_, line) in &entry.body {
+        if let Some((source, destination)) = line.split_once("->") {
+            let (target, pin) = destination.trim().split_once('@').ok_or_else(|| entry.error("expected an ARM private timer interrupt pin"))?;
+            let (target, affinity) = target.trim().split_once('#').ok_or_else(|| entry.error("expected a CPU affinity for the ARM private timer"))?;
+            let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+            let affinity = number(affinity.trim()).map_err(|error| entry.error(&error))?;
+            if !matches!(source.trim(), "" | "IRQ") || !controller.is_some_and(|gic| gic.name == target)
+                || affinities.get(slot) != Some(&affinity) || !(16..32).contains(&pin)
+                || interrupt.replace(pin as usize).is_some()
+            {
+                return Err(entry.error("invalid ARM private timer GIC connection"));
+            }
+        } else if let Some(value) = line.strip_prefix("frequency:") && frequency.is_none() {
+            frequency = Some(crate::parse_address64(value.trim()).map_err(|error| entry.error(&error))?);
+        } else {
+            return Err(entry.error("unsupported or duplicate ARM private timer property"));
+        }
+    }
+    let (Some(interrupt), Some(frequency)) = (interrupt, frequency.filter(|value| *value > 0)) else {
+        return Err(entry.error("ARM private timer requires a frequency and a private interrupt"));
+    };
+    machine.bus.map_arm_private_timer(crate::arm32::private_timer::PrivateTimer::new(
+        address, slot, interrupt, frequency,
+    )).map_err(|error| entry.error(&error))
+}
+
 fn map_timer(
     machine: &mut Machine,
     entry: &Entry,
@@ -172,9 +271,9 @@ fn map_timer(
     for (_, line) in &entry.body {
         if let Some((signal, destination)) = line.split_once("->") {
             let channel = match signal.trim() {
-                "EL1PhysicalTimerIRQ" => 0,
-                "EL1VirtualTimerIRQ" => 1,
-                "NonSecureEL2PhysicalTimerIRQ" => 2,
+                "EL1PhysicalTimerIRQ" | "PL1PhysicalTimerIRQ" => 0,
+                "EL1VirtualTimerIRQ" | "VirtualTimerIRQ" => 1,
+                "NonSecureEL2PhysicalTimerIRQ" | "PL2PhysicalTimerIRQ" => 2,
                 _ => return Err(entry.error("unsupported generic timer output")),
             };
             let (target, input) = destination
@@ -244,8 +343,15 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(
         ],
     )? {
         match (key, value) {
-            ("architectureVersion", ".GICv1" | ".GICv2") => version = Version::V2,
-            ("architectureVersion", ".GICv3") => version = Version::V3,
+            ("architectureVersion", value) => {
+                let name = value.strip_prefix("IRQControllers.").unwrap_or(value);
+                let name = name.strip_prefix("ARM_GenericInterruptControllerVersion.").unwrap_or(name);
+                version = match name.trim_start_matches('.') {
+                    "GICv1" | "GICv2" => Version::V2,
+                    "GICv3" => Version::V3,
+                    _ => return Err(entry.error("unsupported ARM GIC architecture version")),
+                };
+            }
             ("sharedPeripheralCount", value) => {
                 shared = number(value).map_err(|error| entry.error(&error))? as usize
             }

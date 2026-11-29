@@ -23,6 +23,10 @@ impl Lis2ds12 {
         }
     }
 
+    pub(super) fn set_property(&mut self, property: &str, value: &str) -> Result<(), String> {
+        super::twi::set_axis(&mut self.acceleration, "Acceleration", property, value)
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self::new(self.acceleration, self.gpio, self.pin);
     }

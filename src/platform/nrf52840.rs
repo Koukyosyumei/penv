@@ -488,7 +488,7 @@ pub(super) fn map_peripheral(
                 spi.attach_spi_mux(spi_mux_ports(child, entries)?);
             } else if child.model == "Sensors.ArduCAMMini2MPPlus" {
                 let (gpio, pin) = spi_cs(child, entries)?;
-                spi.attach_camera(gpio, pin);
+                spi.attach_camera(child.name.clone(), gpio, pin);
             }
         }
         spi
@@ -525,7 +525,7 @@ pub(super) fn map_peripheral(
                     twi.attach_bme280(address)
                 } else if child.model == "Sensors.LIS2DS12" {
                     let (acceleration, gpio, pin) = lis2ds12_config(child, entries)?;
-                    twi.attach_lis2ds12(address, acceleration, gpio, pin)
+                    twi.attach_lis2ds12(address, child.name.clone(), acceleration, gpio, pin)
                 } else if child.model == "Sensors.BMP180" {
                     let (temperature, pressure) = bmp180_config(child, entries)?;
                     twi.attach_bmp180(address, child.name.clone(), temperature, pressure)

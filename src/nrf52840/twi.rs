@@ -163,6 +163,7 @@ impl Twi {
             Target::Bmp180(sensor) => sensor.set_property(property, value),
             Target::Lsm330(sensor) => sensor.set_property(property, value),
             Target::Lsm303(sensor) => sensor.set_property(property, value),
+            Target::Lis2ds12(sensor) => sensor.set_property(property, value),
             _ => Err(format!("unsupported sensor property {property:?}")),
         })
     }

@@ -389,11 +389,29 @@ pub fn load(
     Ok(())
 }
 
+pub(crate) struct CodeSymbol {
+    pub name: String,
+    pub size: u32,
+    pub function: bool,
+}
+
+pub(crate) fn code_symbols(mut file: File) -> Result<std::collections::BTreeMap<u32, CodeSymbol>, String> {
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut header = [0; 52];
+    read_at(&mut file, 0, &mut header)?;
+    if header[..7] != *b"\x7fELF\x01\x01\x01" {
+        return Err("expected a little-endian ELF32 image for function logging".into());
+    }
+    let mut symbols = std::collections::BTreeMap::new();
+    load_code_symbols(&mut file, &header, length, &mut symbols)?;
+    Ok(symbols)
+}
+
 fn load_code_symbols(
     file: &mut File,
     header: &[u8; 52],
     length: u64,
-    symbols: &mut std::collections::BTreeMap<u32, String>,
+    symbols: &mut std::collections::BTreeMap<u32, CodeSymbol>,
 ) -> Result<(), String> {
     let table = u64::from(word(header, 32));
     let count = usize::from(half(header, 48));
@@ -451,9 +469,16 @@ fn load_code_symbols(
                 && !name.is_empty()
                 && !name.starts_with('$')
             {
-                symbols
-                    .entry(word(&entry, 4))
-                    .or_insert_with(|| name.to_owned());
+                let function = entry[12] & 15 == 2;
+                let address = word(&entry, 4) & !u32::from(half(header, 18) == 40);
+                let symbol = symbols.entry(address).or_insert_with(|| CodeSymbol {
+                    name: name.to_owned(),
+                    size: word(&entry, 8),
+                    function,
+                });
+                if function && !symbol.function {
+                    *symbol = CodeSymbol { name: name.to_owned(), size: word(&entry, 8), function };
+                }
             }
         }
     }

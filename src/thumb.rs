@@ -53,6 +53,14 @@ struct SecurityBank {
     basepri: u8,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BranchException {
+    #[default]
+    None,
+    Fault,
+    ReturnFault,
+}
+
 #[derive(Clone, Default)]
 pub struct Thumb {
     vectors: Option<u32>,
@@ -94,7 +102,7 @@ pub struct Thumb {
     invalid_thumb_state: bool,
     locked_up: bool,
     instruction_lockup: bool,
-    branch_exception: bool,
+    branch_exception: BranchException,
     thread_uses_psp: bool,
     thread_unprivileged: bool,
     msp: u32,
@@ -110,6 +118,7 @@ pub enum ThumbStep {
     Retired,
     Breakpoint,
     Exception,
+    ExceptionReturnFault,
     Semihosting(crate::semihosting::Exit),
 }
 
@@ -157,7 +166,7 @@ impl Thumb {
             u64::from(self.fp_active),
             u64::from(self.active_exception), u64::from(self.interrupts_masked), sleep,
             u64::from(self.event), self.system_pending, u64::from(self.invalid_thumb_state),
-            u64::from(self.locked_up), u64::from(self.instruction_lockup), u64::from(self.branch_exception),
+            u64::from(self.locked_up), u64::from(self.instruction_lockup), self.branch_exception as u64,
             u64::from(self.thread_uses_psp) | (u64::from(self.thread_unprivileged) << 1) | (u64::from(self.secure_fp_active) << 2),
             u64::from(self.msp), u64::from(self.psp),
         ])?;
@@ -200,7 +209,12 @@ impl Thumb {
         self.invalid_thumb_state = read_bool(invalid_state)?;
         self.locked_up = read_bool(lockup)?;
         self.instruction_lockup = read_bool(instruction_lockup)?;
-        self.branch_exception = read_bool(branch_exception)?;
+        self.branch_exception = match branch_exception {
+            0 => BranchException::None,
+            1 => BranchException::Fault,
+            2 => BranchException::ReturnFault,
+            _ => return Err(crate::snapshot::invalid("invalid Thumb branch exception")),
+        };
         if use_psp > 7 {
             return Err(invalid("invalid Cortex-M CONTROL snapshot"));
         }
@@ -965,7 +979,6 @@ impl Thumb {
         let full_fp_frame = self.fp_active && origin_secure && bus.nvic.as_ref().is_some_and(Nvic::secure_full_fp_frame);
         let frame_size = if full_fp_frame { 168 } else if self.fp_active { 104 } else { 32 };
         let mut stack = (sp & !7).wrapping_sub(frame_size as u32);
-        bus.check_thumb_access(stack, frame_size, true, false)?;
         let it = u32::from(self.itstate);
         let xpsr = self.apsr()
             | (1 << 24)
@@ -984,21 +997,47 @@ impl Thumb {
             }
         }
         let stored_words = if lazy { 8 } else { frame_size / 4 };
-        let stack_result = bus.write_cortex_m_exception_stack(stack, &frame[..stored_words]);
-        let has_callee_frame = origin_secure && initial_nonsecure && stack_result.is_ok();
-        if let Err(error) = stack_result {
-            if !matches!(error, BusError::SlaveFault(_) | BusError::Unmapped(..)) || bus.nvic.is_none() {
-                return Err(error.to_string());
+        bus.thumb_unprivileged = self.unprivileged();
+        bus.thumb_negative_priority = self.faultmask || matches!(self.active_exception, NMI | HARDFAULT);
+        let mut stacking_fault = None;
+        let stack_result = if bus.check_thumb_access(stack, stored_words * 4, true, false).is_ok() {
+            bus.write_cortex_m_exception_stack(stack, &frame[..stored_words])
+        } else {
+            // PushStack allocates the frame even when a store fails. Preserve
+            // higher-address words written before the first denied access.
+            let mut result = Ok(());
+            for (index, word) in frame[..stored_words].iter().enumerate().rev() {
+                let address = stack.wrapping_add(index as u32 * 4);
+                if bus.check_thumb_access(address, 4, true, false).is_err() {
+                    stacking_fault = Some(4);
+                    break;
+                }
+                result = bus.write_cortex_m_exception_stack(address, std::slice::from_ref(word));
+                if result.is_err() {
+                    break;
+                }
             }
+            result
+        };
+        match stack_result {
+            Ok(()) => {}
+            Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) if bus.nvic.is_some() => {
+                stacking_fault = Some(5);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        let has_callee_frame = origin_secure && initial_nonsecure && stacking_fault.is_none();
+        if let Some(fault) = stacking_fault {
             let nvic = bus.nvic.as_mut().unwrap();
-            if !(sp == 0 && self.invalid_thumb_state && self.active_exception == 0) {
+            if fault == 4 {
+                nvic.record_memory_stacking_fault(true);
+            } else if !(sp == 0 && self.invalid_thumb_state && self.active_exception == 0) {
                 nvic.record_stacking_fault();
             }
             if !locked {
-                const BUSFAULT: u8 = 5;
                 let hardfault_blocked = self.hardfault_masked(nvic);
-                let derived = if nvic.fault_enabled(BUSFAULT) && self.can_take_sync_exception(BUSFAULT, nvic) {
-                    BUSFAULT
+                let derived = if nvic.fault_enabled(fault) && self.can_take_sync_exception(fault, nvic) {
+                    fault
                 } else if hardfault_blocked {
                     HARDFAULT
                 } else {
@@ -1107,11 +1146,12 @@ impl Thumb {
         let nvic = bus.nvic.as_mut().ok_or("exception return requires NVIC")?;
         nvic.set_active(remaining);
         match fault {
+            4 => nvic.record_memory_stacking_fault(false),
             5 => nvic.record_unstacking_fault(),
             6 => nvic.record_invalid_exception_return(),
             _ => {}
         }
-        self.branch_exception = true;
+        self.branch_exception = BranchException::ReturnFault;
         if (fault != 7 && self.hardfault_masked(nvic))
             || (fault == 7 && self.secure && self.hardfault_masked(nvic))
         {
@@ -1169,6 +1209,36 @@ impl Thumb {
         if self.arm_interworking {
             self.arm_branch_taken = target & 1 == 0;
             return Ok(target & if self.arm_branch_taken { !3 } else { !1 });
+        }
+        if self.trustzone && target & !1 == 0xfeff_fffe {
+            let stack = if self.secure {
+                r[13]
+            } else if self.active_exception == 0 && self.inactive_security_bank.thread_uses_psp {
+                self.inactive_security_bank.psp
+            } else {
+                self.inactive_security_bank.msp
+            };
+            bus.check_thumb_access(stack, 8, false, false)?;
+            let pc = bus.read_cortex_m_ram_or_mock_word(stack).map_err(|error| error.to_string())?;
+            let retpsr = bus.read_cortex_m_ram_or_mock_word(stack.wrapping_add(4))
+                .map_err(|error| error.to_string())?;
+            self.switch_security(true, r)?;
+            r[13] = stack.wrapping_add(8);
+            self.secure_fp_active = retpsr & (1 << 20) != 0;
+            self.invalid_thumb_state = false;
+            let restored = (retpsr & 0x1ff) as u8;
+            if self.active_exception != 0 {
+                self.active_exceptions.remove(self.active_exception);
+            }
+            self.active_exception = restored;
+            if restored != 0 {
+                self.active_exceptions.insert(restored);
+            }
+            if let Some(nvic) = bus.nvic.as_mut() {
+                nvic.set_active(self.active_exceptions);
+            }
+            self.signal_event();
+            return Ok(pc & !1);
         }
         let basic_target = if self.trustzone && target & 0xffffff82 == 0xffffff80 {
             target | 0x71
@@ -1229,7 +1299,18 @@ impl Thumb {
             } else {
                 stack
             };
-            bus.check_thumb_access(stack, frame_size, false, false)?;
+            let return_to_thread = basic_target != 0xffff_fff1;
+            let return_unprivileged = if self.trustzone && return_secure != self.secure {
+                self.inactive_security_bank.thread_unprivileged
+            } else {
+                self.thread_unprivileged
+            };
+            let negative_priority = remaining.contains(NMI) || remaining.contains(HARDFAULT);
+            if bus.nvic.as_ref().is_some_and(|nvic| !nvic.thumb_mpu_permits(
+                stack, frame_size, false, false, return_to_thread && return_unprivileged, negative_priority,
+            )) {
+                return self.exception_return_fault(target, remaining, 4, r, bus);
+            }
             let mut frame = [0; 8];
             for (index, word) in frame.iter_mut().enumerate() {
                 match bus.read_cortex_m_ram_or_mock_word(stack.wrapping_add(index as u32 * 4)) {
@@ -1305,7 +1386,7 @@ impl Thumb {
             self.signal_event();
             return Ok(pc & !1);
         }
-        if target & 1 == 0 {
+        if target & 1 == 0 && !((self.cortex_m33 || self.armv81m) && target >= 0xffff_ff80) {
             return Err(format!(
                 "branch target {target:#010x} does not select Thumb state"
             ));
@@ -1688,7 +1769,6 @@ impl Thumb {
                     } else {
                         nvic.force_hard_fault()
                     };
-                    bus.thumb_negative_priority = exception == HARDFAULT;
                     *pc = self.exception_entry(exception, fault_pc, r, bus)?;
                 }
                 return Ok(ThumbStep::Exception);
@@ -1712,8 +1792,10 @@ impl Thumb {
                 *pc = self.exception_entry(exception, fault_pc, r, bus)?;
                 return Ok(ThumbStep::Exception);
             }
-            if std::mem::take(&mut self.branch_exception) {
-                return Ok(ThumbStep::Exception);
+            match std::mem::take(&mut self.branch_exception) {
+                BranchException::None => {}
+                BranchException::Fault => return Ok(ThumbStep::Exception),
+                BranchException::ReturnFault => return Ok(ThumbStep::ExceptionReturnFault),
             }
             return match step {
                 Ok(true) => {
@@ -1797,7 +1879,7 @@ impl Thumb {
                 InstructionError::Host(error) => error,
                 _ => "Thumb instruction fault".into(),
             })?;
-        let retired = retired && !std::mem::take(&mut self.branch_exception);
+        let retired = retired && std::mem::take(&mut self.branch_exception) == BranchException::None;
         if retired {
             self.retired_instructions = self.retired_instructions.wrapping_add(1);
             observe(ThumbBoundary {
@@ -1848,6 +1930,19 @@ impl Thumb {
         Ok(retired)
     }
 
+    pub(crate) fn instruction_condition(&mut self) -> bool {
+        if self.itstate == 0 {
+            return true;
+        }
+        let condition = self.condition(u32::from(self.itstate >> 4));
+        self.itstate = if self.itstate & 7 == 0 {
+            0
+        } else {
+            (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
+        };
+        condition
+    }
+
     fn execute_fetched(
         &mut self,
         inst: u32,
@@ -1862,17 +1957,9 @@ impl Thumb {
         let rd = (inst & 7) as usize;
         let rn = ((inst >> 3) & 7) as usize;
         let in_it = self.itstate != 0;
-        if in_it {
-            let condition = self.condition(u32::from(self.itstate >> 4));
-            self.itstate = if self.itstate & 7 == 0 {
-                0
-            } else {
-                (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
-            };
-            if !condition {
-                *pc = pc.wrapping_add(if inst >= 0xe800 { 4 } else { 2 });
-                return Ok(true);
-            }
+        if !self.instruction_condition() {
+            *pc = pc.wrapping_add(if inst >= 0xe800 { 4 } else { 2 });
+            return Ok(true);
         }
         let saved_flags = self.apsr();
         match inst {
@@ -1955,6 +2042,11 @@ impl Thumb {
                     return Err(unsupported().into());
                 }
                 let target = r[rm];
+                if inst & 0x80 == 0 && target >= 0xfeff_ff00 {
+                    next = self.instruction_branch(target, r, bus)?;
+                    *pc = next;
+                    return Ok(true);
+                }
                 if target & 1 != 0 {
                     if inst & 0x80 != 0 {
                         r[14] = next | 1;
@@ -1962,7 +2054,8 @@ impl Thumb {
                 } else {
                     if inst & 0x80 != 0 {
                         let stack = r[13].wrapping_sub(8);
-                        let frame = [next | 1, u32::from(self.active_exception)];
+                        let saved = u32::from(self.active_exception) | (u32::from(self.secure_fp_active) << 20);
+                        let frame = [next | 1, saved];
                         match bus.write_cortex_m_exception_stack(stack, &frame) {
                             Ok(()) => {}
                             Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) => {
@@ -1973,7 +2066,7 @@ impl Thumb {
                                 } else if self.hardfault_masked(nvic) {
                                     nvic.enter_lockup();
                                     *pc = self.lockup();
-                                    self.branch_exception = true;
+                                    self.branch_exception = BranchException::Fault;
                                     return Ok(false);
                                 } else {
                                     nvic.force_hard_fault()
@@ -1986,6 +2079,7 @@ impl Thumb {
                         r[13] = stack;
                         r[14] = 0xfeff_ffff;
                     }
+                    self.secure_fp_active = false;
                     self.switch_security(false, r)?;
                 }
                 next = target & !1;
@@ -1997,7 +2091,7 @@ impl Thumb {
                     if self.arm_interworking {
                         r[14] = next | 1;
                         next = self.instruction_branch(target, r, bus)?;
-                    } else if target & 1 == 0 {
+                    } else if target & 1 == 0 && !((self.cortex_m33 || self.armv81m) && target >= 0xffff_ff80) {
                         return Err(format!(
                             "branch target {target:#010x} does not select Thumb state"
                         )
@@ -2196,13 +2290,13 @@ impl Thumb {
                 } else if self.hardfault_masked(nvic) {
                     nvic.enter_lockup();
                     *pc = self.lockup();
-                    self.branch_exception = true;
+                    self.branch_exception = BranchException::Fault;
                     return Ok(false);
                 } else {
                     nvic.force_hard_fault()
                 };
                 next = self.exception_entry(exception, *pc, r, bus)?;
-                self.branch_exception = true;
+                self.branch_exception = BranchException::Fault;
             }
             0xdf00..=0xdfff
                 if self.active_exception == 0 && !self.interrupts_masked && !self.faultmask =>
@@ -2218,7 +2312,7 @@ impl Thumb {
                 let low = bus.thumb_fetch(next)?;
                 if let Some(branch) = self.armv81m.then(|| mve::LowOverheadBranch::decode(inst, low)).flatten() {
                     next = self.execute_low_overhead_branch(branch, *pc, architectural_pc, r, bus)?;
-                    if self.branch_exception {
+                    if self.branch_exception != BranchException::None {
                         *pc = next;
                         return Ok(false);
                     }
@@ -2366,12 +2460,12 @@ impl Thumb {
                             } else {
                                 self.exception_entry(exception, *pc, r, bus)?
                             };
-                            self.branch_exception = true;
+                            self.branch_exception = BranchException::Fault;
                             return Ok(false);
                         }
                         if !(secure_fp_transfer && self.armv81m) && self.preserve_lazy_fp(bus)? {
                             *pc = LOCKUP_PC;
-                            self.branch_exception = true;
+                            self.branch_exception = BranchException::Fault;
                             return Ok(false);
                         }
                     }
@@ -3433,7 +3527,7 @@ mod wait_tests {
         }
         assert_eq!(
             thumb.execute_guest(&mut pc, &mut registers, &mut bus, &mut output),
-            Ok(ThumbStep::Exception)
+            Ok(ThumbStep::ExceptionReturnFault)
         );
         assert_eq!(
             (pc, registers[13], registers[14]),
@@ -3472,7 +3566,7 @@ mod wait_tests {
         assert_eq!(pc, 0x382);
         assert_eq!(
             thumb.execute_guest(&mut pc, &mut registers, &mut bus, &mut output),
-            Ok(ThumbStep::Exception)
+            Ok(ThumbStep::ExceptionReturnFault)
         );
         assert_eq!(
             (pc, registers[13], registers[14]),

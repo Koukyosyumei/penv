@@ -27,6 +27,7 @@ pub struct Lsm6dso {
     start: u64,
     frequency: u32,
     phase: [u32; 2],
+    last_tick_us: u64,
     output: [i16; 6],
     ready: u8,
 }
@@ -45,6 +46,7 @@ impl Lsm6dso {
             start: 0,
             frequency: 12,
             phase: [0; 2],
+            last_tick_us: 0,
             output: [0; 6],
             ready: 0,
         };
@@ -123,16 +125,31 @@ impl Lsm6dso {
         self.default[axis] = value;
     }
 
+    fn output_rate(&self, control: usize) -> u32 {
+        RATES.get(usize::from(self.registers[control] >> 4)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn next_sample_time(&self) -> Option<u64> {
+        [0x10, 0x11].into_iter().zip(self.phase).filter_map(|(control, phase)| {
+            let rate = self.output_rate(control);
+            (rate != 0).then(|| {
+                let until_sample = (VIRTUAL_STEPS_PER_SECOND - phase).div_ceil(rate);
+                self.last_tick_us.saturating_add(u64::from(until_sample))
+            })
+        }).min()
+    }
+
     pub fn tick(&mut self, step: u64) -> Option<(u32, u8, bool)> {
+        let elapsed_us = step.saturating_sub(self.last_tick_us);
+        self.last_tick_us = step;
         for (group, control, mask) in [(0, 0x10, 1), (1, 0x11, 2)] {
-            self.phase[group] += RATES
-                .get(usize::from(self.registers[control] >> 4))
-                .copied()
-                .unwrap_or(0);
-            if self.phase[group] < VIRTUAL_STEPS_PER_SECOND {
+            let phase = u128::from(self.phase[group])
+                + u128::from(elapsed_us) * u128::from(self.output_rate(control));
+            let period = u128::from(VIRTUAL_STEPS_PER_SECOND);
+            self.phase[group] = (phase % period) as u32;
+            if phase < period {
                 continue;
             }
-            self.phase[group] -= VIRTUAL_STEPS_PER_SECOND;
             let start_axis = group * 3;
             let defaults = &self.default[start_axis..start_axis + 3];
             let input: [f64; 3] = if let Some(samples) = &self.resd[group] {
@@ -231,6 +248,11 @@ impl Lsm6dso {
                 || self.registers[1] & 0xc0 == 0
                     && matches!(address, 0x02 | 0x07..=0x0e | 0x10..=0x19 | 0x56..=0x5f | 0x62)
             {
+                if matches!(address, 0x10 | 0x11)
+                    && self.registers[usize::from(address)] >> 4 != byte >> 4
+                {
+                    self.phase[usize::from(address - 0x10)] = 0;
+                }
                 self.registers[usize::from(address)] = byte;
             }
             self.advance();
@@ -241,6 +263,22 @@ impl Lsm6dso {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_deadline_depends_on_elapsed_time() {
+        let mut imu = Lsm6dso::new([0.0; 6], Some((0x5802_0800, 13)));
+        let inactive = Some((0x5802_0800, 13, false));
+        assert_eq!(imu.tick(100_000), inactive);
+        assert_eq!(imu.next_sample_time(), None);
+
+        imu.write(&[0x0d, 1]);
+        imu.write(&[0x10, 0x10]);
+        assert_eq!(imu.next_sample_time(), Some(183_334));
+        assert_eq!(imu.tick(183_333), inactive);
+        assert_eq!(imu.tick(183_333), inactive);
+        assert_eq!(imu.tick(183_334), Some((0x5802_0800, 13, true)));
+        assert_eq!(imu.next_sample_time(), Some(266_667));
+    }
 
     #[test]
     fn interrupt_follows_output_data_rate_and_clears_after_read() {
