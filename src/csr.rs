@@ -227,6 +227,10 @@ impl Default for Csr {
 }
 
 impl Csr {
+    pub(crate) fn retired_instructions(&self) -> u64 {
+        self.counters.instret
+    }
+
     pub fn tick_counters(&mut self, timer: u64) -> bool {
         let counters = &mut self.counters;
         if counters.inhibit & CYCLE_ENABLE == 0 {

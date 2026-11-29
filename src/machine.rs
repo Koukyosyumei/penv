@@ -199,6 +199,14 @@ enum Input {
     FrameWait(Box<ReferenceFrame>),
 }
 
+pub(crate) struct ReverseStep {
+    hart: Hart,
+    bus: crate::bus::ReverseBusState,
+    steps: u64,
+    halted: u8,
+    monitor_active: bool,
+}
+
 #[derive(Clone)]
 pub struct Hart {
     pub name: Option<String>,
@@ -1630,6 +1638,44 @@ impl Machine {
         }
     }
 
+    pub(crate) fn supports_rv32_reverse_execution(&self) -> bool {
+        self.gdb_architecture(&[0]) == Some(crate::gdb_remote::Architecture::Rv32)
+            && self.secondary.is_empty() && self.bus.supports_rv32_reverse_execution()
+            && self.inputs.is_empty() && self.replay.is_empty() && self.recorder.is_none()
+            && self.profile.is_none() && self.pc_trace.is_none() && self.reset_steps.is_empty()
+            && self.python_hooks.is_empty() && self.halt_hooks.is_empty() && self.primary.monitor_hooks.is_empty()
+    }
+
+    pub(crate) fn begin_rv32_reverse_step(&mut self) -> Result<ReverseStep, String> {
+        if !self.supports_rv32_reverse_execution() {
+            return Err("reverse execution is unavailable for the active CPU or peripherals".into());
+        }
+        Ok(ReverseStep {
+            hart: self.primary.clone(), bus: self.bus.begin_rv32_reverse_step()?,
+            steps: self.elapsed_steps(), halted: self.halted, monitor_active: self.monitor_active,
+        })
+    }
+
+    pub(crate) fn end_rv32_reverse_step(&mut self, state: &mut ReverseStep) {
+        self.bus.end_rv32_reverse_step(&mut state.bus);
+    }
+
+    pub(crate) fn rewind_rv32_step(&mut self, state: ReverseStep) {
+        self.reset_monitor_time(state.steps, self.monitor_quantum);
+        self.primary = state.hart;
+        self.halted = state.halted;
+        self.monitor_active = state.monitor_active;
+        self.bus.rewind_rv32_step(state.bus);
+    }
+
+    pub(crate) fn monitor_rv32_registers(&mut self, cpu: &str) -> Result<([u32; 32], u32, u64), String> {
+        let hart = self.named_hart(cpu)?;
+        if hart.rv64.is_some() || hart.arm32.is_some() || hart.arm64.is_some() || hart.thumb.is_some() {
+            return Err("register inventory requires RV32".into());
+        }
+        Ok((hart.registers, hart.pc, hart.csr.retired_instructions()))
+    }
+
     pub(crate) fn gdb_architecture(&self, slots: &[usize]) -> Option<crate::gdb_remote::Architecture> {
         use crate::gdb_remote::Architecture;
         let architecture = |hart: &Hart| {
@@ -2326,7 +2372,8 @@ impl Machine {
                 u64::from(self.monitor_active), u64::from(self.halted), u64::from(self.stop_when_halted),
                 u64::from(self.primary.monitor_paused), u64::from(self.primary.monitor_halted),
                 u64::from(self.primary.monitor_single_step), u64::from(self.monitor_single_step_blocking),
-                u64::from(self.primary.pc_written), u64::from(self.monitor_cpu_rate_divisor()),
+                u64::from(self.primary.pc_written),
+                self.bus.monitor_step_hz() / 1_000_000 / u64::from(self.monitor_cpu_rate_divisor()),
             ])?;
             self.primary.arm64.as_ref().unwrap().save_snapshot(output)?;
             self.bus.save_arm_snapshot(output, true)

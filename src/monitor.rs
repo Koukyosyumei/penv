@@ -913,7 +913,7 @@ impl Session {
             let cpu_mips = match cpu_mips {
                 None => None,
                 Some(0) if machine.cpu_less => None,
-                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some())
+                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some() || machine.primary.arm64.is_some())
                     && mips != 0 && mips.checked_mul(1_000_000)
                         .and_then(|rate| rate.checked_mul(machine.monitor_cpu_rate_divisor())).is_some() => Some(mips),
                 _ => return Err("invalid snapshot CPU speed".into()),
@@ -1133,6 +1133,8 @@ enum Action {
     CpuUsing(Option<String>),
     StartGdbServer(u16, Option<String>),
     GdbLogging(u16, bool),
+    GdbReverseExecution(bool),
+    Rv32RegisterInventory(String, bool),
     StopGdbServer,
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
@@ -2159,6 +2161,22 @@ fn run_commands<'a>(
                 } else {
                     session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture, cpus)
                         .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
+                }
+                Ok(None)
+            }
+            Action::GdbReverseExecution(enabled) => {
+                session.gdb_server.as_mut().ok_or("no GDB server is running")?
+                    .set_reverse_execution(machine, *enabled).map(|()| None)
+            }
+            Action::Rv32RegisterInventory(cpu, instructions) => {
+                let (registers, pc, retired) = machine.monitor_rv32_registers(cpu)?;
+                if *instructions {
+                    writeln!(output.reply(), "{retired}").map_err(|error| error.to_string())?;
+                } else {
+                    for (index, value) in registers.into_iter().enumerate() {
+                        writeln!(output.reply(), "X{index} 0x{value:X}").map_err(|error| error.to_string())?;
+                    }
+                    writeln!(output.reply(), "PC 0x{pc:X}").map_err(|error| error.to_string())?;
                 }
                 Ok(None)
             }
@@ -6059,6 +6077,9 @@ fn execute(
             };
             Some(Action::StartGdbServer(port, target))
         }
+        ["reverseExecMode", enabled] => Some(Action::GdbReverseExecution(parse_tester_bool(resolve(enabled)?)?)),
+        [cpu, operation @ ("GetCurrentInstructionsCount" | "GetRegistersValues")] =>
+            Some(Action::Rv32RegisterInventory(resolve(cpu)?.trim_start_matches("sysbus.").into(), *operation == "GetCurrentInstructionsCount")),
         ["machine", "EnableGdbLogging", port, value] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
                 .map_err(|_| "GDB server port out of range")?;

@@ -416,10 +416,29 @@ enum PeripheralRunState {
     Paused,
 }
 
+struct ReverseMemoryWrite {
+    backing: usize,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+pub(crate) struct ReverseBusState {
+    clint: Option<Clint>,
+    plics: Vec<(String, Plic)>,
+    gpios: Vec<crate::sifive_gpio::SiFiveGpio>,
+    devices: crate::rv64_devices::DeviceSnapshot,
+    reservations: [Option<(u32, usize)>; crate::machine::MAX_HARTS],
+    clock_step: u64,
+    clock_ns: u128,
+    uart_clock: u64,
+    writes: Vec<ReverseMemoryWrite>,
+}
+
 #[derive(Default)]
 pub struct Bus {
     monitor_log_level: Option<i8>,
     pub(crate) guest_access: Option<(usize, u32)>,
+    reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     pub(crate) guest_cpu_names: Vec<String>,
     unimplemented_register_peripherals: Vec<(u32, String)>,
     subobject_testers: Vec<(u32, String, u32)>,
@@ -7861,6 +7880,48 @@ impl Bus {
         self.default_uart_pause = snapshot.pause;
     }
 
+    pub(crate) fn supports_rv32_reverse_execution(&self) -> bool {
+        self.clint.is_some() && self.rv64_devices.supports_snapshot()
+            && self.rv64_devices.ethernet.is_empty() && !self.rv64_devices.uarts.is_empty()
+            && self.nvic.is_none() && self.clic.is_none() && self.miv_uart.is_none() && self.litex_uart.is_none() && self.uart.is_none()
+            && self.ethernet.is_empty() && self.pydevs.is_empty() && !self.trace_instructions()
+            && self.uart_testers.is_empty() && self.aliases.is_empty() && self.memory_watch.is_none()
+            && self.regions.iter().all(|region| region.flash_pages.is_none())
+    }
+
+    pub(crate) fn begin_rv32_reverse_step(&mut self) -> Result<ReverseBusState, String> {
+        if !self.supports_rv32_reverse_execution() || self.reverse_writes.is_some() {
+            return Err("reverse execution requires supported RV32 peripherals and no pending trace or tester".into());
+        }
+        let devices = self.rv64_devices.capture_reverse_state();
+        self.reverse_writes = Some(Vec::new());
+        Ok(ReverseBusState {
+            clint: self.clint.clone(), plics: self.plics.clone(), gpios: self.sifive_gpios.clone(),
+            devices, reservations: self.reservations,
+            clock_step: self.monitor_clock_step, clock_ns: self.monitor_clock_ns,
+            uart_clock: self.uart_clock_step, writes: Vec::new(),
+        })
+    }
+
+    pub(crate) fn end_rv32_reverse_step(&mut self, state: &mut ReverseBusState) {
+        state.writes = self.reverse_writes.take().unwrap_or_default();
+    }
+
+    pub(crate) fn rewind_rv32_step(&mut self, state: ReverseBusState) {
+        for write in state.writes.into_iter().rev() {
+            let region = &mut self.regions[write.backing];
+            region.bytes[write.offset..write.offset + write.bytes.len()].copy_from_slice(&write.bytes);
+        }
+        self.clint = state.clint;
+        self.plics = state.plics;
+        self.sifive_gpios = state.gpios;
+        self.rv64_devices.restore_snapshot(state.devices);
+        self.reservations = state.reservations;
+        self.monitor_clock_step = state.clock_step;
+        self.monitor_clock_ns = state.clock_ns;
+        self.uart_clock_step = state.uart_clock;
+    }
+
     fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
@@ -8176,6 +8237,11 @@ impl Bus {
     }
 
     fn ram_write_location(&mut self, backing: usize, offset: usize, width: usize, hart: Option<usize>) -> &mut [u8] {
+        if let Some(writes) = &mut self.reverse_writes {
+            writes.push(ReverseMemoryWrite {
+                backing, offset, bytes: self.regions[backing].bytes[offset..offset + width].to_vec(),
+            });
+        }
         let region = &mut self.regions[backing];
         if width != 0 {
             let address = region.base + offset as u64;

@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
 };
 
+#[derive(Clone)]
 pub struct Ns16550 {
     pub base: u32,
     pub source: Option<u32>,

@@ -1,13 +1,15 @@
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
-use crate::machine::Machine;
+use crate::machine::{Machine, ReverseStep};
 
 pub(crate) struct Server {
     listener: TcpListener,
     cpus: Vec<usize>,
     logging: bool,
+    reverse_enabled: bool,
     client: Option<Client>,
     architecture: Architecture,
 }
@@ -18,6 +20,7 @@ struct Client {
     output: Vec<u8>,
     running: bool,
     logging: bool,
+    history: Option<VecDeque<ReverseStep>>,
     selected: usize,
     cpus: Vec<usize>,
     continue_cpu: Option<usize>,
@@ -42,6 +45,7 @@ impl Watchpoint {
 }
 
 const MAX_PACKET: usize = 4096;
+const MAX_REVERSE_STEPS: usize = 16_384;
 const RV32_REGISTER_NAMES: [&str; 33] = [
     "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
     "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
@@ -133,7 +137,7 @@ impl Server {
     pub(crate) fn bind(port: u16, architecture: Architecture, cpus: Vec<usize>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture, cpus, logging: false })
+        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false })
     }
 
     pub(crate) fn add_cpus(&mut self, port: u16, architecture: Architecture, cpus: Vec<usize>) -> Result<(), String> {
@@ -145,6 +149,19 @@ impl Server {
         for cpu in cpus {
             if !self.cpus.contains(&cpu) {
                 self.cpus.push(cpu);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_reverse_execution(&mut self, machine: &Machine, enabled: bool) -> Result<(), String> {
+        if enabled && (self.cpus.as_slice() != [0] || !machine.supports_rv32_reverse_execution()) {
+            return Err("reverse execution requires a supported single-core RV32 machine".into());
+        }
+        if enabled != self.reverse_enabled {
+            self.reverse_enabled = enabled;
+            if let Some(client) = &mut self.client {
+                client.history = enabled.then(VecDeque::new);
             }
         }
         Ok(())
@@ -174,6 +191,7 @@ impl Server {
             self.client = Some(Client {
                 stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
                 watchpoints: Vec::new(),
+                history: self.reverse_enabled.then(VecDeque::new),
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
@@ -222,6 +240,9 @@ impl Client {
                     format!("GDB received '{body}'")
                 };
                 crate::monitor_log::record(0, &message);
+                if let Some(cpu) = machine.gdb_cpu_name(self.cpus[self.selected]) {
+                    crate::monitor_log::record(0, &format!("{cpu}: GDB packet received: {body}"));
+                }
             }
             match response {
                 Ok(Some(response)) => self.reply(&response),
@@ -252,6 +273,23 @@ impl Client {
                 machine.prepare_monitor_cortex_run().map_err(|_| ())?;
             }
             return Ok(Some("OK".into()));
+        }
+        if matches!(body, "bs" | "bc") && self.architecture == Architecture::Rv32 {
+            let stop_at_breakpoint = body == "bc";
+            let mut found = false;
+            if let Some(history) = &mut self.history {
+                while let Some(state) = history.pop_back() {
+                    machine.rewind_rv32_step(state);
+                    found = true;
+                    if !stop_at_breakpoint || self.breakpoints.contains(&machine.hart_mut(0).program_counter()) {
+                        break;
+                    }
+                }
+            }
+            if !found {
+                crate::monitor_log::record(2, "There are no snapshots taken before this timestamp");
+            }
+            return Ok(Some(self.stop_reply(0, 1)));
         }
         if body == "vCont?" {
             return Ok(Some("vCont;c;C;s;S".into()));
@@ -381,7 +419,7 @@ impl Client {
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
-        let batch = if self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
+        let batch = if self.history.is_none() && self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
         let harts = self.cpus.len();
         for _ in 0..(1024 / batch) {
             let mut progressed = false;
@@ -425,12 +463,33 @@ impl Client {
         let Some(cpu) = machine.gdb_cpu_name(self.cpus[slot]).map(str::to_owned) else {
             return (Err(format!("invalid GDB CPU slot {slot}")), None);
         };
+        let start = machine.elapsed_steps();
+        let mut reverse_step = if self.history.is_some() {
+            match machine.begin_rv32_reverse_step() {
+                Ok(state) => Some(state),
+                Err(error) => return (Err(error), None),
+            }
+        } else {
+            None
+        };
+        if reverse_step.is_some() {
+            crate::monitor_log::record(-1, &format!("{cpu}: Stepping {steps} step(s)"));
+        }
         machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
         let result = if self.architecture.is_cortex_m() {
             machine.monitor_step_debug_cortex_m(steps, &mut io::sink())
         } else {
             machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink())
         };
+        if let (Some(history), Some(mut state)) = (&mut self.history, reverse_step.take()) {
+            machine.end_rv32_reverse_step(&mut state);
+            if machine.elapsed_steps() != start {
+                if history.len() == MAX_REVERSE_STEPS {
+                    history.pop_front();
+                }
+                history.push_back(state);
+            }
+        }
         self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
         (result, machine.bus.gdb_watch_hit.take())
     }
@@ -528,7 +587,8 @@ fn read_register_bytes(bytes: &[u8], width: usize) -> Result<u64, ()> {
 
 fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
-        return Ok("PacketSize=1000;qXfer:features:read+;vContSupported+".into());
+        let features = "PacketSize=1000;qXfer:features:read+;vContSupported+";
+        return Ok(if arch == Architecture::Rv32 { format!("{features};ReverseContinue+;ReverseStep+") } else { features.into() });
     }
     if let Some(range) = body.strip_prefix("qXfer:features:read:target.xml:") {
         let (offset, count) = range.split_once(',').ok_or(())?;

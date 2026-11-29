@@ -1,9 +1,11 @@
+#[derive(Clone)]
 struct Context {
     enabled: Vec<u32>,
     threshold: u32,
     output: u32,
 }
 
+#[derive(Clone)]
 pub struct Plic {
     pub base: u32,
     pub size: u64,

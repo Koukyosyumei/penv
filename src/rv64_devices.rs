@@ -147,6 +147,17 @@ impl Devices {
         Ok(DeviceSnapshot { uarts, lines, input_uart: input_uart as usize, reset_requested: read_bool(reset)? })
     }
 
+    pub(crate) fn capture_reverse_state(&self) -> DeviceSnapshot {
+        DeviceSnapshot {
+            uarts: self.uarts.iter().map(|uart| UartSnapshot {
+                kind: uart.kind.clone(), scoped_bases: uart.scoped_bases,
+            }).collect(),
+            lines: self.lines,
+            input_uart: self.input_uart,
+            reset_requested: self.reset_requested,
+        }
+    }
+
     pub(crate) fn restore_snapshot(&mut self, snapshot: DeviceSnapshot) {
         self.lines = snapshot.lines;
         self.input_uart = snapshot.input_uart;
@@ -566,6 +577,7 @@ impl Devices {
     }
 }
 
+#[derive(Clone)]
 enum UartKind {
     Ns16550(Ns16550),
     SiFive {
