@@ -1,3 +1,5 @@
+use super::mmu::{Access, Fault, Stage1};
+
 pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
     ("MPIDR_EL1", 0xd538_00a0),
@@ -8,10 +10,24 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("TPIDR_EL0", 0xd53b_d040),
     ("TPIDRRO_EL0", 0xd53b_d060),
     ("TPIDR_EL1", 0xd538_d080),
+    ("DCZID_EL0", 0xd53b_00e0),
     ("DAIF", 0xd53b_4220),
     ("NZCV", 0xd53b_4200),
     ("CurrentEL", 0xd538_4240),
     ("SPSel", 0xd538_4200),
+    ("TTBR0_EL1", 0xd538_2000),
+    ("TTBR1_EL1", 0xd538_2020),
+    ("TTBR0_EL2", 0xd53c_2000),
+    ("TTBR0_EL3", 0xd53e_2000),
+    ("TCR_EL1", 0xd538_2040),
+    ("TCR_EL2", 0xd53c_2040),
+    ("TCR_EL3", 0xd53e_2040),
+    ("MAIR_EL1", 0xd538_a200),
+    ("MAIR_EL2", 0xd53c_a200),
+    ("MAIR_EL3", 0xd53e_a200),
+    ("FAR_EL1", 0xd538_6000),
+    ("FAR_EL2", 0xd53c_6000),
+    ("FAR_EL3", 0xd53e_6000),
     ("SCTLR_EL1", 0xd538_1000),
     ("SCTLR_EL2", 0xd53c_1000),
     ("SCTLR_EL3", 0xd53e_1000),
@@ -48,6 +64,8 @@ pub(super) struct System {
     elr: [u64; 4],
     spsr: [u64; 4],
     esr: [u64; 4],
+    far: [u64; 4],
+    translations: [Stage1; 4],
     sp: [u64; 4],
     coprocessor_control: [u64; 3],
     thread_id: [u64; 3],
@@ -68,6 +86,8 @@ impl Default for System {
             elr: [0; 4],
             spsr: [0; 4],
             esr: [0; 4],
+            far: [0; 4],
+            translations: std::array::from_fn(|_| Stage1::default()),
             sp: [0; 4],
             coprocessor_control: [0; 3],
             thread_id: [0; 3],
@@ -116,6 +136,26 @@ impl System {
 
     pub(super) fn secure(&self) -> bool {
         self.level() == 3 || self.el3 && self.level() < 2 && self.scr & 1 == 0
+    }
+
+    pub(super) fn translation(&self) -> Option<(&Stage1, usize, bool)> {
+        let level = self.level();
+        let regime = level.max(1);
+        (self.sctlr[regime] & 1 != 0).then_some((&self.translations[regime], regime, level == 0))
+    }
+
+    pub(super) fn memory_abort(&mut self, fault: Fault, pc: u64, flags: u8) -> u64 {
+        let source = self.level();
+        let target = source.max(1);
+        let execute = fault.access == Access::Fetch;
+        let same = u64::from(source == target);
+        let class = if execute { 0x20 } else { 0x24 } | same;
+        self.esr[target] = (class << 26)
+            | (1 << 25)
+            | u64::from(fault.status)
+            | (u64::from(fault.access == Access::Write) << 6);
+        self.far[target] = fault.address;
+        self.enter(target, pc, flags)
     }
 
     pub(super) fn stack(&mut self) -> &mut u64 {
@@ -175,7 +215,15 @@ impl System {
     ) -> u64 {
         let source = self.level();
         let target = interrupt.map_or_else(|| source.max(1), |fiq| self.interrupt_target(fiq));
-        let offset = if source < target {
+        if interrupt.is_none() {
+            self.esr[target] = (0x15 << 26) | (1 << 25) | u64::from((instruction >> 5) & 0xffff);
+        }
+        self.enter(target, pc, flags)
+            .wrapping_add(interrupt.map_or(0, |fiq| if fiq { 0x100 } else { 0x80 }))
+    }
+
+    fn enter(&mut self, target: usize, pc: u64, flags: u8) -> u64 {
+        let offset = if self.level() < target {
             0x400
         } else if self.pstate & 1 != 0 {
             0x200
@@ -184,12 +232,8 @@ impl System {
         };
         self.elr[target] = pc;
         self.spsr[target] = u64::from(self.pstate | (u32::from(flags) << 28));
-        if interrupt.is_none() {
-            self.esr[target] = (0x15 << 26) | (1 << 25) | u64::from((instruction >> 5) & 0xffff);
-        }
         self.pstate = 0x3c0 | ((target as u32) << 2) | 1;
-        self.vbar[target]
-            .wrapping_add(offset + interrupt.map_or(0, |fiq| if fiq { 0x100 } else { 0x80 }))
+        self.vbar[target].wrapping_add(offset)
     }
 
     pub(super) fn exception_return(&mut self, flags: &mut u8) -> Option<u64> {
@@ -218,6 +262,7 @@ impl System {
     ) -> Option<Result<Option<u64>, &'static str>> {
         let (register, mask) = match key {
             0xd538_0000 => return Some(read_only(self.midr, value)),
+            0xd53b_00e0 => return Some(read_only(4, value)),
             0xd538_00a0 => return Some(read_only(self.mpidr, value)),
             0xd538_0400 => {
                 let features =
@@ -264,6 +309,11 @@ impl System {
                     _ => return None,
                 };
                 match key & !0x0006_0000 {
+                    0xd538_2000 => (&mut self.translations[level].ttbr[0], u64::MAX),
+                    0xd538_2020 if level == 1 => (&mut self.translations[level].ttbr[1], u64::MAX),
+                    0xd538_2040 => (&mut self.translations[level].control, u64::MAX),
+                    0xd538_a200 => (&mut self.translations[level].memory_attributes, u64::MAX),
+                    0xd538_6000 => (&mut self.far[level], u64::MAX),
                     0xd538_1000 => (&mut self.sctlr[level], u64::MAX),
                     0xd538_c000 => (&mut self.vbar[level], !0x7ff),
                     0xd538_4020 => (&mut self.elr[level], u64::MAX),

@@ -1,7 +1,8 @@
 //! Integer execution in the A64 instruction set.
-use std::io::Write;
 use crate::{bus::Bus, machine::Step};
+use std::io::Write;
 
+mod mmu;
 mod system;
 pub(crate) mod timer;
 
@@ -20,12 +21,28 @@ pub(crate) struct Cpu {
     system: system::System,
     nzcv: u8,
     wait: Wait,
+    memory_fault: Option<PendingFault>,
     pub(crate) timer: Option<timer::Timer>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingFault {
+    address: u64,
+    access: mmu::Access,
+    status: u8,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Self { pc: 0, x: [0; 31], system: system::System::default(), nzcv: 4, wait: Wait::None, timer: None }
+        Self {
+            pc: 0,
+            x: [0; 31],
+            system: system::System::default(),
+            nzcv: 4,
+            wait: Wait::None,
+            memory_fault: None,
+            timer: None,
+        }
     }
 }
 
@@ -39,7 +56,11 @@ impl Cpu {
     }
 
     pub(crate) fn security_state(&self) -> &'static str {
-        if self.system.secure() { "Secure" } else { "NonSecure" }
+        if self.system.secure() {
+            "Secure"
+        } else {
+            "NonSecure"
+        }
     }
 
     pub(crate) fn exception_level(&self) -> &'static str {
@@ -47,21 +68,35 @@ impl Cpu {
     }
 
     pub(crate) fn monitor_system_register(
-        &mut self, register: &str, now: u128, value: Option<u64>,
+        &mut self,
+        register: &str,
+        now: u128,
+        value: Option<u64>,
     ) -> Result<Option<u64>, String> {
-        if let Some(&(_, key)) = system::REGISTERS.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+        if let Some(&(_, key)) = system::REGISTERS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(register))
             && let Some(reply) = self.system.access(key, value, &mut self.nzcv)
         {
             return reply.map_err(|_| format!("Writing the {register} register isn't supported"));
         }
-        self.timer.as_mut().and_then(|timer| timer.access_named(register, now, value))
+        self.timer
+            .as_mut()
+            .and_then(|timer| timer.access_named(register, now, value))
             .ok_or_else(|| format!("unknown AArch64 system register {register:?}"))
     }
 
     pub(crate) fn monitor_system_registers(&mut self) -> Vec<(&'static str, u64)> {
-        system::REGISTERS.iter().filter_map(|&(name, key)| {
-            self.system.access(key, None, &mut self.nzcv)?.ok().flatten().map(|value| (name, value))
-        }).collect()
+        system::REGISTERS
+            .iter()
+            .filter_map(|&(name, key)| {
+                self.system
+                    .access(key, None, &mut self.nzcv)?
+                    .ok()
+                    .flatten()
+                    .map(|value| (name, value))
+            })
+            .collect()
     }
 
     pub(crate) fn monitor_register(
@@ -104,17 +139,68 @@ impl Cpu {
     }
 
     pub(crate) fn validate(&self, bus: &Bus, slot: usize) -> Result<(), String> {
-        self.fetch(bus, slot).map(|_| ())
+        let physical = self
+            .translate_address(bus, slot, self.pc, mmu::Access::Fetch)
+            .map_err(|_| format!("AArch64 translation fault at {:#x}", self.pc))?;
+        self.fetch_at(bus, slot, physical).map(|_| ())
     }
 
-    fn fetch(&self, bus: &Bus, slot: usize) -> Result<u32, String> {
+    fn fetch_at(&self, bus: &Bus, slot: usize, physical: u64) -> Result<u32, String> {
         if !self.pc.is_multiple_of(4) {
             return Err(format!("unaligned AArch64 PC {:#x}", self.pc));
         }
         let bytes = bus
-            .cpu_ram64(slot, self.pc, 4)
+            .cpu_ram64(slot, physical, 4)
             .ok_or_else(|| format!("AArch64 PC {:#x} is outside RAM", self.pc))?;
         Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn translate_address(
+        &self,
+        bus: &Bus,
+        slot: usize,
+        address: u64,
+        access: mmu::Access,
+    ) -> Result<u64, mmu::Fault> {
+        self.system
+            .translation()
+            .map_or(Ok(address), |(stage, level, user)| {
+                stage.translate(bus, slot, address, access, user, level)
+            })
+    }
+
+    fn physical_range(
+        &mut self,
+        bus: &Bus,
+        slot: usize,
+        address: u64,
+        width: usize,
+        access: mmu::Access,
+    ) -> Result<u64, String> {
+        let physical = self.translate_address(bus, slot, address, access);
+        let physical = self.record_fault(physical)?;
+        if self.system.translation().is_some() && address & 0xfff > 0x1000 - width as u64 {
+            let end = address.wrapping_add((width - 1) as u64);
+            let translated = self.translate_address(bus, slot, end, access);
+            let translated = self.record_fault(translated)?;
+            if translated != physical + (width - 1) as u64 {
+                return Err(format!(
+                    "non-contiguous AArch64 access across pages at {address:#x}"
+                ));
+            }
+        }
+        Ok(physical)
+    }
+
+    fn record_fault<T>(&mut self, result: Result<T, mmu::Fault>) -> Result<T, String> {
+        result.map_err(|fault| {
+            self.memory_fault = Some(PendingFault {
+                address: fault.address,
+                access: fault.access,
+                status: fault.status,
+            });
+            format!("AArch64 translation fault at {:#x}", fault.address)
+        })
     }
 
     fn read(&self, register: u32, sp: bool) -> u64 {
@@ -133,7 +219,39 @@ impl Cpu {
         }
     }
 
-    pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize, output: &mut impl Write) -> Result<Step, String> {
+    pub(crate) fn step(
+        &mut self,
+        bus: &mut Bus,
+        slot: usize,
+        output: &mut impl Write,
+    ) -> Result<Step, String> {
+        let result = self.step_guest(bus, slot, output);
+        if let Some(PendingFault {
+            address,
+            access,
+            status,
+        }) = self.memory_fault.take()
+        {
+            self.pc = self.system.memory_abort(
+                mmu::Fault {
+                    address,
+                    access,
+                    status,
+                },
+                self.pc,
+                self.nzcv,
+            );
+            return Ok(Step::Trap);
+        }
+        result
+    }
+
+    fn step_guest(
+        &mut self,
+        bus: &mut Bus,
+        slot: usize,
+        output: &mut impl Write,
+    ) -> Result<Step, String> {
         bus.refresh_arm_gic_inputs();
         let timer_now = self
             .timer
@@ -169,7 +287,8 @@ impl Cpu {
             }
             self.wait = Wait::None;
         }
-        let instruction = self.fetch(bus, slot)?;
+        let physical = self.physical_range(bus, slot, self.pc, 4, mmu::Access::Fetch)?;
+        let instruction = self.fetch_at(bus, slot, physical)?;
         let rd = instruction & 31;
         let rn = (instruction >> 5) & 31;
         let rm = (instruction >> 16) & 31;
@@ -186,7 +305,10 @@ impl Cpu {
                 bus.take_reservation64(slot); // CLREX
             }
             0xd69f_03e0 => {
-                next = self.system.exception_return(&mut self.nzcv).ok_or_else(|| self.unsupported(instruction))?;
+                next = self
+                    .system
+                    .exception_return(&mut self.nzcv)
+                    .ok_or_else(|| self.unsupported(instruction))?;
                 if let Some((gic, local)) = bus.arm_gic_for_cpu_mut(slot) {
                     gic.set_cpu_security(local, self.system.secure());
                 }
@@ -195,13 +317,38 @@ impl Cpu {
                 next = self.system.exception(word, next, self.nzcv, None);
             }
             word if matches!(word & 0xffff_f0ff, 0xd503_40df | 0xd503_40ff) => {
-                self.system.set_daif_mask((word >> 8) & 15, word & 0x20 == 0);
+                self.system
+                    .set_daif_mask((word >> 8) & 15, word & 0x20 == 0);
             }
             word if word & 0xffff_feff == 0xd500_40bf => {
                 self.system.select_stack(word & 0x100 != 0);
             }
             word if matches!(word & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf | 0xd503_30df) => {
                 // The interpreter executes memory accesses in program order.
+            }
+            word if word & 0xfff8_f000 == 0xd508_8000 => {
+                // Stage-1 walks currently read the guest tables on every access.
+            }
+            word if matches!(
+                word & !31,
+                0xd508_7100
+                    | 0xd508_7500
+                    | 0xd508_7620
+                    | 0xd50b_7520
+                    | 0xd50b_7a20
+                    | 0xd50b_7b20
+                    | 0xd50b_7e20
+            ) =>
+            {
+                // Instruction and data memory share the same backing.
+            }
+            word if word & !31 == 0xd50b_7420 => {
+                let address = self.read(rd, false) & !63;
+                let address = self.physical_range(bus, slot, address, 64, mmu::Access::Write)?;
+                let memory = bus
+                    .cpu_memory64(slot, address, 64)
+                    .ok_or_else(|| format!("unmapped AArch64 DC ZVA at {address:#x}"))?;
+                memory.fill(0);
             }
             word if word & 0xffd0_0000 == 0xd510_0000 => {
                 let read = word & (1 << 21) != 0;
@@ -210,12 +357,15 @@ impl Cpu {
                 let reply = if let Some(reply) = self.system.access(key, input, &mut self.nzcv) {
                     reply.map_err(|_| self.unsupported(word))?
                 } else {
-                    self.timer.as_mut().zip(timer_now).and_then(|(timer, now)| {
-                        timer.access(key, now, input)
-                    }).or_else(|| {
-                        bus.arm_gic_for_cpu_mut(slot)
-                            .and_then(|(gic, local)| gic.access_aarch64(local, key, input))
-                    }).ok_or_else(|| self.unsupported(word))?
+                    self.timer
+                        .as_mut()
+                        .zip(timer_now)
+                        .and_then(|(timer, now)| timer.access(key, now, input))
+                        .or_else(|| {
+                            bus.arm_gic_for_cpu_mut(slot)
+                                .and_then(|(gic, local)| gic.access_aarch64(local, key, input))
+                        })
+                        .ok_or_else(|| self.unsupported(word))?
                 };
                 if let Some(value) = reply {
                     self.write(rd, value, true, false);
@@ -228,7 +378,11 @@ impl Cpu {
                 }
                 let mut result = self.read(rn, false) as u32;
                 let data = self.read(rm, false).to_le_bytes();
-                let polynomial = if word & (1 << 12) == 0 { 0xedb8_8320 } else { 0x82f6_3b78 };
+                let polynomial = if word & (1 << 12) == 0 {
+                    0xedb8_8320
+                } else {
+                    0x82f6_3b78
+                };
                 for &byte in &data[..1 << size] {
                     result ^= u32::from(byte);
                     for _ in 0..8 {
@@ -249,12 +403,19 @@ impl Cpu {
             }
             word if word & 0x3f00_0000 == 0x1800_0000 => {
                 let kind = word >> 30;
-                if kind != 3 { // PRFM literal has no architectural effect.
+                if kind != 3 {
+                    // PRFM literal has no architectural effect.
                     let offset = sign_extend((word >> 5) & 0x7ffff, 19) << 2;
                     let address = self.pc.wrapping_add_signed(offset);
                     let width = if kind == 1 { 8 } else { 4 };
+                    let address =
+                        self.physical_range(bus, slot, address, width, mmu::Access::Read)?;
                     let word = read_memory(bus, slot, address, width)?;
-                    let value = if kind == 2 { word as i32 as i64 as u64 } else { word };
+                    let value = if kind == 2 {
+                        word as i32 as i64 as u64
+                    } else {
+                        word
+                    };
                     self.write(rd, value, kind != 0, false);
                 }
             }
@@ -270,7 +431,9 @@ impl Cpu {
                 let bit = (word >> 31) << 5 | ((word >> 19) & 31);
                 let set = self.read(rd, false) & (1 << bit) != 0;
                 if set == (word & (1 << 24) != 0) {
-                    next = self.pc.wrapping_add_signed(sign_extend((word >> 5) & 0x3fff, 14) << 2);
+                    next = self
+                        .pc
+                        .wrapping_add_signed(sign_extend((word >> 5) & 0x3fff, 14) << 2);
                 }
             }
             word if word & 0x7e00_0000 == 0x3400_0000 => {
@@ -297,7 +460,9 @@ impl Cpu {
             word if word & 0x1f00_0000 == 0x0a00_0000 || word & 0x1f80_0000 == 0x1200_0000 => {
                 let width = if wide { 64 } else { 32 };
                 let rhs = if word & (1 << 28) != 0 {
-                    bit_masks(word, width, true).ok_or_else(|| self.unsupported(word))?.0
+                    bit_masks(word, width, true)
+                        .ok_or_else(|| self.unsupported(word))?
+                        .0
                 } else {
                     let shift = (word >> 10) & 63;
                     if shift >= width {
@@ -309,14 +474,17 @@ impl Cpu {
                 };
                 let lhs = self.read(rn, false);
                 let operation = (word >> 29) & 3;
-                let value = reg_width(match operation {
-                    0 | 3 => lhs & rhs,
-                    1 => lhs | rhs,
-                    _ => lhs ^ rhs,
-                }, wide);
+                let value = reg_width(
+                    match operation {
+                        0 | 3 => lhs & rhs,
+                        1 => lhs | rhs,
+                        _ => lhs ^ rhs,
+                    },
+                    wide,
+                );
                 if operation == 3 {
-                    self.nzcv = (u8::from(value >> (width - 1) != 0) << 3)
-                        | (u8::from(value == 0) << 2);
+                    self.nzcv =
+                        (u8::from(value >> (width - 1) != 0) << 3) | (u8::from(value == 0) << 2);
                 }
                 self.write(rd, value, wide, word & (1 << 28) != 0 && operation != 3);
             }
@@ -357,7 +525,11 @@ impl Cpu {
                     self.read(rn, false)
                 } else {
                     let alternate = self.read(rm, false);
-                    let alternate = if word & (1 << 30) != 0 { !alternate } else { alternate };
+                    let alternate = if word & (1 << 30) != 0 {
+                        !alternate
+                    } else {
+                        alternate
+                    };
                     alternate.wrapping_add(u64::from((word >> 10) & 1))
                 };
                 self.write(rd, value, wide, false);
@@ -370,7 +542,11 @@ impl Cpu {
             }
             word if word & 0x7fff_fc00 == 0x5ac0_1000 => {
                 let number = self.read(rn, false);
-                let zeroes = if wide { number.leading_zeros() } else { (number as u32).leading_zeros() };
+                let zeroes = if wide {
+                    number.leading_zeros()
+                } else {
+                    (number as u32).leading_zeros()
+                };
                 self.write(rd, u64::from(zeroes), wide, false);
             }
             word if word & 0x1fe0_0000 == 0x1b00_0000 => {
@@ -386,7 +562,11 @@ impl Cpu {
             word if matches!(word & 0xffe0_0000, 0x9b20_0000 | 0x9ba0_0000) => {
                 let operands = [rn, rm].map(|register| {
                     let value = self.read(register, false);
-                    if word & (1 << 23) != 0 { u64::from(value as u32) } else { value as i32 as i64 as u64 }
+                    if word & (1 << 23) != 0 {
+                        u64::from(value as u32)
+                    } else {
+                        value as i32 as i64 as u64
+                    }
                 });
                 let accumulator = self.read((word >> 10) & 31, false);
                 let product = operands[0].wrapping_mul(operands[1]);
@@ -412,21 +592,31 @@ impl Cpu {
                 let operation = (word >> 29) & 3;
                 let shift = (word >> 16) & 63;
                 let top = (word >> 10) & 63;
-                if wide != (word & (1 << 22) != 0) || operation == 3 || shift >= width || top >= width {
+                if wide != (word & (1 << 22) != 0)
+                    || operation == 3
+                    || shift >= width
+                    || top >= width
+                {
                     return Err(self.unsupported(word));
                 }
-                let (write_mask, transfer_mask) = bit_masks(word, width, false)
-                    .ok_or_else(|| self.unsupported(word))?;
+                let (write_mask, transfer_mask) =
+                    bit_masks(word, width, false).ok_or_else(|| self.unsupported(word))?;
                 let source = self.read(rn, false);
                 let old = self.read(rd, false);
                 let rotated = shift_register(source, 3, shift, width);
-                let lower = if operation == 1 { old & !write_mask } else { 0 } | (rotated & write_mask);
+                let lower =
+                    if operation == 1 { old & !write_mask } else { 0 } | (rotated & write_mask);
                 let upper = match operation {
                     0 => 0_u64.wrapping_sub((source >> top) & 1),
                     1 => old,
                     _ => 0,
                 };
-                self.write(rd, (upper & !transfer_mask) | (lower & transfer_mask), wide, false);
+                self.write(
+                    rd,
+                    (upper & !transfer_mask) | (lower & transfer_mask),
+                    wide,
+                    false,
+                );
             }
             word if word & 0x1f80_0000 == 0x1100_0000 => {
                 let shift = if word & (1 << 22) == 0 { 0 } else { 12 };
@@ -455,6 +645,7 @@ impl Cpu {
             word if word & 0x3f20_fc00 == 0x3820_0000 => {
                 let width = 1usize << (word >> 30);
                 let address = self.read(rn, true);
+                let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
                 let old = read_memory(bus, slot, address, width)?;
                 write_memory(
                     bus,
@@ -488,7 +679,11 @@ impl Cpu {
         let sub = word & (1 << 30) != 0;
         let flags = word & (1 << 29) != 0;
         let value = reg_width(
-            if sub { lhs.wrapping_sub(rhs) } else { lhs.wrapping_add(rhs) },
+            if sub {
+                lhs.wrapping_sub(rhs)
+            } else {
+                lhs.wrapping_add(rhs)
+            },
             wide,
         );
         if flags {
@@ -522,6 +717,7 @@ impl Cpu {
             return Err(format!("invalid AArch64 compare-and-swap at {address:#x}"));
         }
         // Renode's store table invalidates other cores' reservations on both outcomes.
+        let address = self.physical_range(bus, slot, address, count, mmu::Access::Write)?;
         let bytes = bus
             .cpu_memory64(slot, address, count)
             .ok_or_else(|| format!("unmapped AArch64 compare-and-swap at {address:#x}"))?;
@@ -544,7 +740,13 @@ impl Cpu {
         Ok(())
     }
 
-    fn memory_single(&mut self, bus: &mut Bus, slot: usize, word: u32, output: &mut impl Write) -> Result<(), String> {
+    fn memory_single(
+        &mut self,
+        bus: &mut Bus,
+        slot: usize,
+        word: u32,
+        output: &mut impl Write,
+    ) -> Result<(), String> {
         let size = word >> 30;
         let width = 1usize << size;
         let target = word & 31;
@@ -552,7 +754,10 @@ impl Cpu {
         let original = self.read(base, true);
         let operation = (word >> 22) & 3;
         let (address, writeback) = if word & (1 << 24) != 0 {
-            (original.wrapping_add(u64::from((word >> 10) & 0xfff) << size), None)
+            (
+                original.wrapping_add(u64::from((word >> 10) & 0xfff) << size),
+                None,
+            )
         } else if word & (1 << 21) != 0 {
             let register = (word >> 16) & 31;
             let value = self.read(register, false);
@@ -573,13 +778,17 @@ impl Cpu {
             }
         };
         if operation == 0 {
+            let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
             write_memory(bus, slot, address, width, self.read(target, false), output)?;
         } else if size == 3 && operation == 2 {
             // A prefetch hint has no architectural memory side effects.
-            if writeback.is_some() { return Err(self.unsupported(word)); }
+            if writeback.is_some() {
+                return Err(self.unsupported(word));
+            }
         } else if operation == 3 && size >= 2 {
             return Err(self.unsupported(word));
         } else {
+            let address = self.physical_range(bus, slot, address, width, mmu::Access::Read)?;
             let value = read_memory(bus, slot, address, width)?;
             let value = if operation >= 2 {
                 let shift = 64 - width * 8;
@@ -607,12 +816,14 @@ impl Cpu {
         let updated = original.wrapping_add_signed(offset);
         let address = if mode == 1 { original } else { updated };
         if word & (1 << 22) != 0 {
+            let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Read)?;
             let bytes = bus
                 .cpu_ram64(slot, address, width * 2)
                 .ok_or_else(|| format!("unmapped AArch64 pair load at {address:#x}"))?;
             self.write(first, unpack(&bytes[..width]), wide, false);
             self.write(second, unpack(&bytes[width..]), wide, false);
         } else {
+            let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Write)?;
             let bytes = bus
                 .cpu_memory64(slot, address, width * 2)
                 .ok_or_else(|| format!("unmapped AArch64 pair store at {address:#x}"))?;
@@ -658,21 +869,32 @@ impl Cpu {
                 "unaligned AArch64 exclusive access at {address:#x}"
             ));
         }
+        let physical = self.physical_range(
+            bus,
+            slot,
+            address,
+            count,
+            if load {
+                mmu::Access::Read
+            } else {
+                mmu::Access::Write
+            },
+        )?;
         if load {
             let bytes = bus
-                .cpu_ram64(slot, address, count)
+                .cpu_ram64(slot, physical, count)
                 .ok_or_else(|| format!("unmapped AArch64 exclusive load at {address:#x}"))?;
             self.write(rt, unpack(&bytes[..width]), width == 8, false);
             if pair {
                 self.write(rt2, unpack(&bytes[width..]), width == 8, false);
             }
-            bus.reserve64(slot, address, address, count);
+            bus.reserve64(slot, address, physical, count);
         } else {
             let reservation = bus.take_reservation64(slot);
-            let success = bus.matches_reservation64(slot, reservation, address, address, count);
+            let success = bus.matches_reservation64(slot, reservation, address, physical, count);
             if success {
                 let bytes = bus
-                    .cpu_memory64(slot, address, count)
+                    .cpu_memory64(slot, physical, count)
                     .ok_or_else(|| format!("unmapped AArch64 exclusive store at {address:#x}"))?;
                 bytes[..width].copy_from_slice(&self.read(rt, false).to_le_bytes()[..width]);
                 if pair {
@@ -764,13 +986,20 @@ fn read_memory(bus: &mut Bus, slot: usize, address: u64, width: usize) -> Result
     if let Some(bytes) = bus.cpu_ram64(slot, address, width) {
         return Ok(unpack(bytes));
     }
-    let address32 = u32::try_from(address).map_err(|_| format!("unmapped AArch64 read at {address:#x}"))?;
+    let address32 =
+        u32::try_from(address).map_err(|_| format!("unmapped AArch64 read at {address:#x}"))?;
     match width {
         1 => bus.read::<1>(address32),
         2 => bus.read::<2>(address32),
         4 => bus.read::<4>(address32),
-        _ => return Err(format!("unsupported AArch64 {width}-byte MMIO read at {address:#x}")),
-    }.map(u64::from).map_err(|error| error.to_string())
+        _ => {
+            return Err(format!(
+                "unsupported AArch64 {width}-byte MMIO read at {address:#x}"
+            ));
+        }
+    }
+    .map(u64::from)
+    .map_err(|error| error.to_string())
 }
 
 fn write_memory(
@@ -786,11 +1015,15 @@ fn write_memory(
         bus.observe_memory_store(address, width, value);
         return Ok(());
     }
-    let address32 = u32::try_from(address).map_err(|_| format!("unmapped AArch64 write at {address:#x}"))?;
+    let address32 =
+        u32::try_from(address).map_err(|_| format!("unmapped AArch64 write at {address:#x}"))?;
     if width > 4 {
-        return Err(format!("unsupported AArch64 {width}-byte MMIO write at {address:#x}"));
+        return Err(format!(
+            "unsupported AArch64 {width}-byte MMIO write at {address:#x}"
+        ));
     }
-    bus.write(address32, width, value as u32, output).map_err(|error| error.to_string())
+    bus.write(address32, width, value as u32, output)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

@@ -1,0 +1,170 @@
+use crate::bus::Bus;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    Write,
+    Fetch,
+}
+
+pub(super) struct Fault {
+    pub(super) address: u64,
+    pub(super) access: Access,
+    pub(super) status: u8,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Stage1 {
+    pub(super) control: u64,
+    pub(super) ttbr: [u64; 2],
+    pub(super) memory_attributes: u64,
+}
+
+impl Stage1 {
+    pub(super) fn translate(
+        &self,
+        bus: &Bus,
+        slot: usize,
+        address: u64,
+        access: Access,
+        user: bool,
+        el: usize,
+    ) -> Result<u64, Fault> {
+        let fault = |status| Fault {
+            address,
+            access,
+            status,
+        };
+        let high = el == 1 && address & (1 << 55) != 0;
+        let tcr = self.control;
+        let bits = 64 - ((if high { tcr >> 16 } else { tcr }) & 63) as u32;
+        let tag_ignored = el == 1 && tcr & (1 << if high { 38 } else { 37 }) != 0;
+        let address = if tag_ignored {
+            let masked = address & 0x00ff_ffff_ffff_ffff;
+            if high {
+                masked | 0xff00_0000_0000_0000
+            } else {
+                masked
+            }
+        } else {
+            address
+        };
+        if !(16..=48).contains(&bits)
+            || (address >> bits) != if high { u64::MAX >> bits } else { 0 }
+        {
+            return Err(fault(0));
+        }
+        if el == 1 && tcr & (1 << if high { 23 } else { 7 }) != 0 {
+            return Err(fault(4));
+        }
+        let granule = match (high, (tcr >> if high { 30 } else { 14 }) & 3) {
+            (false, 0) | (true, 2) => 12,
+            (false, 2) | (true, 1) => 14,
+            (false, 1) | (true, 3) => 16,
+            _ => return Err(fault(0)),
+        };
+        let stride = granule - 3;
+        let start = 4 - (bits - granule).div_ceil(stride).max(1);
+        let output_mask = 0x0000_ffff_ffff_ffffu64;
+        let mut table = self.ttbr[usize::from(high)] & output_mask & !((1 << granule) - 1);
+        let mut prohibit_el0 = false;
+        let mut prohibit_write = false;
+        let mut prohibit_user_execute = false;
+        let mut prohibit_privileged_execute = false;
+        for level in start..=3 {
+            let shift = granule + (3 - level) * stride;
+            let index = (address >> shift) & ((1 << stride.min(bits - shift)) - 1);
+            let descriptor = bus
+                .cpu_ram64(slot, table + index * 8, 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+                .ok_or_else(|| fault(0x14 + level as u8))?;
+            let table_descriptor = descriptor & 2 != 0;
+            if descriptor & 1 == 0
+                || level == 0 && !table_descriptor
+                || level == 3 && !table_descriptor
+            {
+                return Err(fault(4 + level as u8));
+            }
+            if level < 3 && table_descriptor {
+                prohibit_el0 |= descriptor & (1 << 61) != 0;
+                prohibit_write |= descriptor & (1 << 62) != 0;
+                prohibit_user_execute |= descriptor & (1 << 60) != 0;
+                prohibit_privileged_execute |= descriptor & (1 << 59) != 0;
+                table = descriptor & output_mask & !((1 << granule) - 1);
+                continue;
+            }
+            if descriptor & (1 << 10) == 0 {
+                return Err(fault(8 + level as u8));
+            }
+            let prohibited = user && (prohibit_el0 || descriptor & (1 << 6) == 0)
+                || access == Access::Write && (prohibit_write || descriptor & (1 << 7) != 0)
+                || access == Access::Fetch
+                    && if user {
+                        prohibit_user_execute || descriptor & (1 << 54) != 0
+                    } else {
+                        prohibit_privileged_execute
+                            || descriptor & (if el == 1 { 1 << 53 } else { 1 << 54 }) != 0
+                    };
+            if prohibited {
+                return Err(fault(12 + level as u8));
+            }
+            let page_mask = (1 << shift) - 1;
+            return Ok((descriptor & output_mask & !page_mask) | (address & page_mask));
+        }
+        Err(fault(7))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walks_four_kibibyte_tables_and_enforces_execute_and_write_permissions() {
+        let mut bus = Bus::default();
+        bus.map_ram64(0x1000, 0x4000).unwrap();
+        for (slot, descriptor) in [
+            (0x1000, 0x2003u64),
+            (0x2000, 0x3003),
+            (0x3000, 0x4003),
+            (0x4000, 0x8000 | 0x4c3 | (1 << 53)),
+        ] {
+            bus.memory64(slot, 8)
+                .unwrap()
+                .copy_from_slice(&descriptor.to_le_bytes());
+        }
+        let stage = Stage1 {
+            control: 16,
+            ttbr: [0x1000, 0],
+            memory_attributes: 0,
+        };
+        assert_eq!(
+            stage.translate(&bus, 0, 0x234, Access::Read, true, 1).ok(),
+            Some(0x8234)
+        );
+        assert_eq!(
+            stage
+                .translate(&bus, 0, 0x234, Access::Write, true, 1)
+                .err()
+                .unwrap()
+                .status,
+            15
+        );
+        assert_eq!(
+            stage
+                .translate(&bus, 0, 0x234, Access::Fetch, false, 1)
+                .err()
+                .unwrap()
+                .status,
+            15
+        );
+        assert_eq!(
+            stage
+                .translate(&bus, 0, 0x1234, Access::Read, false, 1)
+                .err()
+                .unwrap()
+                .status,
+            7
+        );
+    }
+}
