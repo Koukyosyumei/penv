@@ -221,7 +221,7 @@ pub(super) fn construct(
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
 
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" | "CPU.CortexM" | "IRQControllers.NVIC" => {}
-            "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
+            "CPU.Cluster" | "Sensors.ADXL345" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -290,28 +290,42 @@ pub(super) fn construct(
                 )).map_err(|error| entry.error(&error))?;
             }
             "Python.PythonPeripheral" => {
-                let fields = super::keys(entry, &["size", "script", "initable"])?;
+                let fields = super::keys(entry, &["size", "script", "filename", "initable"])?;
                 let size = fields.iter().find(|(key, _)| *key == "size").map(|&(_, value)| number(value))
                     .transpose()?.ok_or_else(|| entry.error("missing Python peripheral size"))?;
-                let source = fields.iter().find(|(key, _)| *key == "script").and_then(|&(_, value)| {
-                    super::multiline_value(value).or_else(|| {
-                        value.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
-                    })
-                }).ok_or_else(|| entry.error("expected a quoted Python peripheral script"))?;
-                if let Some(value) = source.trim().strip_prefix("request.Value = ")
-                    && let Ok(value) = number(value.trim())
-                {
-                    let (base, _) = super::sysbus_range(entry, size)?;
-                    let device = crate::constant_mmio::ConstantMmio::doubleword(base, size, value)?;
-                    machine.bus.map_constant_mmio(device)?;
+                let field = |name| fields.iter().find(|(key, _)| *key == name).map(|&(_, value)| value);
+                let source = match (field("script"), field("filename")) {
+                    (Some(value), None) => super::multiline_value(value).or_else(|| crate::repl_syntax::quoted_string(value))
+                        .ok_or_else(|| entry.error("expected a quoted Python peripheral script"))?,
+                    (None, Some(value)) => {
+                        let path = crate::repl_syntax::quoted_string(value)
+                            .ok_or_else(|| entry.error("expected a quoted Python peripheral filename"))?;
+                        std::fs::read_to_string(root.join(path)).map_err(|error| entry.error(&error.to_string()))?
+                    }
+                    _ => return Err(entry.error("expected one Python peripheral source")),
+                };
+                let initable = match field("initable") {
+                    Some("true") => true,
+                    Some("false") | None => false,
+                    _ => return Err(entry.error("invalid Python peripheral initable value")),
+                };
+                if entry.registration_list().is_some() || entry.registration.as_deref().is_some_and(|value| value.starts_with("sysbus new Bus.BusPointRegistration")) {
+                    let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                        .map(|registration| {
+                            let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                            Ok(crate::arm32::rzg_timer::Window { base, harts })
+                        }).collect::<Result<Vec<_>, String>>()?;
+                    machine.bus.map_scoped_pydev(&source, size, windows, initable)?;
                 } else {
                     let (base, _) = super::sysbus_range(entry, size)?;
-                    let initable = match fields.iter().find(|(key, _)| *key == "initable") {
-                        Some((_, "true")) => true,
-                        Some((_, "false")) | None => false,
-                        _ => return Err(entry.error("invalid Python peripheral initable value")),
-                    };
-                    machine.bus.map_pydev(&source, base, size, initable)?;
+                    if let Some(value) = source.trim().strip_prefix("request.Value = ")
+                        && let Ok(value) = number(value.trim())
+                    {
+                        let device = crate::constant_mmio::ConstantMmio::doubleword(base, size, value)?;
+                        machine.bus.map_constant_mmio(device)?;
+                    } else {
+                        machine.bus.map_pydev(&source, base, size, initable)?;
+                    }
                 }
             }
             "" if entries.iter().any(|parent| parent.name == entry.name && parent.model == "GPIOPort.XilinxGPIOPS") => {}
@@ -334,14 +348,54 @@ pub(super) fn construct(
                 let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
                 machine.bus.map_cadence_watchdog(crate::arm32::cadence_wdt::Watchdog::new(base, routes, u64::from(frequency)))?;
             }
-            "SPI.RenesasRZG_SPI" => {
+            "GPIOPort.RenesasRZG_GPIO" | "IRQControllers.RenesasRZG_IRQController" => {
                 let windows = super::scoped_nvic::registrations(entry)?.into_iter()
                     .map(|registration| {
                         let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
                         Ok(crate::arm32::rzg_timer::Window { base, harts })
                     }).collect::<Result<Vec<_>, String>>()?;
-                let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 3)?;
-                machine.bus.map_rzg_spi(crate::arm32::rzg_spi::Spi::new(entry.name.clone(), windows, routes))?;
+                if entry.model == "GPIOPort.RenesasRZG_GPIO" {
+                    let mut routes = Vec::new();
+                    for (_, wire) in &entry.body {
+                        let connection = crate::repl_parser::irq_connection(wire)?;
+                        let sources = rzg_timer_irq_numbers(entry, connection.sources.as_deref().unwrap_or_default(),
+                            crate::arm32::rzg_gpio::Gpio::PINS + 8)?;
+                        for destination in connection.destinations {
+                            if !entries.iter().any(|other| other.name == destination.name
+                                && other.model == "IRQControllers.RenesasRZG_IRQController")
+                            {
+                                return Err(entry.error("RZ/G GPIO requires an interrupt aggregator destination"));
+                            }
+                            let lines = rzg_timer_irq_numbers(entry, &destination.groups, crate::arm32::rzg_irq::Interrupts::INPUTS)?;
+                            if destination.local.is_some() || sources.len() != lines.len() {
+                                return Err(entry.error("RZ/G GPIO interrupt routing has mismatched signal counts"));
+                            }
+                            routes.extend(sources.iter().copied().zip(lines)
+                                .map(|(output, line)| (output, destination.name.to_owned(), line)));
+                        }
+                    }
+                    machine.bus.map_rzg_gpio(crate::arm32::rzg_gpio::Gpio::new(entry.name.clone(), windows, routes))?;
+                } else {
+                    let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 40)?;
+                    machine.bus.map_rzg_irq(crate::arm32::rzg_irq::Interrupts::new(entry.name.clone(), windows, routes))?;
+                }
+            }
+            "SPI.RenesasRZG_SPI" | "I2C.RenesasRZG_IIC" | "DMA.RenesasRZG_DMAC" => {
+                let windows = super::scoped_nvic::registrations(entry)?.into_iter()
+                    .map(|registration| {
+                        let (base, harts) = parse_arm_peripheral_point(&machine, entry, registration)?;
+                        Ok(crate::arm32::rzg_timer::Window { base, harts })
+                    }).collect::<Result<Vec<_>, String>>()?;
+                if entry.model == "DMA.RenesasRZG_DMAC" {
+                    let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 17)?;
+                    machine.bus.map_rzg_dmac(crate::arm32::rzg_dmac::Dmac::new(windows, routes))?;
+                } else if entry.model == "I2C.RenesasRZG_IIC" {
+                    let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 8)?;
+                    machine.bus.map_rzg_iic(crate::arm32::rzg_iic::Iic::new(entry.name.clone(), windows, routes))?;
+                } else {
+                    let routes = rzg_timer_numbered_routes(&machine, entry, &cpu_controllers, entry.body.clone(), 3)?;
+                    machine.bus.map_rzg_spi(crate::arm32::rzg_spi::Spi::new(entry.name.clone(), windows, routes))?;
+                }
             }
             "Miscellaneous.RenesasRZG_MHU" => {
                 let windows = super::scoped_nvic::registrations(entry)?.into_iter()
@@ -645,7 +699,13 @@ pub(super) fn construct(
             [] | [("invert", "false")] => false,
             _ => return Err(entry.error("invalid LED invert setting")),
         };
-        machine.bus.add_xilinx_gpio_led(parent, &entry.name, pin, inverted)?;
+        machine.bus.add_arm_gpio_led(parent, &entry.name, pin, inverted)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Sensors.ADXL345") {
+        let (controller, address) = cadence_i2c_device_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        ).map_err(|error| entry.error(&error))?;
+        machine.bus.attach_rzg_adxl345(controller, entry.name.clone(), address)?;
     }
     for entry in entries.iter().filter(|entry| entry.model == "Sensors.MAX30208") {
         let (controller, address) = cadence_i2c_device_registration(
@@ -1374,10 +1434,25 @@ fn rzg_timer_irq_numbers(
         let (start, end) = match *group {
             IrqEnd::Number(number) => (number, number),
             IrqEnd::Range(start, end) => (start, end),
+            IrqEnd::Property("ErrorIRQ") if entry.model == "DMA.RenesasRZG_DMAC" => (16, 16),
+            IrqEnd::Property(name) if entry.model == "I2C.RenesasRZG_IIC" => {
+                let bit = match name {
+                    "StartIRQ" => 2, "StopIRQ" => 3, "NackIRQ" => 4,
+                    "ReceiveIRQ" => 5, "TransmitEndIRQ" => 6, "TransmitIRQ" => 7,
+                    _ => return Err(entry.error("unknown RIIC interrupt")),
+                };
+                (bit, bit)
+            }
             IrqEnd::Property(name) if entry.model == "Miscellaneous.RenesasRZG_MHU" => {
                 let output = name.strip_prefix("SoftwareIRQ").and_then(|number| number.parse::<u32>().ok())
                     .filter(|&line| line < 4).ok_or_else(|| entry.error("unknown MHU software interrupt"))?;
                 (24 + output, 24 + output)
+            }
+            IrqEnd::Property(name) if matches!(entry.model.as_str(), "GPIOPort.RenesasRZG_GPIO" | "IRQControllers.RenesasRZG_IRQController") => {
+                let first = if entry.model == "GPIOPort.RenesasRZG_GPIO" { 123 } else { 32 };
+                let output = name.strip_prefix("IRQ").and_then(|number| number.parse::<u32>().ok())
+                    .filter(|&line| line < 8).ok_or_else(|| entry.error("unknown GPIO function interrupt"))?;
+                (first + output, first + output)
             }
             IrqEnd::Property(_) => return Err(entry.error("expected a numbered timer interrupt")),
         };
@@ -1504,8 +1579,8 @@ fn map_mixed_cortex_m(
 }
 
 fn arm_bus_scope(machine: &Machine, scope: &str, cluster: bool) -> Result<u64, String> {
-    if cluster {
-        machine.monitor_cluster_members(scope)?.iter().try_fold(0, |mask, name| {
+    if cluster && let Ok(members) = machine.monitor_cluster_members(scope) {
+        members.iter().try_fold(0, |mask, name| {
             Ok(mask | (1 << machine.bus.scoped_cpu_index(name)?))
         })
     } else {

@@ -403,34 +403,11 @@ impl Thumb {
                     && !matches!(rd, 13 | 15)
                     && !matches!(rm, 13 | 15) =>
             {
-                let width = if high & 0x10 == 0 { 8 } else { 16 };
-                let mask = (1 << width) - 1;
-                let subtract = high & 0x40 != 0;
-                let signed = low & 0x40 == 0;
-                let operand = |value: u32, shift| {
-                    let raw = ((value >> shift) & mask) as i32;
-                    if signed {
-                        (raw << (32 - width)) >> (32 - width)
-                    } else {
-                        raw
-                    }
-                };
-                let mut value = 0;
-                self.greater_equal = 0;
-                for shift in (0..32).step_by(width) {
-                    let lhs = operand(r[rn], shift);
-                    let rhs = operand(r[rm], shift);
-                    let result = if subtract { lhs - rhs } else { lhs + rhs };
-                    value |= (result as u32 & mask) << shift;
-                    if if signed || subtract {
-                        result >= 0
-                    } else {
-                        result as u32 > mask
-                    } {
-                        self.greater_equal |= ((1 << (width / 8)) - 1) << (shift / 8);
-                    }
-                }
+                let operation = match high & 0x50 { 0 => 4, 0x10 => 0, 0x40 => 7, _ => 3 };
+                let kind = if low & 0x40 == 0 { 1 } else { 5 };
+                let (value, ge) = crate::arm32::packed_add_sub(r[rn], r[rm], operation, kind).unwrap();
                 r[rd] = value;
+                self.greater_equal = ge.unwrap();
             }
             0xfaa0..=0xfaae
                 if rt == 15
@@ -439,15 +416,7 @@ impl Thumb {
                     && !matches!(rd, 13 | 15)
                     && !matches!(rm, 13 | 15) =>
             {
-                let a = r[rn].to_le_bytes();
-                let b = r[rm].to_le_bytes();
-                r[rd] = u32::from_le_bytes(std::array::from_fn(|index| {
-                    if self.greater_equal & (1 << index) != 0 {
-                        a[index]
-                    } else {
-                        b[index]
-                    }
-                }));
+                r[rd] = crate::arm32::select_packed_bytes(r[rn], r[rm], self.greater_equal);
             }
             0xfa90..=0xfa9e | 0xfaa0..=0xfaae | 0xfad0..=0xfade | 0xfae0..=0xfaee
                 if rt == 15

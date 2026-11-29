@@ -297,11 +297,16 @@ impl Peripheral {
     }
 
     pub fn access(&mut self, address: u64, width: u32, value: Option<u64>) -> Result<u64, String> {
+        self.access_at_offset(address, address - self.base, width, value)
+    }
+
+    pub(crate) fn access_at_offset(
+        &mut self, address: u64, offset: u64, width: u32, value: Option<u64>,
+    ) -> Result<u64, String> {
         if std::mem::take(&mut self.init_pending) {
             self.worker
                 .request(format_args!("init 0 {address} {width} 0 0"))?;
         }
-        let offset = address - self.base;
         let counter = self.counter;
         self.counter += 1;
         let mask = u64::MAX >> (64 - width * 8);

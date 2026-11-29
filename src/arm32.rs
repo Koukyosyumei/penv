@@ -1,4 +1,49 @@
 //! AArch32 integer execution and interworking for ARMv7-A and ARMv7-R.
+pub(crate) fn packed_add_sub(
+    left: u32, right: u32, operation: u32, kind: u32,
+) -> Option<(u32, Option<u32>)> {
+    if !matches!(operation, 0..=4 | 7) || !matches!(kind, 1..=3 | 5..=7) {
+        return None;
+    }
+    let signed = kind & 4 == 0;
+    let width = if operation >= 4 { 8 } else { 16 };
+    let mask = (1 << width) - 1;
+    let decode = |value, shift| {
+        let raw = ((value >> shift) & mask) as i32;
+        if signed { (raw << (32 - width)) >> (32 - width) } else { raw }
+    };
+    let mut value = 0;
+    let mut ge = 0;
+    for shift in (0..32).step_by(width) {
+        let swap = matches!(operation, 1 | 2);
+        let rhs_shift = if swap { shift ^ 16 } else { shift };
+        let subtract = matches!(operation, 3 | 7)
+            || operation == 1 && shift == 0 || operation == 2 && shift == 16;
+        let lhs = decode(left, shift);
+        let rhs = decode(right, rhs_shift);
+        let result = if subtract { lhs - rhs } else { lhs + rhs };
+        let lane = match kind & 3 {
+            1 => {
+                if if signed || subtract { result >= 0 } else { result as u32 > mask } {
+                    ge |= ((1 << (width / 8)) - 1) << (shift / 8);
+                }
+                result
+            }
+            2 if signed => result.clamp(-(1 << (width - 1)), (1 << (width - 1)) - 1),
+            2 => result.clamp(0, mask as i32),
+            3 => result >> 1,
+            _ => unreachable!(),
+        };
+        value |= (lane as u32 & mask) << shift;
+    }
+    Some((value, (kind & 3 == 1).then_some(ge)))
+}
+
+pub(crate) fn select_packed_bytes(left: u32, right: u32, ge: u32) -> u32 {
+    let (left, right) = (left.to_le_bytes(), right.to_le_bytes());
+    u32::from_le_bytes(std::array::from_fn(|i| if ge & (1 << i) != 0 { left[i] } else { right[i] }))
+}
+
 pub(crate) mod pmsa;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
@@ -21,6 +66,10 @@ pub(crate) mod rzg_scifa;
 pub(crate) mod rzg_cpg;
 pub(crate) mod rzg_mhu;
 pub(crate) mod rzg_spi;
+pub(crate) mod rzg_iic;
+pub(crate) mod rzg_dmac;
+pub(crate) mod rzg_gpio;
+pub(crate) mod rzg_irq;
 pub(crate) mod spi_nor;
 pub(crate) mod sysctl;
 pub(crate) mod versatile_irq;
@@ -75,6 +124,26 @@ pub(crate) enum Profile {
 mod tests {
     use super::*;
     use crate::arm_gic::{Gic, Version, Window, WindowKind};
+
+    #[test]
+    fn arm_signed_halfword_accumulate_writes_destination_and_sets_sticky_q() {
+        let mut cpu = Cpu::new(Profile::Application);
+        let mut bus = Bus::default();
+        bus.map_ram(0, 0x1000).unwrap();
+        bus.memory(0, 4).unwrap().copy_from_slice(&0xe10a_3280u32.to_le_bytes());
+        let mut registers = [0; 32];
+        registers[0] = 32;
+        registers[2] = 0x1234_005f;
+        registers[3] = 1089 * 5381 + 0x5f + 0x72;
+        let mut pc = 0;
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut std::io::sink()).unwrap();
+        assert_eq!(registers[10], (5381 * 33 + 0x5f) * 33 + 0x72);
+        registers[3] = i32::MAX as u32;
+        pc = 0;
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut std::io::sink()).unwrap();
+        assert_eq!(registers[10], (i32::MAX as u32).wrapping_add(32 * 0x5f));
+        assert_ne!(cpu.cpsr & (1 << 27), 0);
+    }
 
     #[test]
     fn arm_thumb_interworking_preserves_parallel_add_flags_between_instructions() {
@@ -1273,7 +1342,9 @@ impl Cpu {
     }
 
     fn undefined(&mut self, return_address: u32, registers: &mut [u32; 32]) -> u32 {
-        self.exception(0x1b, 4, return_address, registers)
+        // A Thumb undefined vector receives the address after the first halfword.
+        let link = return_address.wrapping_sub(if self.cpsr & T != 0 { 2 } else { 0 });
+        self.exception(0x1b, 4, link, registers)
     }
 
     fn check_protection(
@@ -1923,6 +1994,105 @@ impl Cpu {
         true
     }
 
+    fn simd_duplicate_register(&mut self, instruction: u32, registers: &[u32; 32]) -> bool {
+        let quad = instruction & (1 << 21) != 0;
+        let d = (((instruction >> 3) & 16) | ((instruction >> 16) & 15)) as usize;
+        let source = ((instruction >> 12) & 15) as usize;
+        let scalar = registers[source];
+        let word = match (instruction & (1 << 22) != 0, instruction & 32 != 0) {
+            (true, false) => (scalar & 255) * 0x0101_0101,
+            (false, true) => (scalar & 0xffff) * 0x0001_0001,
+            (false, false) => scalar,
+            _ => return false,
+        };
+        if source == 15 || quad && d & 1 != 0 {
+            return false;
+        }
+        for index in d * 2..d * 2 + if quad { 4 } else { 2 } {
+            if index < 32 {
+                self.thumb.vfp_words_mut()[index] = word;
+            } else {
+                self.vfp_high_words[index - 32] = word;
+            }
+        }
+        true
+    }
+
+    fn simd_structure_transfer(
+        &mut self,
+        instruction: u32,
+        pc: u32,
+        registers: &mut [u32; 32],
+        bus: &mut Bus,
+        slot: usize,
+        output: &mut impl Write,
+    ) -> Result<Option<u32>, String> {
+        let rn = ((instruction >> 16) & 15) as usize;
+        let rm = (instruction & 15) as usize;
+        let first = (((instruction >> 18) & 16) | ((instruction >> 12) & 15)) as usize;
+        let (groups, structure, stride) = match (instruction >> 8) & 15 {
+            0 => (1, 4, 1),
+            1 => (1, 4, 2),
+            2 => (4, 1, 1),
+            3 => (2, 2, 1),
+            4 => (1, 3, 1),
+            5 => (1, 3, 2),
+            6 => (3, 1, 1),
+            7 => (1, 1, 1),
+            8 => (1, 2, 1),
+            9 => (1, 2, 2),
+            10 => (2, 1, 1),
+            _ => return Ok(Some(self.undefined(pc.wrapping_add(4), registers))),
+        };
+        let width = 1usize << ((instruction >> 6) & 3);
+        if rn == 15 || first + (groups - 1) * structure + (structure - 1) * stride >= 32
+            || width == 8 && structure != 1
+        {
+            return Ok(Some(self.undefined(pc.wrapping_add(4), registers)));
+        }
+        let base = registers[rn];
+        let mut address = base;
+        let load = instruction & (1 << 21) != 0;
+        let access = if load { pmsa::Access::Read } else { pmsa::Access::Write };
+        let chunk = width.min(4);
+        for group in 0..groups {
+            for element in (0..8).step_by(width) {
+                for member in 0..structure {
+                    let register = first + group * structure + member * stride;
+                    for byte in (element..element + width).step_by(chunk) {
+                        if let Some(vector) = self.check_protection(address, chunk, access, pc, registers) {
+                            return Ok(Some(vector));
+                        }
+                        let index = register * 2 + byte / 4;
+                        let shift = (byte % 4) * 8;
+                        let mask = u32::MAX >> (32 - chunk * 8);
+                        let old = if index < 32 {
+                            self.thumb.vfp_words_mut()[index]
+                        } else {
+                            self.vfp_high_words[index - 32]
+                        };
+                        if load {
+                            let value = self.load(bus, slot, address, chunk)?;
+                            let word = (old & !(mask << shift)) | ((value & mask) << shift);
+                            if index < 32 {
+                                self.thumb.vfp_words_mut()[index] = word;
+                            } else {
+                                self.vfp_high_words[index - 32] = word;
+                            }
+                        } else {
+                            self.store(bus, slot, address, chunk, (old >> shift) & mask, output)?;
+                        }
+                        address = address.wrapping_add(chunk as u32);
+                    }
+                }
+            }
+        }
+        if rm != 15 {
+            registers[rn] = if rm == 13 { address } else { base.wrapping_add(registers[rm]) };
+        }
+        Ok(None)
+    }
+
     fn vfp_memory_transfer(
         &mut self,
         instruction: u32,
@@ -2288,6 +2458,7 @@ impl Cpu {
             }
             if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00
                 || matches!(raw, 0xf3ef | 0xf3ff)
+                || self.has_vfp() && raw & 0xff90 == 0xf900
             {
                 if let Some(vector) = self.check_protection(
                     pc.wrapping_add(2),
@@ -2301,6 +2472,29 @@ impl Cpu {
                 }
                 let low = self.fetch(bus, slot, pc.wrapping_add(2), 2)?;
                 let instruction = (raw << 16) | low;
+                if self.has_vfp() && (instruction & 0xff90_0f5f == 0xee80_0b10
+                    || instruction & 0xff90_0000 == 0xf900_0000)
+                {
+                    if bus.trace_instructions() {
+                        bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
+                    }
+                    self.thumb.set_apsr(self.cpsr);
+                    let next = pc.wrapping_add(4);
+                    let mut result = next;
+                    if self.thumb.instruction_condition() {
+                        if !self.floating_point_enabled() {
+                            result = self.undefined(next, registers);
+                        } else if instruction & 0xff90_0000 == 0xf900_0000 {
+                            result = self.simd_structure_transfer(
+                                instruction, *pc, registers, bus, slot, output,
+                            )?.unwrap_or(next);
+                        } else if !self.simd_duplicate_register(instruction, registers) {
+                            result = self.undefined(next, registers);
+                        }
+                    }
+                    *pc = result;
+                    return Ok(Step::Retired);
+                }
                 if matches!(raw, 0xf3ef | 0xf3ff) && low & 0xf0ff == 0x8000 {
                     if bus.trace_instructions() {
                         bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
@@ -2402,7 +2596,15 @@ impl Cpu {
             if instruction & 0xfe5f_ffe0 == 0xf84d_0500 || instruction & 0xfe50_ffff == 0xf810_0a00
             {
                 next = self.arm_exception_frame(instruction, next, registers, bus, slot, output)?;
-            } else if self.is_v8r() && instruction & 0xfeb8_0090 == 0xf280_0010 {
+            } else if self.has_vfp() && instruction & 0xff90_0000 == 0xf400_0000 {
+                if !self.floating_point_enabled() {
+                    next = self.undefined(next, registers);
+                } else if let Some(vector) = self.simd_structure_transfer(
+                    instruction, address, registers, bus, slot, output,
+                )? {
+                    next = vector;
+                }
+            } else if self.has_vfp() && instruction & 0xfeb8_0090 == 0xf280_0010 {
                 if !self.floating_point_enabled() || !self.simd_modified_immediate(instruction) {
                     next = self.undefined(next, registers);
                 }
@@ -2525,6 +2727,28 @@ impl Cpu {
                         registers[rd] = u32::from(!succeeded);
                     }
                 }
+                _ if instruction & 0x0f80_0f10 == 0x0600_0f10 && self.model != "arm926ej-s" => {
+                    let rm = (instruction & 15) as usize;
+                    let arithmetic = (![rn, rd, rm].contains(&15)).then(|| {
+                        packed_add_sub(registers[rn], registers[rm], (instruction >> 5) & 7, (instruction >> 20) & 7)
+                    }).flatten();
+                    if let Some((value, ge)) = arithmetic {
+                        registers[rd] = value;
+                        if let Some(ge) = ge {
+                            self.cpsr = self.cpsr & !(15 << 16) | (ge << 16);
+                        }
+                    } else {
+                        next = self.undefined(next, registers);
+                    }
+                }
+                _ if instruction & 0x0ff0_0ff0 == 0x0680_0fb0 && self.model != "arm926ej-s" => {
+                    let rm = (instruction & 15) as usize;
+                    if [rn, rd, rm].contains(&15) {
+                        next = self.undefined(next, registers);
+                    } else {
+                        registers[rd] = select_packed_bytes(registers[rn], registers[rm], (self.cpsr >> 16) & 15);
+                    }
+                }
                 _ if matches!(
                     instruction & 0x0fe0_0070,
                     0x07a0_0050 | 0x07e0_0050 | 0x07c0_0010
@@ -2576,6 +2800,40 @@ impl Cpu {
                             0x0040_0000 => value.reverse_bits(),
                             _ => (value as u16).swap_bytes() as i16 as i32 as u32,
                         };
+                    }
+                }
+                _ if instruction & 0x0f90_0090 == 0x0100_0080 => {
+                    let rm = (instruction & 15) as usize;
+                    let rs = ((instruction >> 8) & 15) as usize;
+                    let operation = (instruction >> 21) & 3;
+                    let top_left = instruction & 0x20 != 0;
+                    let top_right = instruction & 0x40 != 0;
+                    let no_accumulate = operation == 3 || operation == 1 && top_left;
+                    if [rn, rd, rm, rs].contains(&15) || no_accumulate && rd != 0
+                        || operation == 2 && rn == rd
+                    {
+                        next = self.undefined(next, registers);
+                    } else {
+                        let half = |value: u32, top: bool| ((value >> (16 * u32::from(top))) as i16) as i64;
+                        let rhs = half(registers[rs], top_right);
+                        let product = if operation == 1 {
+                            (i64::from(registers[rm] as i32) * rhs) >> 16
+                        } else {
+                            half(registers[rm], top_left) * rhs
+                        };
+                        if operation == 2 {
+                            let accumulator = (u64::from(registers[rn]) << 32) | u64::from(registers[rd]);
+                            let value = accumulator.wrapping_add(product as u64);
+                            registers[rd] = value as u32;
+                            registers[rn] = (value >> 32) as u32;
+                        } else {
+                            let accumulator = if no_accumulate { 0 } else { i64::from(registers[rd] as i32) };
+                            let result = accumulator + product;
+                            registers[rn] = result as u32;
+                            if i32::try_from(result).is_err() {
+                                self.cpsr |= 1 << 27;
+                            }
+                        }
                     }
                 }
                 _ if instruction & 0x0ff0_00f0 == 0x0060_0090 => {
@@ -2766,6 +3024,11 @@ impl Cpu {
                         && matches!(rn, 0 | 5..=7) =>
                 {
                     next = self.vfp_system_transfer(instruction, next, registers);
+                }
+                _ if self.has_vfp() && instruction & 0x0f90_0f5f == 0x0e80_0b10 => {
+                    if !self.floating_point_enabled() || !self.simd_duplicate_register(instruction, registers) {
+                        next = self.undefined(next, registers);
+                    }
                 }
                 _ if self.has_vfp()
                     && Thumb::is_fpu_instruction(

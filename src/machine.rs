@@ -125,6 +125,14 @@ impl PcTrace {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RttOperation {
+    HasLine,
+    Read,
+    Write,
+    PutChar,
+}
+
 pub struct Machine {
     pub(crate) cpu_less: bool,
     pub(crate) empty_monitor: bool,
@@ -143,6 +151,8 @@ pub struct Machine {
     next_hart: usize,
     pc_trace: Option<(usize, PcTrace)>,
     halt_hooks: Vec<(usize, u64, usize)>,
+    rtt_helpers_loaded: bool,
+    rtt_hooks: BTreeMap<(usize, u64), (usize, RttOperation)>,
     python_hooks: Vec<(usize, u64, crate::cpu_python_hook::Hook)>,
     halted: u8,
     pub(crate) stop_when_halted: bool,
@@ -475,6 +485,8 @@ impl Machine {
             pc_trace: None,
             halt_hooks: Vec::new(),
             python_hooks: Vec::new(),
+            rtt_helpers_loaded: false,
+            rtt_hooks: BTreeMap::new(),
             halted: 0,
             stop_when_halted: false,
             elapsed_steps: 0,
@@ -1486,6 +1498,41 @@ impl Machine {
         result
     }
 
+    pub(crate) fn load_rtt_helpers(&mut self) {
+        self.rtt_helpers_loaded = true;
+    }
+
+    pub(crate) fn setup_segger_rtt(&mut self, console: &str, options: [bool; 5]) -> Result<(), String> {
+        if !self.rtt_helpers_loaded {
+            return Err("setup_segger_rtt requires the SEGGER RTT monitor helpers".into());
+        }
+        let console = self.bus.virtual_console_index(console)?;
+        let operations = [
+            ("SEGGER_RTT_HasKey", RttOperation::HasLine),
+            ("SEGGER_RTT_ReadNoLock", RttOperation::Read),
+            ("SEGGER_RTT_WriteNoLock", RttOperation::Write),
+            ("SEGGER_RTT_HasData", RttOperation::HasLine),
+            ("SEGGER_RTT_PutChar", RttOperation::PutChar),
+        ];
+        let firmware = self.monitor_firmware.as_deref().filter(|_| self.monitor_firmware_symbols);
+        let mut hooks = BTreeMap::new();
+        for hart in std::iter::once(&self.primary).chain(&self.secondary).filter(|hart| hart.thumb.is_some()) {
+            let scoped = hart.name.as_deref().and_then(|name| self.monitor_scoped_symbols.get(name));
+            for ((symbol, operation), enabled) in operations.into_iter().zip(options) {
+                if !enabled {
+                    continue;
+                }
+                let files = firmware.into_iter().chain(scoped.into_iter().flatten().map(|file| file.as_path()))
+                    .chain(self.monitor_symbol_files.iter().map(|file| file.as_path()));
+                for address in crate::cpu_python_hook::symbols_in_files(files, symbol)? {
+                    hooks.insert((hart.slot, address), (console, operation));
+                }
+            }
+        }
+        self.rtt_hooks.extend(hooks);
+        Ok(())
+    }
+
     pub(crate) fn monitor_symbol_address(&self, symbol: &str) -> Result<u64, String> {
         if self.monitor_firmware_symbols && self.monitor_symbol_files.is_empty() {
             let path = self.monitor_firmware.as_deref().ok_or("no firmware ELF for symbol lookup")?;
@@ -1802,7 +1849,7 @@ impl Machine {
             && self.secondary.is_empty() && self.bus.supports_rv32_reverse_execution()
             && self.inputs.is_empty() && self.replay.is_empty() && self.recorder.is_none()
             && self.profile.is_none() && self.pc_trace.is_none() && self.reset_steps.is_empty()
-            && self.python_hooks.is_empty() && self.halt_hooks.is_empty() && self.primary.monitor_hooks.is_empty()
+            && (self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) && self.halt_hooks.is_empty() && self.primary.monitor_hooks.is_empty()
     }
 
     pub(crate) fn begin_rv32_reverse_step(&mut self) -> Result<ReverseStep, String> {
@@ -2488,7 +2535,7 @@ impl Machine {
     pub(crate) fn rv64_snapshot_platform(&self) -> Result<&std::path::Path, String> {
         if self.primary.rv64.is_none() || !self.bus.supports_rv64_snapshot()
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
-            || !self.python_hooks.is_empty() || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
+            || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.external_cpus.is_empty()
         {
             return Err("unsupported snapshot platform or pending RV64 operations".into());
@@ -2751,7 +2798,7 @@ impl Machine {
             || !self.secondary.is_empty() || !self.bus.supports_arm_snapshot()
             || self.primary.arm32.as_ref().is_some_and(|cpu| cpu.pmu.is_some())
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
-            || !self.python_hooks.is_empty() || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
+            || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()
         {
             return Err("unsupported snapshot platform or pending AArch32 operations".into());
@@ -2828,7 +2875,7 @@ impl Machine {
         if self.primary.arm64.is_none() || !self.secondary.is_empty()
             || self.bus.has_redirects() || !self.bus.supports_arm64_snapshot()
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
-            || !self.python_hooks.is_empty() || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
+            || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()
         {
             return Err("unsupported snapshot platform or pending AArch64 operations".into());
@@ -3602,7 +3649,7 @@ impl Machine {
         }
         let pc = self.primary.pc;
         let period = if !thumb.sleeping() && self.primary.busy_wait.is_none()
-            && self.primary.monitor_hooks.is_empty() && self.python_hooks.is_empty()
+            && self.primary.monitor_hooks.is_empty() && (self.python_hooks.is_empty() && self.rtt_hooks.is_empty())
             && self.bus.can_batch_thumb_polling()
         {
             thumb.stable_polling_period(pc, &self.primary.registers, &self.bus)
@@ -3981,6 +4028,38 @@ impl Machine {
                     *cpu != index || !removed_hooks.contains(address)
                 });
                 hart.monitor_hooks.retain(|(address, _)| !removed_hooks.contains(&u64::from(*address)));
+            }
+            if !self.rtt_hooks.is_empty()
+                && !hart.waiting_for_interrupt && !hart.reset_held && !hart.monitor_halted
+                && let Some(&(console, operation)) = self.rtt_hooks.get(&(index, hart.program_counter()))
+            {
+                let pointer = u64::from(hart.registers[1]);
+                let length = hart.registers[2] as usize;
+                match operation {
+                    RttOperation::HasLine => hart.registers[0] = u32::from(self.bus.virtual_console_has_line(console)),
+                    RttOperation::Read => {
+                        let data = self.bus.virtual_console_read(console, length);
+                        if !data.is_empty() {
+                            self.bus.cpu_memory64(index, pointer, data.len())
+                                .ok_or_else(|| format!("SEGGER RTT input buffer unmapped at {pointer:#x}"))?
+                                .copy_from_slice(&data);
+                        }
+                        hart.registers[0] = data.len() as u32;
+                    }
+                    RttOperation::Write => {
+                        if length != 0 {
+                            let data = self.bus.cpu_ram64(index, pointer, length)
+                                .ok_or_else(|| format!("SEGGER RTT output buffer unmapped at {pointer:#x}"))?.to_vec();
+                            self.bus.virtual_console_output(console, &data);
+                        }
+                        hart.registers[0] = length as u32;
+                    }
+                    RttOperation::PutChar => self.bus.virtual_console_output(console, &[pointer as u8]),
+                }
+                hart.pc = hart.registers[14] & !1;
+                if matched(&self.bus, output) {
+                    return Ok((Stop::OutputMatch, retired));
+                }
             }
             let trace = self.pc_trace.as_ref().filter(|(id, _)| *id == index);
             let trace_pc = trace.map(|_| {

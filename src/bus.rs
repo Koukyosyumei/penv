@@ -217,6 +217,7 @@ enum TesterPort {
     Samd5(usize),
     NxpFlexcomm(usize),
     RzgScifa(usize),
+    VirtualConsole(usize),
 }
 
 #[derive(Clone)]
@@ -507,6 +508,7 @@ pub struct Bus {
     pub(crate) renode_lrsc: bool,
     trace_rcc: bool,
     pydevs: Vec<crate::pydev::Peripheral>,
+    scoped_pydevs: Vec<(Vec<crate::arm32::rzg_timer::Window>, u32, crate::pydev::Peripheral)>,
     pub(crate) gdb_watchpoints: Vec<crate::gdb_remote::Watchpoint>,
     pub(crate) gdb_watch_hit: Option<(u64, u8)>,
     pub(crate) gdb_watch_restart: Option<(usize, u64, u64, u8)>,
@@ -578,8 +580,14 @@ pub struct Bus {
     rzg_timers: Vec<crate::arm32::rzg_timer::Timer>,
     rzg_cpgs: Vec<crate::arm32::rzg_cpg::Cpg>,
     rzg_mhus: Vec<crate::arm32::rzg_mhu::Mhu>,
+    rzg_dmacs: Vec<crate::arm32::rzg_dmac::Dmac>,
+    rzg_iics: Vec<crate::arm32::rzg_iic::Iic>,
     rzg_spis: Vec<crate::arm32::rzg_spi::Spi>,
+    rzg_buttons: BTreeMap<String, (String, usize)>,
+    rzg_gpios: Vec<crate::arm32::rzg_gpio::Gpio>,
+    rzg_irq_controllers: Vec<crate::arm32::rzg_irq::Interrupts>,
     pub(crate) rzg_cpu_actions: std::collections::VecDeque<crate::arm32::rzg_cpg::CpuAction>,
+    virtual_consoles: Vec<(String, std::collections::VecDeque<u8>)>,
     rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -1389,6 +1397,7 @@ impl Bus {
             .chain(self.rv64_devices.uarts.iter().map(|uart| uart.name()))
             .chain(self.cadence_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.rzg_scifas.iter().map(|uart| uart.name.as_str()))
+            .chain(self.virtual_consoles.iter().map(|(name, _)| name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
             .chain(self.samd5_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_icu.iter().map(|icu| icu.name.as_str()))
@@ -3816,6 +3825,21 @@ impl Bus {
             })
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
+            || self.rzg_gpios.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_gpio::Gpio::SIZE)
+            }))
+            || self.rzg_irq_controllers.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_irq::Interrupts::SIZE)
+            }))
+            || self.scoped_pydevs.iter().any(|(windows, size, _)| windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, *size)
+            }))
+            || self.rzg_dmacs.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_dmac::Dmac::SIZE)
+            }))
+            || self.rzg_iics.iter().any(|device| device.windows.iter().any(|window| {
+                overlaps_range(start, end, window.base, crate::arm32::rzg_iic::Iic::SIZE)
+            }))
             || self.rzg_spis.iter().any(|device| device.windows.iter().any(|window| {
                 overlaps_range(start, end, window.base, crate::arm32::rzg_spi::Spi::SIZE)
             }))
@@ -4697,6 +4721,111 @@ impl Bus {
         }
     }
 
+    pub(crate) fn map_rzg_gpio(&mut self, device: crate::arm32::rzg_gpio::Gpio) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_gpio::Gpio::SIZE, window.harts)?;
+        }
+        self.rzg_gpios.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_rzg_irq(&mut self, device: crate::arm32::rzg_irq::Interrupts) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_irq::Interrupts::SIZE, window.harts)?;
+        }
+        self.rzg_irq_controllers.push(device);
+        Ok(())
+    }
+
+    fn refresh_rzg_irq(&mut self, index: usize, updated: Option<(usize, bool)>) {
+        let (levels, pulses) = self.rzg_irq_controllers[index].sample(updated);
+        for i in 0..self.rzg_irq_controllers[index].routes.len() {
+            let (signal, route) = self.rzg_irq_controllers[index].routes[i];
+            if pulses & (1 << signal) != 0 {
+                self.route_rzg_interrupt(route, true);
+                self.route_rzg_interrupt(route, false);
+            } else {
+                self.route_rzg_interrupt(route, levels & (1 << signal) != 0);
+            }
+        }
+    }
+
+    fn refresh_rzg_gpio(&mut self, index: usize) {
+        let gpio = &self.rzg_gpios[index];
+        for (_, led) in self.gpio_leds.iter_mut().filter(|(_, led)| led.parent.as_deref() == Some(&gpio.name)) {
+            if let Some(level) = gpio.output(usize::from(led.pin)) {
+                led.sample_level(level, self.led_events);
+            }
+        }
+        for i in 0..self.rzg_gpios[index].routes.len() {
+            let (output, controller, input) = &self.rzg_gpios[index].routes[i];
+            if let Some(controller) = self.rzg_irq_controllers.iter().position(|irq| irq.name == *controller) {
+                let updated = (*input, self.rzg_gpios[index].signal(*output));
+                if self.rzg_irq_controllers[controller].input(updated.0) != updated.1 {
+                    self.refresh_rzg_irq(controller, Some(updated));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn add_rzg_button(&mut self, parent: &str, name: &str, pin: usize) -> Result<(), String> {
+        if pin >= crate::arm32::rzg_gpio::Gpio::PINS
+            || !self.rzg_gpios.iter().any(|gpio| gpio.name == parent)
+        {
+            return Err(format!("invalid RZ/G GPIO input {parent}@{pin}"));
+        }
+        let target = format!("{parent}.{name}");
+        if self.rzg_buttons.contains_key(&target) {
+            return Err(format!("button {target:?} already exists"));
+        }
+        self.rzg_buttons.insert(target, (parent.to_owned(), pin));
+        Ok(())
+    }
+
+    pub(crate) fn drive_rzg_gpio(&mut self, name: &str, pin: usize, high: bool) -> Option<Result<(), String>> {
+        let index = self.rzg_gpios.iter().position(|gpio| gpio.name == name.trim_start_matches("sysbus."))?;
+        let result = self.rzg_gpios[index].drive(pin, high);
+        if result.is_ok() {
+            self.refresh_rzg_gpio(index);
+        }
+        Some(result)
+    }
+
+    pub(crate) fn map_rzg_dmac(&mut self, device: crate::arm32::rzg_dmac::Dmac) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_dmac::Dmac::SIZE, window.harts)?;
+        }
+        self.rzg_dmacs.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_rzg_iic(&mut self, device: crate::arm32::rzg_iic::Iic) -> Result<(), String> {
+        for window in &device.windows {
+            self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_iic::Iic::SIZE, window.harts)?;
+        }
+        self.rzg_iics.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn attach_rzg_adxl345(&mut self, controller: &str, name: String, address: u16) -> Result<(), String> {
+        self.rzg_iics.iter_mut().find(|iic| iic.name == controller.trim_start_matches("sysbus."))
+            .ok_or_else(|| format!("unknown RIIC controller {controller:?}"))?.attach_adxl345(name, address)
+    }
+
+    pub(crate) fn feed_rzg_adxl345(&mut self, target: &str, sample: [i16; 3], repeat: i32) -> Option<()> {
+        let (controller, name) = target.trim_start_matches("sysbus.").split_once('.')?;
+        self.rzg_iics.iter_mut().find(|iic| iic.name == controller)?
+            .feed_sample(name, sample, repeat).then_some(())
+    }
+
+    fn refresh_rzg_iic_irq(&mut self, index: usize) {
+        let irqs = self.rzg_iics[index].irqs();
+        for i in 0..self.rzg_iics[index].routes.len() {
+            let (signal, route) = self.rzg_iics[index].routes[i];
+            self.route_rzg_interrupt(route, irqs & (1 << signal) != 0);
+        }
+    }
+
     pub(crate) fn map_rzg_spi(&mut self, device: crate::arm32::rzg_spi::Spi) -> Result<(), String> {
         for window in &device.windows {
             self.check_scoped_peripheral_range(window.base, crate::arm32::rzg_spi::Spi::SIZE, window.harts)?;
@@ -4854,6 +4983,7 @@ impl Bus {
     pub(crate) fn rzg_timer_running(&self) -> bool {
         self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
             || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
+            || self.rzg_iics.iter().any(crate::arm32::rzg_iic::Iic::pending)
     }
 
     pub(crate) fn advance_rzg_timers(&mut self) {
@@ -4869,6 +4999,11 @@ impl Bus {
             }
             if signals != 0 {
                 self.pulse_rzg_timer(index, signals);
+            }
+        }
+        for index in 0..self.rzg_iics.len() {
+            if self.rzg_iics[index].advance(now) {
+                self.refresh_rzg_iic_irq(index);
             }
         }
         for index in 0..self.rzg_scifas.len() {
@@ -5002,17 +5137,22 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn add_xilinx_gpio_led(&mut self, parent: &str, name: &str, pin: u8, inverted: bool) -> Result<(), String> {
-        let gpio = self.xilinx_gpios.iter().find(|gpio| gpio.name == parent)
-            .ok_or_else(|| format!("unknown Xilinx GPIO {parent:?}"))?;
-        let level = gpio.output_level(usize::from(pin)).ok_or("Xilinx GPIO LED pin is outside the controller")?;
+    pub(crate) fn add_arm_gpio_led(&mut self, parent: &str, name: &str, pin: u8, inverted: bool) -> Result<(), String> {
+        let (base, level) = if let Some(gpio) = self.xilinx_gpios.iter().find(|gpio| gpio.name == parent) {
+            (gpio.base, gpio.output_level(usize::from(pin)))
+        } else if let Some(gpio) = self.rzg_gpios.iter().find(|gpio| gpio.name == parent) {
+            (gpio.windows.first().ok_or("RZ/G GPIO requires a bus registration")?.base, gpio.output(usize::from(pin)))
+        } else {
+            return Err(format!("unknown ARM GPIO {parent:?}"));
+        };
+        let level = level.ok_or("ARM GPIO LED pin is outside the controller")?;
         if self.gpio_leds.iter().any(|(_, led)| led.name == name && led.parent.as_deref() == Some(parent)) {
             return Err(format!("duplicate LED {parent}.{name}"));
         }
         let mut led = GpioLed::new(name.into(), pin, inverted);
         led.parent = Some(parent.into());
         led.sample_level(level, self.led_events);
-        self.add_gpio_led(gpio.base, led);
+        self.add_gpio_led(base, led);
         Ok(())
     }
 
@@ -6539,9 +6679,32 @@ impl Bus {
         self.map_pydev_range(source, base, size, size, initable)
     }
 
+    pub(crate) fn map_scoped_pydev(
+        &mut self, source: &str, size: u32, windows: Vec<crate::arm32::rzg_timer::Window>, initable: bool,
+    ) -> Result<(), String> {
+        for window in &windows {
+            self.check_scoped_peripheral_range(window.base, size, window.harts)?;
+        }
+        let base = windows.first().ok_or("Python peripheral has no bus windows")?.base;
+        let device = crate::pydev::Peripheral::new(source, u64::from(base), u64::from(size), initable)?;
+        self.scoped_pydevs.push((windows, size, device));
+        Ok(())
+    }
+
     pub(crate) fn access_pydev(
         &mut self, address: u64, width: u32, value: Option<u64>,
     ) -> Option<Result<u64, BusError>> {
+        let slot = self.guest_access.map(|(slot, _)| slot);
+        for (windows, size, device) in &mut self.scoped_pydevs {
+            if let Some(offset) = windows.iter().filter(|window| {
+                slot.is_none_or(|slot| window.harts == 0 || window.harts & (1 << slot) != 0)
+            }).find_map(|window| {
+                let offset = address.checked_sub(u64::from(window.base))?;
+                (offset + u64::from(width) <= u64::from(*size)).then_some(offset)
+            }) {
+                return Some(device.access_at_offset(address, offset, width, value).map_err(BusError::Python));
+            }
+        }
         let device = self.pydevs.iter_mut().find(|device| device.contains(address, width))?;
         Some(device.access(address, width, value).map_err(BusError::Python))
     }
@@ -7145,6 +7308,9 @@ impl Bus {
 
     pub fn set_named_button(&mut self, target: &str, pressed: bool) -> Result<(), String> {
         let target = target.strip_prefix("sysbus.").unwrap_or(target);
+        if let Some((parent, pin)) = self.rzg_buttons.get(target).cloned() {
+            return self.drive_rzg_gpio(&parent, pin, pressed).expect("registered button GPIO exists");
+        }
         let index = match target.split_once('.') {
             Some((parent, name)) => self.gpio_buttons.iter().position(|button| {
                 button.as_ref().is_some_and(|button| {
@@ -7943,6 +8109,33 @@ impl Bus {
         }
     }
 
+    pub(crate) fn create_virtual_console(&mut self, name: &str) -> Result<(), String> {
+        if self.tester_port(name).is_ok() || name.is_empty() || name.contains('.') {
+            return Err(format!("invalid or occupied virtual console name {name:?}"));
+        }
+        self.virtual_consoles.push((name.to_owned(), Default::default()));
+        Ok(())
+    }
+
+    pub(crate) fn virtual_console_index(&self, name: &str) -> Result<usize, String> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        self.virtual_consoles.iter().position(|(candidate, _)| candidate == name)
+            .ok_or_else(|| format!("unknown virtual console {name:?}"))
+    }
+
+    pub(crate) fn virtual_console_has_line(&self, index: usize) -> bool {
+        self.virtual_consoles[index].1.contains(&b'\r')
+    }
+
+    pub(crate) fn virtual_console_read(&mut self, index: usize, length: usize) -> Vec<u8> {
+        let input = &mut self.virtual_consoles[index].1;
+        input.drain(..input.len().min(length)).collect()
+    }
+
+    pub(crate) fn virtual_console_output(&mut self, index: usize, data: &[u8]) {
+        self.observe_uart_output(TesterPort::VirtualConsole(index), data, false);
+    }
+
     pub(crate) fn write_uart_char(&mut self, name: &str, value: u8) -> Result<(), String> {
         self.write_uart_input(name, std::iter::once(value), false)
     }
@@ -7978,6 +8171,10 @@ impl Bus {
 
     fn write_uart_input(&mut self, name: &str, bytes: impl Iterator<Item = u8>, tester: bool) -> Result<(), String> {
         let port = self.tester_port(name)?;
+        if let TesterPort::VirtualConsole(index) = port {
+            self.virtual_consoles[index].1.extend(bytes);
+            return Ok(());
+        }
         if port == TesterPort::LiteX {
             self.litex_uart.as_mut().unwrap().queue_input(bytes.collect());
             return Ok(());
@@ -8161,7 +8358,9 @@ impl Bus {
 
     fn tester_port(&self, target: &str) -> Result<TesterPort, String> {
         let name = target.strip_prefix("sysbus.").unwrap_or(target);
-        if self.is_trivial_uart(target) {
+        if let Ok(index) = self.virtual_console_index(name) {
+            Ok(TesterPort::VirtualConsole(index))
+        } else if self.is_trivial_uart(target) {
             Ok(TesterPort::Trivial)
         } else if self.litex_uart.is_some() && name == "uart" {
             Ok(TesterPort::LiteX)
@@ -8714,7 +8913,7 @@ impl Bus {
         let scs = u64::from(crate::nvic::BASE);
         !self.trace_instructions() && self.nvic.as_ref().is_some_and(Nvic::supports_snapshot) && self.systick.is_some()
             && !self.peripheral_overlaps(0, scs) && !self.peripheral_overlaps(scs + 0x1000, 1 << 32)
-            && self.pydevs.is_empty() && self.policy_tags.is_empty()
+            && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && self.policy_tags.is_empty()
             && self.thumb_python_opcodes.is_empty() && self.thumb_block_hooks.iter().all(Option::is_none) && self.cpu_hooks.is_empty()
             && self.aliases.is_empty() && self.clint.is_none()
             && self.regions.iter().all(|region| region.flash_pages.is_none())
@@ -8745,7 +8944,7 @@ impl Bus {
             && self.miv_uart.is_none() && self.pl011_uarts.is_empty()
             && self.rv64_devices.supports_snapshot()
             && self.rv64_tohost.is_none() && self.robot_tohost.is_none()
-            && self.policy_tags.is_empty() && self.pydevs.is_empty()
+            && self.policy_tags.is_empty() && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
             && self.riscv_machine_timer.is_none() && self.clic.is_none()
             && self.translated_peripherals.is_empty()
             && !self.traceable_memory.iter().any(|(_, addresses, _)| addresses.is_empty())
@@ -8879,7 +9078,7 @@ impl Bus {
         self.clint.is_some() && self.rv64_devices.supports_snapshot()
             && self.rv64_devices.ethernet.is_empty() && !self.rv64_devices.uarts.is_empty()
             && self.nvic.is_none() && self.clic.is_none() && self.miv_uart.is_none() && self.litex_uart.is_none() && self.uart.is_none()
-            && self.ethernet.is_empty() && self.pydevs.is_empty() && !self.trace_instructions()
+            && self.ethernet.is_empty() && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && !self.trace_instructions()
             && self.uart_file_backends.is_empty() && self.aliases.is_empty() && self.memory_watch.is_none()
             && self.regions.iter().all(|region| region.flash_pages.is_none())
     }
@@ -8961,10 +9160,10 @@ impl Bus {
 
     fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
+            && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.virtual_consoles.is_empty() && self.rzg_dmacs.is_empty() && self.rzg_iics.is_empty() && self.rzg_spis.is_empty() && self.rzg_gpios.is_empty() && self.rzg_irq_controllers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -10143,6 +10342,28 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if let Some((device, offset)) = self.rzg_gpios.iter().find_map(|gpio| {
+            gpio.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (gpio, offset))
+        }) {
+            return Ok(device.read(offset, N));
+        }
+        if N == 4 && let Some((device, offset)) = self.rzg_irq_controllers.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && let Some((device, offset)) = self.rzg_dmacs.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset));
+        }
+        if let Some((index, offset)) = self.rzg_iics.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let value = self.rzg_iics[index].read(offset);
+            self.refresh_rzg_iic_irq(index);
+            return Ok(value);
+        }
         if let Some((index, offset)) = self.rzg_spis.iter().enumerate().find_map(|(index, device)| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
@@ -11376,6 +11597,41 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if let Some((index, offset)) = self.rzg_gpios.iter().enumerate().find_map(|(index, gpio)| {
+            gpio.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            self.rzg_gpios[index].write(offset, width, value);
+            self.refresh_rzg_gpio(index);
+            return Ok(());
+        }
+        if width == 4 && let Some((index, offset)) = self.rzg_irq_controllers.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            self.rzg_irq_controllers[index].write(offset, value);
+            self.refresh_rzg_irq(index, None);
+            return Ok(());
+        }
+        if width == 4 && let Some((index, offset)) = self.rzg_dmacs.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let requester = self.guest_access.map(|(slot, _)| slot);
+            let mut devices = std::mem::take(&mut self.rzg_dmacs);
+            let device = &mut devices[index];
+            device.write(offset, value, requester, self);
+            for &(signal, route) in &device.routes {
+                self.route_rzg_interrupt(route, device.irq(signal));
+            }
+            self.rzg_dmacs = devices;
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.rzg_iics.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.rzg_iics[index].write(offset, value, now);
+            self.refresh_rzg_iic_irq(index);
+            return Ok(());
+        }
         if let Some((index, offset)) = self.rzg_spis.iter().enumerate().find_map(|(index, device)| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {

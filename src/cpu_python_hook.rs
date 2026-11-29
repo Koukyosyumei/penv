@@ -329,12 +329,7 @@ pub(crate) fn symbol_at_in_files<'a>(
     name: &str,
     index: Option<i32>,
 ) -> Result<u64, String> {
-    let mut addresses = Vec::new();
-    for file in files {
-        addresses.extend(symbol_addresses(file, name, true)?);
-    }
-    addresses.sort_unstable();
-    addresses.dedup();
+    let addresses = symbols_in_files(files, name)?;
     match (addresses.as_slice(), index) {
         ([], _) => Err(format!("Could not find any address for symbol: {name}")),
         ([address], None) => Ok(*address),
@@ -342,6 +337,18 @@ pub(crate) fn symbol_at_in_files<'a>(
             .ok_or_else(|| format!("Wrong index {index} for '{name}': {} address(es) available (0-based index)", addresses.len())),
         (_, None) => Err(format!("Found {} possible addresses for the symbol. Select one by providing a 0-based index", addresses.len())),
     }
+}
+
+pub(crate) fn symbols_in_files<'a>(
+    files: impl IntoIterator<Item = &'a Path>, name: &str,
+) -> Result<Vec<u64>, String> {
+    let mut addresses = Vec::new();
+    for file in files {
+        addresses.extend(symbol_addresses(file, name, true)?);
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
 }
 
 fn symbol_addresses(file: &Path, name: &str, normalize_thumb: bool) -> Result<Vec<u64>, String> {

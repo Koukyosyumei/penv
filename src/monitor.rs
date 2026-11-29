@@ -1038,10 +1038,16 @@ enum Action {
     GpioWire(String, u8, String, u8),
     CadenceI2cEcho(String, u16),
     CadenceI2cMax30208(String, u16),
+    CreateVirtualConsole(String),
+    LoadSeggerRtt,
+    SetupSeggerRtt(String, [bool; 5]),
+    RzgAdxl345(String, String, u16),
+    RzgButton(String, String, usize),
+    RzgAdxl345Sample(String, [i16; 3], i32),
     GpioOverlay(Vec<(String, u8, String, u8)>),
     Pl330Overlay(u32),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
-    XilinxLedOverlay(String, String, u8),
+    ArmGpioLedOverlay(String, String, u8),
     RamOverlay(Vec<(String, Option<String>, u64, u32)>),
     ExternalPmpOverlay(String, String, usize),
     CreateRv64Switch(String),
@@ -1460,7 +1466,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SetEmulationPaused(_)
                     | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..)
-                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
+                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
@@ -2363,7 +2369,9 @@ fn run_commands<'a>(
                 }
             }
             Action::ClicGpio(name, id, asserted) => {
-                if let Some(result) = machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted) {
+                if let Some(result) = machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted)
+                    .or_else(|| machine.bus.drive_rzg_gpio(name, *id as usize, *asserted))
+                {
                     result.map(|()| None)
                 } else if let Some(result) = machine.bus.drive_versatile_irq(name, *id, *asserted) {
                     result.map(|()| None)
@@ -2408,8 +2416,8 @@ fn run_commands<'a>(
             }
             Action::ExternalPmpOverlay(cpu, name, entries) =>
                 session.attach_external_pmp(machine, cpu, name, *entries).map(|()| None),
-            Action::XilinxLedOverlay(parent, name, pin) => {
-                machine.bus.add_xilinx_gpio_led(parent, name, *pin, false).map(|()| None)
+            Action::ArmGpioLedOverlay(parent, name, pin) => {
+                machine.bus.add_arm_gpio_led(parent, name, *pin, false).map(|()| None)
             }
             Action::SpiFlashOverlay(parent, chip_select, model, size) => {
                 machine.bus.attach_cadence_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
@@ -2441,6 +2449,18 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
+            Action::CreateVirtualConsole(name) => machine.bus.create_virtual_console(name).map(|()| None),
+            Action::LoadSeggerRtt => {
+                machine.load_rtt_helpers();
+                Ok(None)
+            }
+            Action::SetupSeggerRtt(name, options) => machine.setup_segger_rtt(name, *options).map(|()| None),
+            Action::RzgButton(parent, name, pin) => machine.bus.add_rzg_button(parent, name, *pin).map(|()| None),
+            Action::RzgAdxl345(controller, name, address) =>
+                machine.bus.attach_rzg_adxl345(controller, name.clone(), *address).map(|()| None),
+            Action::RzgAdxl345Sample(target, sample, repeat) => machine.bus
+                .feed_rzg_adxl345(target, *sample, *repeat).map(|()| None)
+                .ok_or_else(|| format!("unknown ADXL345 sensor {target:?}")),
             Action::CadenceI2cMax30208(controller, address) =>
                 machine.bus.attach_cadence_max30208(controller, *address, 0).map(|()| None),
             Action::CadenceI2cEcho(controller, address) =>
@@ -5297,6 +5317,13 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                         .iter().any(|file| fs::canonicalize(root.join("tests/unit-tests").join(file))
                             .is_ok_and(|native| fs::canonicalize(&included).is_ok_and(|source| source == native))) => {}
                     Some("repl") if is_empty_platform_file(&included) => {}
+                    Some("py") if fs::canonicalize(root.join("scripts/single-node/segger-rtt.py"))
+                        .is_ok_and(|native| fs::canonicalize(&included).is_ok_and(|source| source == native)) =>
+                    {
+                        state.boot.runtime.push(RuntimeCommand {
+                            line: line + 1, source: path.to_owned(), action: Action::LoadSeggerRtt,
+                        });
+                    }
                     Some("repl" | "cs" | "py") => {
                         return Err(error("unsupported command: include needs an available loader"));
                     }
@@ -5762,16 +5789,30 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     }
     if let [gpio, led] = entries.as_slice()
         && gpio.model.is_empty() && led.model == "Miscellaneous.LED" && led.body.is_empty()
-        && let Some((parent, pin)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
+        && let Some((parent, _)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
         && gpio.name == parent && let [(_, wire)] = gpio.body.as_slice()
         && let Some((output, input)) = wire.split_once("->")
-        && output.trim() == pin.trim() && input.trim() == format!("{}@0", led.name)
+        && input.trim() == format!("{}@0", led.name)
     {
-        let pin = u8::try_from(crate::parse_address(pin.trim())?).map_err(|_| "LED pin exceeds byte width")?;
-        return Ok(Action::XilinxLedOverlay(parent.into(), led.name.clone(), pin));
+        let pin = u8::try_from(crate::parse_address(output.trim())?).map_err(|_| "LED pin exceeds byte width")?;
+        return Ok(Action::ArmGpioLedOverlay(parent.into(), led.name.clone(), pin));
+    }
+    if let [button] = entries.as_slice() && button.model == "Miscellaneous.Button"
+        && let Some((parent, _)) = button.registration.as_deref().and_then(|value| value.split_once(' '))
+        && let [(_, wire)] = button.body.as_slice()
+        && let Some((destination, pin)) = wire.trim().strip_prefix("->").map(str::trim).and_then(|value| value.split_once('@'))
+        && destination == parent
+    {
+        return Ok(Action::RzgButton(parent.into(), button.name.clone(), crate::parse_address(pin)? as usize));
     }
     if let [entry] = entries.as_slice() && entry.model == "DMA.PL330_DMA" && entry.body.is_empty() {
         return Ok(Action::Pl330Overlay(entry.address()?));
+    }
+    if let [entry] = entries.as_slice() && entry.model == "Sensors.ADXL345" {
+        let (controller, address) = crate::platform::cadence_i2c_device_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        )?;
+        return Ok(Action::RzgAdxl345(controller.into(), entry.name.clone(), address));
     }
     if let [entry] = entries.as_slice() && matches!(entry.model.as_str(), "Mocks.EchoI2CDevice" | "Sensors.MAX30208") {
         let (controller, address) = crate::platform::cadence_i2c_device_registration(
@@ -7653,6 +7694,27 @@ fn execute(
             )),
         [target, property @ ("APBClockFrequency" | "RootClockFrequency")] if !matches!(*target, "cpu" | "sysbus.cpu") =>
             Some(Action::EgisSysconProperty(resolve(target)?.into(), (*property).into())),
+        ["machine", "CreateVirtualConsole", name] =>
+            Some(Action::CreateVirtualConsole(monitor_string(resolve(name)?).unwrap_or_else(|| unquote(name).to_owned()))),
+        ["setup_segger_rtt", console, options @ ..] if options.len() <= 5 => {
+            let mut enabled = [true, true, true, false, false];
+            for (option, value) in enabled.iter_mut().zip(options) {
+                *option = match resolve(value)?.to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("expected a SEGGER RTT boolean option".into()),
+                };
+            }
+            Some(Action::SetupSeggerRtt(resolve(console)?.to_owned(), enabled))
+        }
+        [target, "FeedSample", x, y, z, repeat @ ..]
+            if repeat.len() <= 1 && resolve(target)?.trim_start_matches("sysbus.").contains('.') =>
+        {
+            let axis = |value| resolve(value)?.parse::<i16>().map_err(|_| String::from("invalid ADXL345 sample"));
+            let repeat = repeat.first().map(|value| resolve(value)?.parse::<i32>().map_err(|_| String::from("invalid ADXL345 repeat")))
+                .transpose()?.unwrap_or(1);
+            Some(Action::RzgAdxl345Sample(resolve(target)?.into(), [axis(x)?, axis(y)?, axis(z)?], repeat))
+        }
         [target, "FeedSample", sample, channel, repeat @ ..]
             if repeat.len() <= 1 && crate::parse_address(resolve(sample)?).is_ok() =>
         {
@@ -7861,7 +7923,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::XilinxLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
@@ -7880,7 +7942,7 @@ fn execute(
                         | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
-                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..)
+                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
                         | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)
