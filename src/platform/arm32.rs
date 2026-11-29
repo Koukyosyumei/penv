@@ -286,6 +286,24 @@ pub(super) fn construct(
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ZynqMP_RTC" => map_zynq_rtc(entry, &cpu_controllers, &mut machine.bus)?,
+            "Timers.ARM_SP804_Timer" => {
+                let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+                let fields = keys_in(entry, &properties, &["frequency"])?;
+                let frequency = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(1_000_000);
+                let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
+                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                let (base, _) = super::sysbus_range(entry, crate::arm32::sp804::Sp804::SIZE)?;
+                machine.bus.map_sp804(crate::arm32::sp804::Sp804::new(base, u64::from(frequency), routes))?;
+            }
+            "USBDeprecated.EHCIHostController" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_ehci(crate::arm32::ehci::Ehci::new(base, aperture, 0x100, 0x40, 1, routes)?)?;
+            }
+            "Cache.PL310" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                machine.bus.map_constant_mmio(crate::constant_mmio::ConstantMmio::doubleword(base, aperture, 0x410000c0)?)?;
+            }
             "Timers.PL031" => map_pl031(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,

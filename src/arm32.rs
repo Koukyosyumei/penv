@@ -3,6 +3,8 @@ pub(crate) mod pmsa;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
 pub(crate) mod pl031;
+pub(crate) mod ehci;
+pub(crate) mod sp804;
 pub(crate) mod pmu;
 pub(crate) mod max30208;
 pub(crate) mod cadence_ttc;
