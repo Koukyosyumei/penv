@@ -60,8 +60,9 @@ pub(crate) fn assemble_source(
     let (hart, triple, features) = machine.monitor_assembly_target(cpu)?;
     let thumb = triple.starts_with("thumb");
     let arm = thumb || triple.starts_with("arm");
+    let aarch64 = triple.starts_with("aarch64");
     let mut cleaned = String::new();
-    if arm {
+    if arm || aarch64 {
         let mut rest = source;
         while let Some((before, comment)) = rest.split_once("/*") {
             cleaned.push_str(before);
@@ -75,8 +76,8 @@ pub(crate) fn assemble_source(
         })
             .collect::<Vec<_>>().join("\n");
     }
-    let source = if arm { cleaned.as_str() } else { source };
-    let comment = if arm { '@' } else { '#' };
+    let source = if arm || aarch64 { cleaned.as_str() } else { source };
+    let comment = if arm || aarch64 { '@' } else { '#' };
     let instructions: Vec<_> = source
         .lines()
         .map(|line| line.split_once(comment).map_or(line, |(code, _)| code))
@@ -555,6 +556,7 @@ fn inline_encoding(text: &str) -> Result<Option<Vec<u8>>, String> {
     for line in text.lines() {
         let Some((_, encoding)) = line.split_once("# encoding: [")
             .or_else(|| line.split_once("@ encoding: ["))
+            .or_else(|| line.split_once("// encoding: ["))
         else {
             continue;
         };
