@@ -5,18 +5,27 @@ use crate::{bus::Bus, machine::Step};
 mod system;
 pub(crate) mod timer;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Wait {
+    #[default]
+    None,
+    Event,
+    Interrupt,
+}
+
 #[derive(Clone)]
 pub(crate) struct Cpu {
     pub pc: u64,
     x: [u64; 31],
     system: system::System,
     nzcv: u8,
+    wait: Wait,
     pub(crate) timer: Option<timer::Timer>,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Self { pc: 0, x: [0; 31], system: system::System::default(), nzcv: 4, timer: None }
+        Self { pc: 0, x: [0; 31], system: system::System::default(), nzcv: 4, wait: Wait::None, timer: None }
     }
 }
 
@@ -138,16 +147,27 @@ impl Cpu {
                 gic.set_private(local, pin, asserted);
             }
         }
+        let mut interrupt_pending = false;
         if let Some((gic, local)) = bus.arm_gic_for_cpu_mut(slot) {
             gic.set_cpu_security(local, self.system.secure());
             let (irq, fiq) = gic.cpu_inputs(local);
+            interrupt_pending = irq || fiq;
             if let Some(fiq) = [true, false].into_iter().find(|&is_fiq| {
                 (if is_fiq { fiq } else { irq }) && self.system.allow_interrupt(is_fiq)
             }) {
+                self.wait = Wait::None;
                 self.pc = self.system.exception(0, self.pc, self.nzcv, Some(fiq));
                 gic.set_cpu_security(local, self.system.secure());
+                return Ok(Step::AsynchronousException);
+            }
+        }
+        if self.wait != Wait::None {
+            if self.wait == Wait::Event && bus.arm_events & (1 << slot) != 0 {
+                bus.arm_events &= !(1 << slot);
+            } else if !interrupt_pending {
                 return Ok(Step::Trap);
             }
+            self.wait = Wait::None;
         }
         let instruction = self.fetch(bus, slot)?;
         let rd = instruction & 31;
@@ -156,7 +176,12 @@ impl Cpu {
         let wide = instruction >> 31 != 0;
         let mut next = self.pc.wrapping_add(4);
         match instruction {
-            0xd503201f => {} // NOP
+            0xd503_201f | 0xd503_203f => {} // NOP or YIELD
+            0xd503_205f if bus.arm_events & (1 << slot) != 0 => bus.arm_events &= !(1 << slot),
+            0xd503_205f => self.wait = Wait::Event,
+            0xd503_207f => self.wait = Wait::Interrupt,
+            0xd503_209f => bus.arm_events = u64::MAX,
+            0xd503_20bf => bus.arm_events |= 1 << slot,
             word if word & 0xffff_f0ff == 0xd503_305f => {
                 bus.take_reservation64(slot); // CLREX
             }
@@ -305,6 +330,28 @@ impl Cpu {
                 let rhs = shift_register(self.read(rm, false), kind, shift, width);
                 self.add_sub(word, self.read(rn, false), rhs, false, rd);
             }
+            word if word & 0x1fe0_0000 == 0x0b20_0000 => {
+                let amount = (word >> 10) & 7;
+                if amount > 4 {
+                    return Err(self.unsupported(word));
+                }
+                let rhs = extend_register(self.read(rm, false), (word >> 13) & 7) << amount;
+                self.add_sub(word, self.read(rn, true), rhs, true, rd);
+            }
+            word if matches!(word & 0x7fe0_fc00, 0x1ac0_0800 | 0x1ac0_0c00) => {
+                let lhs = reg_width(self.read(rn, false), wide);
+                let rhs = reg_width(self.read(rm, false), wide);
+                let result = if rhs == 0 {
+                    0
+                } else if word & (1 << 10) == 0 {
+                    lhs / rhs
+                } else if wide {
+                    (lhs as i64).wrapping_div(rhs as i64) as u64
+                } else {
+                    u64::from((lhs as i32).wrapping_div(rhs as i32) as u32)
+                };
+                self.write(rd, result, wide, false);
+            }
             word if word & 0x1fe0_0800 == 0x1a80_0000 => {
                 let value = if self.condition((word >> 12) & 15) {
                     self.read(rn, false)
@@ -315,10 +362,50 @@ impl Cpu {
                 };
                 self.write(rd, value, wide, false);
             }
+            word if word & 0x7fe0_f000 == 0x1ac0_2000 => {
+                let width = if wide { 64 } else { 32 };
+                let amount = self.read(rm, false) as u32 & (width - 1);
+                let value = shift_register(self.read(rn, false), (word >> 10) & 3, amount, width);
+                self.write(rd, value, wide, false);
+            }
             word if word & 0x7fff_fc00 == 0x5ac0_1000 => {
                 let number = self.read(rn, false);
                 let zeroes = if wide { number.leading_zeros() } else { (number as u32).leading_zeros() };
                 self.write(rd, u64::from(zeroes), wide, false);
+            }
+            word if word & 0x1fe0_0000 == 0x1b00_0000 => {
+                let accumulator = self.read((word >> 10) & 31, false);
+                let product = self.read(rn, false).wrapping_mul(self.read(rm, false));
+                let result = if word & (1 << 15) != 0 {
+                    accumulator.wrapping_sub(product)
+                } else {
+                    accumulator.wrapping_add(product)
+                };
+                self.write(rd, result, wide, false);
+            }
+            word if matches!(word & 0xffe0_0000, 0x9b20_0000 | 0x9ba0_0000) => {
+                let operands = [rn, rm].map(|register| {
+                    let value = self.read(register, false);
+                    if word & (1 << 23) != 0 { u64::from(value as u32) } else { value as i32 as i64 as u64 }
+                });
+                let accumulator = self.read((word >> 10) & 31, false);
+                let product = operands[0].wrapping_mul(operands[1]);
+                let result = if word & (1 << 15) != 0 {
+                    accumulator.wrapping_sub(product)
+                } else {
+                    accumulator.wrapping_add(product)
+                };
+                self.write(rd, result, true, false);
+            }
+            word if matches!(word & 0xffe0_fc00, 0x9b40_7c00 | 0x9bc0_7c00) => {
+                let lhs = self.read(rn, false);
+                let rhs = self.read(rm, false);
+                let high = if word & (1 << 23) == 0 {
+                    ((i128::from(lhs as i64) * i128::from(rhs as i64)) >> 64) as u64
+                } else {
+                    ((u128::from(lhs) * u128::from(rhs)) >> 64) as u64
+                };
+                self.write(rd, high, true, false);
             }
             word if word & 0x1f80_0000 == 0x1300_0000 => {
                 let width = if wide { 64 } else { 32 };
@@ -618,6 +705,16 @@ fn shift_register(value: u64, kind: u32, shift: u32, width: u32) -> u64 {
         2 => (((value as i32) >> shift) as u32).into(),
         _ if shift == 0 => value,
         _ => (value >> shift) | ((value << (width - shift)) & low_bits(width)),
+    }
+}
+
+fn extend_register(value: u64, operation: u32) -> u64 {
+    let shift = 64 - (8 << (operation & 3));
+    let masked = value << shift;
+    if operation & 4 != 0 {
+        ((masked as i64) >> shift) as u64
+    } else {
+        masked >> shift
     }
 }
 
