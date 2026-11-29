@@ -536,6 +536,7 @@ pub(crate) struct Cpu {
     debug_status: u32,
     jazelle_control: [u32; 2],
     cache_size_selection: u32,
+    performance_monitor_control: u32,
     kernel_counter_control: u32,
     pub(crate) timer: Option<GenericTimer>,
 }
@@ -593,6 +594,7 @@ impl Cpu {
              debug_status: 0,
             jazelle_control: [0; 2],
             cache_size_selection: 0,
+            performance_monitor_control: 0,
             kernel_counter_control: 0,
             timer: None,
         }
@@ -829,6 +831,7 @@ impl Cpu {
             "dfar" => 0x0006_0000,
             "csselr" => 0x0040_0000,
             "cntkctl" => 0x000e_0001,
+            "pmcr" => 0x0009_000c,
             "ctr" => 0x0000_0020,
             "clidr" => 0x0020_0020,
             "revidr" => 0x0000_00c0,
@@ -966,6 +969,7 @@ impl Cpu {
             0x0080_0000 if v8r => (&mut self.vpidr, u32::MAX),
             0x0080_00a0 if v8r => (&mut self.vmpidr, u32::MAX),
             0x0040_0000 if v8r => (&mut self.cache_size_selection, 0xf),
+            0x0009_000c if v8r => (&mut self.performance_monitor_control, u32::MAX),
             0x000e_0001 if v8r => (&mut self.kernel_counter_control, 0x3ff),
             0x0082_0000 if v8r => (&mut self.vsctlr, u32::MAX),
             0x0081_0000 if v8r => (&mut self.hsctlr, u32::MAX),

@@ -60,6 +60,7 @@ impl Architecture {
                 ("PAR", 8, true),
                 ("CNTVCT", 8, false),
                 ("ICC_BPR0", 4, true),
+                ("PMCR", 4, true),
             ],
             _ => &[],
         }
