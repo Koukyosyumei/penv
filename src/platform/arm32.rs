@@ -12,7 +12,7 @@ pub(super) fn matches(entries: &[Entry]) -> bool {
 fn is_cpu(entry: &Entry) -> bool {
     matches!(
         entry.model.as_str(),
-        "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A"
+        "CPU.ARMv7A" | "CPU.ARMv7AExperimental" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A"
     )
 }
 
@@ -144,7 +144,7 @@ pub(super) fn construct(
             .and_then(|(_, value)| crate::repl_syntax::quoted_string(value))
             .ok_or_else(|| entry.error("missing quoted ARMv7 cpuType"))?;
         let profile = match (entry.model.as_str(), model.as_str()) {
-            ("CPU.ARMv7A", "arm926ej-s" | "cortex-a7" | "cortex-a9" | "cortex-a15") => Profile::Application,
+            ("CPU.ARMv7A" | "CPU.ARMv7AExperimental", "arm926ej-s" | "cortex-a7" | "cortex-a9" | "cortex-a15") => Profile::Application,
             ("CPU.ARMv7R", "cortex-r4" | "cortex-r5" | "cortex-r5f" | "cortex-r7" | "cortex-r8") => {
                 Profile::RealTime
             }
@@ -225,7 +225,7 @@ pub(super) fn construct(
         match entry.model.as_str() {
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
 
-            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" | "CPU.CortexM" | "IRQControllers.NVIC" => {}
+            "CPU.ARMv7A" | "CPU.ARMv7AExperimental" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" | "CPU.CortexM" | "IRQControllers.NVIC" => {}
             "CPU.Cluster" | "Sensors.ADXL345" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208"
             | "Sensors.ICP_101xx" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
@@ -739,7 +739,7 @@ pub(super) fn construct(
     if require_ram && !mapped {
         return Err("ARMv7 platform has no mapped RAM".into());
     }
-    if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv7A" | "CPU.ARMv8R" | "CPU.ARMv8A")) {
+    if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv7A" | "CPU.ARMv7AExperimental" | "CPU.ARMv8R" | "CPU.ARMv8A")) {
         machine.set_monitor_cpu_rate(100)?;
     }
     if entries.iter().any(|entry| matches!(entry.model.as_str(),
