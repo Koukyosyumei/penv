@@ -136,6 +136,7 @@ pub struct Machine {
     pub(crate) monitor_cpu_prefixes: Vec<String>,
     pub bus: Bus,
     pub primary: Hart,
+    auto_snapshots: AutoSnapshots,
     pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
     secondary: Vec<Hart>,
     next_hart: usize,
@@ -197,6 +198,17 @@ enum Input {
     LedAssertion { name: String, expected: bool },
     FramebufferCapture(PathBuf),
     FrameWait(Box<ReferenceFrame>),
+}
+
+const MAX_AUTO_SNAPSHOTS: usize = 32;
+const MAX_AUTO_SNAPSHOT_RAM: usize = 64 << 20;
+
+#[derive(Default)]
+struct AutoSnapshots {
+    period_ns: Option<u128>,
+    next_ns: u128,
+    ram_bytes: usize,
+    entries: VecDeque<(ReverseStep, Vec<u8>)>,
 }
 
 pub(crate) struct ReverseStep {
@@ -410,6 +422,7 @@ impl Machine {
     pub fn without_default_ram() -> Self {
         Self {
             bus: Bus::default(),
+            auto_snapshots: AutoSnapshots::default(),
             function_symbols: None,
             primary: Hart {
                 name: None,
@@ -1671,6 +1684,87 @@ impl Machine {
         self.halted = state.halted;
         self.monitor_active = state.monitor_active;
         self.bus.rewind_rv32_step(state.bus);
+        while self.auto_snapshots.entries.back().is_some_and(|(checkpoint, _)| checkpoint.steps > state.steps) {
+            let (_, discarded) = self.auto_snapshots.entries.pop_back().unwrap();
+            self.auto_snapshots.ram_bytes -= discarded.len();
+        }
+        if let Some(period) = self.auto_snapshots.period_ns {
+            self.auto_snapshots.next_ns = self.monitor_elapsed_ns().saturating_add(period);
+        }
+    }
+
+    pub(crate) fn set_auto_snapshot_period(&mut self, period_ns: Option<u128>) -> Result<(), String> {
+        if let Some(period) = period_ns {
+            if period == 0 || !self.supports_rv32_reverse_execution() {
+                return Err("autosave requires a positive period and a supported RV32 machine".into());
+            }
+            self.auto_snapshots.next_ns = self.monitor_elapsed_ns().saturating_add(period);
+        }
+        self.auto_snapshots.period_ns = period_ns;
+        Ok(())
+    }
+
+    pub(crate) fn auto_snapshot_enabled(&self) -> bool {
+        self.auto_snapshots.period_ns.is_some()
+    }
+
+    pub(crate) fn auto_snapshot_count(&self) -> usize {
+        self.auto_snapshots.entries.len()
+    }
+
+    fn cycles_to_auto_snapshot(&self, available: u64) -> u64 {
+        if self.auto_snapshots.period_ns.is_none() {
+            return available;
+        }
+        let remaining_ns = self.auto_snapshots.next_ns.saturating_sub(self.monitor_elapsed_ns());
+        let cycles = remaining_ns.saturating_mul(u128::from(self.bus.monitor_step_hz())).div_ceil(1_000_000_000);
+        u64::try_from(cycles.clamp(1, u128::from(available.max(1)))).unwrap_or(available).min(available)
+    }
+
+    pub(crate) fn record_auto_snapshot(&mut self) -> Result<(), String> {
+        let Some(period) = self.auto_snapshots.period_ns else { return Ok(()) };
+        let now = self.monitor_elapsed_ns();
+        if now < self.auto_snapshots.next_ns {
+            return Ok(());
+        }
+        let (bus, memory) = self.bus.capture_rv32_checkpoint()?;
+        if memory.len() > MAX_AUTO_SNAPSHOT_RAM {
+            return Err("RV32 autosave exceeds the snapshot memory budget".into());
+        }
+        let state = ReverseStep {
+            hart: self.primary.clone(), bus,
+            steps: self.elapsed_steps(), halted: self.halted, monitor_active: self.monitor_active,
+        };
+        while self.auto_snapshots.entries.len() == MAX_AUTO_SNAPSHOTS
+            || self.auto_snapshots.ram_bytes + memory.len() > MAX_AUTO_SNAPSHOT_RAM
+        {
+            let (_, discarded) = self.auto_snapshots.entries.pop_front().unwrap();
+            self.auto_snapshots.ram_bytes -= discarded.len();
+        }
+        self.auto_snapshots.ram_bytes += memory.len();
+        self.auto_snapshots.entries.push_back((state, memory));
+        let periods = (now - self.auto_snapshots.next_ns) / period + 1;
+        self.auto_snapshots.next_ns = self.auto_snapshots.next_ns.saturating_add(periods.saturating_mul(period));
+        Ok(())
+    }
+
+    pub(crate) fn rewind_rv32_checkpoint(&mut self, breakpoints: Option<&std::collections::BTreeSet<u64>>) -> Result<bool, String> {
+        let current_steps = self.elapsed_steps();
+        let previous_instruction = self.primary.csr.retired_instructions().checked_sub(1);
+        let Some(index) = self.auto_snapshots.entries.iter().rposition(|(state, _)| {
+            state.steps < current_steps && if let Some(breakpoints) = breakpoints {
+                breakpoints.contains(&u64::from(state.hart.pc))
+            } else {
+                Some(state.hart.csr.retired_instructions()) == previous_instruction
+            }
+        }) else {
+            return Ok(false);
+        };
+        let (state, memory) = self.auto_snapshots.entries.remove(index).unwrap();
+        self.auto_snapshots.ram_bytes -= memory.len();
+        self.bus.restore_rv32_checkpoint_memory(&memory)?;
+        self.rewind_rv32_step(state);
+        Ok(true)
     }
 
     pub(crate) fn monitor_rv32_registers(&mut self, cpu: &str) -> Result<([u32; 32], u32, u64), String> {
@@ -3033,7 +3127,28 @@ impl Machine {
         if self.primary.monitor_paused {
             return Ok((Stop::Limit, 0));
         }
-        let result = self.run_selected(limit, None, output, matched);
+        let result = if self.auto_snapshots.period_ns.is_some() {
+            let mut remaining = limit;
+            let mut retired = 0;
+            loop {
+                self.record_auto_snapshot()?;
+                if remaining == 0 {
+                    break Ok((Stop::Limit, retired));
+                }
+                let chunk = self.cycles_to_auto_snapshot(remaining);
+                let start = self.elapsed_steps();
+                let (stop, count) = self.run_selected(chunk, None, output, &matched)?;
+                retired += count;
+                let elapsed = self.elapsed_steps() - start;
+                remaining = remaining.saturating_sub(elapsed);
+                self.record_auto_snapshot()?;
+                if stop != Stop::Limit || elapsed != chunk || self.primary.monitor_paused {
+                    break Ok((stop, retired));
+                }
+            }
+        } else {
+            self.run_selected(limit, None, output, matched)
+        };
         if let Some((start, origin)) = self.monitor_wall_clock {
             let elapsed = self.monitor_elapsed_ns().saturating_sub(origin);
             let elapsed = std::time::Duration::from_nanos(elapsed.min(u128::from(u64::MAX)) as u64);

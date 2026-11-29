@@ -10,6 +10,7 @@ pub(crate) struct Server {
     cpus: Vec<usize>,
     logging: bool,
     reverse_enabled: bool,
+    auto_snapshot_enabled: bool,
     client: Option<Client>,
     architecture: Architecture,
 }
@@ -137,7 +138,7 @@ impl Server {
     pub(crate) fn bind(port: u16, architecture: Architecture, cpus: Vec<usize>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false })
+        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false, auto_snapshot_enabled: false })
     }
 
     pub(crate) fn add_cpus(&mut self, port: u16, architecture: Architecture, cpus: Vec<usize>) -> Result<(), String> {
@@ -158,13 +159,22 @@ impl Server {
         if enabled && (self.cpus.as_slice() != [0] || !machine.supports_rv32_reverse_execution()) {
             return Err("reverse execution requires a supported single-core RV32 machine".into());
         }
-        if enabled != self.reverse_enabled {
-            self.reverse_enabled = enabled;
-            if let Some(client) = &mut self.client {
-                client.history = enabled.then(VecDeque::new);
-            }
-        }
+        self.update_reverse_enabled(enabled, self.auto_snapshot_enabled);
         Ok(())
+    }
+
+    pub(crate) fn set_automatic_snapshot_history(&mut self, enabled: bool) {
+        self.update_reverse_enabled(self.reverse_enabled, enabled);
+    }
+
+    fn update_reverse_enabled(&mut self, explicit: bool, automatic: bool) {
+        let was_enabled = self.reverse_enabled || self.auto_snapshot_enabled;
+        let enabled = explicit || automatic;
+        self.reverse_enabled = explicit;
+        self.auto_snapshot_enabled = automatic;
+        if enabled != was_enabled && let Some(client) = &mut self.client {
+            client.history = enabled.then(VecDeque::new);
+        }
     }
 
     pub(crate) fn set_logging(&mut self, port: u16, enabled: bool) -> Result<(), String> {
@@ -191,7 +201,7 @@ impl Server {
             self.client = Some(Client {
                 stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
                 watchpoints: Vec::new(),
-                history: self.reverse_enabled.then(VecDeque::new),
+                history: (self.reverse_enabled || self.auto_snapshot_enabled).then(VecDeque::new),
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
@@ -285,6 +295,10 @@ impl Client {
                         break;
                     }
                 }
+            }
+            if !found {
+                found = machine.rewind_rv32_checkpoint(stop_at_breakpoint.then_some(&self.breakpoints))
+                    .map_err(|_| ())?;
             }
             if !found {
                 crate::monitor_log::record(2, "There are no snapshots taken before this timestamp");
@@ -491,6 +505,7 @@ impl Client {
             }
         }
         self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
+        let result = result.and_then(|stop| machine.record_auto_snapshot().map(|()| stop));
         (result, machine.bus.gdb_watch_hit.take())
     }
 

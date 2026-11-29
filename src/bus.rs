@@ -7299,14 +7299,7 @@ impl Bus {
             return;
         }
         if self.reverse_writes.is_some() && self.reverse_uart_output.is_none() {
-            self.reverse_uart_output = Some(ReverseUartOutput {
-                testers: UartTestersSnapshot {
-                    testers: self.uart_testers.clone(), selected: self.default_uart_tester,
-                    timeout: self.default_uart_timeout, echo: self.default_uart_echo,
-                    next_line: self.default_uart_next_line, pause: self.default_uart_pause,
-                },
-                analyzer_lines: self.uart_logs.clone(),
-            });
+            self.reverse_uart_output = Some(self.capture_reverse_uart_output());
         }
         let timestamp = self.monitor_time_ns(self.uart_clock_step);
         Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs, &mut self.uart_file_backends, port, bytes, console, timestamp);
@@ -7962,18 +7955,55 @@ impl Bus {
             && self.regions.iter().all(|region| region.flash_pages.is_none())
     }
 
+    fn capture_rv32_bus_state(&self) -> ReverseBusState {
+        ReverseBusState {
+            clint: self.clint.clone(), plics: self.plics.clone(), gpios: self.sifive_gpios.clone(),
+            devices: self.rv64_devices.capture_reverse_state(), reservations: self.reservations,
+            clock_step: self.monitor_clock_step, clock_ns: self.monitor_clock_ns,
+            uart_clock: self.uart_clock_step, writes: Vec::new(), uart_output: None,
+        }
+    }
+
+    fn capture_reverse_uart_output(&self) -> ReverseUartOutput {
+        ReverseUartOutput {
+            testers: UartTestersSnapshot {
+                testers: self.uart_testers.clone(),
+                selected: self.default_uart_tester,
+                timeout: self.default_uart_timeout,
+                echo: self.default_uart_echo,
+                next_line: self.default_uart_next_line,
+                pause: self.default_uart_pause,
+            },
+            analyzer_lines: self.uart_logs.clone(),
+        }
+    }
+
+    pub(crate) fn capture_rv32_checkpoint(&self) -> Result<(ReverseBusState, Vec<u8>), String> {
+        if !self.supports_rv32_reverse_execution() {
+            return Err("autosave requires supported RV32 peripherals without external output backends".into());
+        }
+        let mut memory = Vec::new();
+        self.save_sparse_memory(&mut memory).map_err(|error| error.to_string())?;
+        let mut state = self.capture_rv32_bus_state();
+        state.uart_output = Some(self.capture_reverse_uart_output());
+        Ok((state, memory))
+    }
+
+    pub(crate) fn restore_rv32_checkpoint_memory(&mut self, memory: &[u8]) -> Result<(), String> {
+        let contents = self.read_sparse_memory(&mut &*memory).map_err(|error| error.to_string())?;
+        for (region, bytes) in self.regions.iter_mut().zip(contents) {
+            region.bytes = bytes;
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_rv32_reverse_step(&mut self) -> Result<ReverseBusState, String> {
         if !self.supports_rv32_reverse_execution() || self.reverse_writes.is_some() {
             return Err("reverse execution requires supported RV32 peripherals without external output backends".into());
         }
-        let devices = self.rv64_devices.capture_reverse_state();
+        let state = self.capture_rv32_bus_state();
         self.reverse_writes = Some(Vec::new());
-        Ok(ReverseBusState {
-            clint: self.clint.clone(), plics: self.plics.clone(), gpios: self.sifive_gpios.clone(),
-            devices, reservations: self.reservations,
-            clock_step: self.monitor_clock_step, clock_ns: self.monitor_clock_ns,
-            uart_clock: self.uart_clock_step, writes: Vec::new(), uart_output: None,
-        })
+        Ok(state)
     }
 
     pub(crate) fn end_rv32_reverse_step(&mut self, state: &mut ReverseBusState) {

@@ -1134,6 +1134,8 @@ enum Action {
     StartGdbServer(u16, Option<String>),
     GdbLogging(u16, bool),
     GdbReverseExecution(bool),
+    AutoSnapshot(Option<u64>),
+    AutoSnapshotCount(NumberMode),
     Rv32RegisterInventory(String, bool),
     StopGdbServer,
     ReadCpuPc(String),
@@ -1456,7 +1458,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
                     | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..) | Action::PythonAddressHook(..) | Action::WaitForTesterLines(..)
                     | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
-                    | Action::MonitorAssignment(..) | Action::MonitorEcho(..) | Action::MonitorAlias(..) | Action::MonitorMacro(..) | Action::SetMachineCleared(_) | Action::InvokeMonitorMacro(..) | Action::InvokeMonitorScript(..) | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::SaveMemory(..) | Action::ClearMemory | Action::LoadMemory(_)
+                    | Action::MonitorAssignment(..) | Action::MonitorEcho(..) | Action::MonitorAlias(..) | Action::MonitorMacro(..) | Action::SetMachineCleared(_) | Action::InvokeMonitorMacro(..) | Action::InvokeMonitorScript(..) | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::AutoSnapshot(_) | Action::AutoSnapshotCount(_) | Action::SaveMemory(..) | Action::ClearMemory | Action::LoadMemory(_)
             )
         })
 }
@@ -2160,8 +2162,10 @@ fn run_commands<'a>(
                 if let Some(server) = &mut session.gdb_server {
                     server.add_cpus(*port, architecture, cpus)?;
                 } else {
-                    session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture, cpus)
-                        .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
+                    let mut server = crate::gdb_remote::Server::bind(*port, architecture, cpus)
+                        .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?;
+                    server.set_automatic_snapshot_history(machine.auto_snapshot_enabled());
+                    session.gdb_server = Some(server);
                 }
                 Ok(None)
             }
@@ -2169,6 +2173,15 @@ fn run_commands<'a>(
                 session.gdb_server.as_mut().ok_or("no GDB server is running")?
                     .set_reverse_execution(machine, *enabled).map(|()| None)
             }
+            Action::AutoSnapshot(period) => {
+                machine.set_auto_snapshot_period(period.map(|period| u128::from(period) * 10))?;
+                if let Some(server) = &mut session.gdb_server {
+                    server.set_automatic_snapshot_history(period.is_some());
+                }
+                Ok(None)
+            }
+            Action::AutoSnapshotCount(mode) => mode.print(machine.auto_snapshot_count() as u64, 4, &mut output.reply())
+                .map(|()| None),
             Action::Rv32RegisterInventory(cpu, instructions) => {
                 let (registers, pc, retired) = machine.monitor_rv32_registers(cpu)?;
                 if *instructions {
@@ -6095,6 +6108,13 @@ fn execute(
             };
             Some(Action::StartGdbServer(port, target))
         }
+        ["autoSave", enabled, period @ ..] if period.len() <= 1 => {
+            let enabled = parse_tester_bool(resolve(enabled)?)?;
+            let period = period.first().map(|value| resolve(value).and_then(duration_steps))
+                .transpose()?.unwrap_or(CORTEX_M_STEP_HZ / 5);
+            Some(Action::AutoSnapshot(enabled.then_some(period)))
+        }
+        ["emulation", "SnapshotTracker", "Count"] => Some(Action::AutoSnapshotCount(boot.session.number_mode)),
         ["reverseExecMode", enabled] => Some(Action::GdbReverseExecution(parse_tester_bool(resolve(enabled)?)?)),
         [cpu, operation @ ("GetCurrentInstructionsCount" | "GetRegistersValues")] =>
             Some(Action::Rv32RegisterInventory(resolve(cpu)?.trim_start_matches("sysbus.").into(), *operation == "GetCurrentInstructionsCount")),
