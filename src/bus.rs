@@ -509,6 +509,7 @@ pub struct Bus {
     arm_r5_tcm: std::collections::BTreeMap<(usize, usize), u32>,
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
+    cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
     miv_gpios: Vec<crate::miv::Gpio>,
     miv_timers: Vec<crate::miv::Timer>,
@@ -3595,6 +3596,9 @@ impl Bus {
             || self.miv_uart.as_ref().is_some_and(|uart| {
                 overlaps_range(start, end, uart.base, crate::uart::MiVUart::SIZE as u32)
             })
+            || self.cadence_timers.iter().any(|timer| {
+                overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
+            })
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
@@ -4083,6 +4087,12 @@ impl Bus {
         })
     }
 
+    pub(crate) fn map_cadence_ttc(&mut self, timer: crate::arm32::cadence_ttc::CadenceTtc) -> Result<(), String> {
+        self.check_peripheral_range(timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)?;
+        self.cadence_timers.push(timer);
+        Ok(())
+    }
+
     pub(crate) fn map_arm_private_timer(
         &mut self, timer: crate::arm32::private_timer::PrivateTimer,
     ) -> Result<(), String> {
@@ -4099,6 +4109,7 @@ impl Bus {
 
     pub(crate) fn has_active_arm_private_timer(&self) -> bool {
         self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
+            || self.cadence_timers.iter().any(crate::arm32::cadence_ttc::CadenceTtc::active)
     }
 
     pub(crate) fn assign_uart_gic(&mut self, base: u32, cpu: usize) {
@@ -4106,12 +4117,13 @@ impl Bus {
     }
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
-        if self.arm_private_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty() {
+        if self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty() {
             return;
         }
-        let now = if self.arm_private_timers.is_empty() { 0 } else {
-            self.monitor_time_ns(self.uart_clock_step)
-        };
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for timer in &mut self.cadence_timers {
+            timer.advance(now);
+        }
         let controllers = self.arm_gic.iter_mut().map(|gic| (gic, &self.arm_gic_slots))
             .chain(self.arm_extra_gics.iter_mut().map(|(gic, _, slots)| (gic, &*slots)));
         for (index, (gic, slots)) in controllers.enumerate() {
@@ -4119,6 +4131,13 @@ impl Bus {
                 if let Some(local) = slots.iter().position(|&slot| slot == timer.slot) {
                     timer.advance(now);
                     gic.set_private(local, timer.interrupt, timer.irq());
+                }
+            }
+            for timer in &self.cadence_timers {
+                for &(channel, cpu, input) in &timer.routes {
+                    if slots.contains(&cpu) {
+                        gic.set_shared(input, timer.irq(channel));
+                    }
                 }
             }
             let owns_uart = |base| self.arm_uart_gic_cpu.get(&base)
@@ -4645,6 +4664,11 @@ impl Bus {
             }
             timer.set_frequency(frequency);
             return Ok(());
+        }
+
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        if let Some(timer) = self.cadence_timers.iter_mut().find(|timer| timer.name == name) {
+            return timer.set_frequency(now, u64::from(frequency));
         }
 
         self.validate_nvic_name(target)?;
@@ -7623,7 +7647,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8783,6 +8807,15 @@ impl Bus {
         {
             return Ok(uart.read(address) & (u32::MAX >> (32 - N * 8)));
         }
+        if N == 4 && !self.cadence_timers.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some((timer, offset)) = self.cadence_timers.iter_mut()
+                .find_map(|timer| timer.offset(address).map(|offset| (timer, offset)))
+            {
+                timer.advance(now);
+                return Ok(timer.read(offset));
+            }
+        }
         if N == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
             let slot = self.guest_access.map_or(0, |(slot, _)| slot);
             let now = self.monitor_time_ns(self.uart_clock_step);
@@ -9804,6 +9837,16 @@ impl Bus {
                 self.observe_uart_output(TesterPort::MiV, &[byte], console);
             }
             return Ok(());
+        }
+        if width == 4 && !self.cadence_timers.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some((timer, offset)) = self.cadence_timers.iter_mut()
+                .find_map(|timer| timer.offset(address).map(|offset| (timer, offset)))
+            {
+                timer.advance(now);
+                timer.write(offset, value);
+                return Ok(());
+            }
         }
         if width == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
             let slot = self.guest_access.map_or(0, |(slot, _)| slot);

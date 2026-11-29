@@ -190,6 +190,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
@@ -270,6 +271,52 @@ fn map_cadence_uart(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate
     bus.map_cadence_uart(crate::cadence_uart::MappedCadenceUart {
         name: entry.name.clone(), base: entry.address()?, gic_inputs: interrupts, registers,
     }).map_err(|error| entry.error(&error))
+}
+
+fn map_cadence_ttc(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut frequency = 33_330_000;
+    let mut routes = Vec::new();
+    for (_, line) in &entry.body {
+        if let Some((source, destinations)) = line.split_once("->") {
+            let source = ttc_range(source, 3).map_err(|error| entry.error(error))?;
+            for destination in destinations.split('|') {
+                let (name, pins) = destination.trim().split_once('@')
+                    .ok_or_else(|| entry.error("expected Cadence TTC GIC destination"))?;
+                let cpu = controllers.iter().position(|&controller| controller == Some(name.trim()))
+                    .ok_or_else(|| entry.error("unknown Cadence TTC interrupt controller"))?;
+                let pins = ttc_range(pins, 988).map_err(|error| entry.error(error))?;
+                if source.len() != pins.len() {
+                    return Err(entry.error("Cadence TTC interrupt ranges differ in length"));
+                }
+                routes.extend(source.clone().zip(pins).map(|(channel, pin)| (channel, cpu, pin)));
+            }
+        } else if let Some(value) = line.strip_prefix("frequency:") {
+            frequency = crate::parse_address64(value.trim()).map_err(|error| entry.error(&error))?;
+        } else {
+            return Err(entry.error("unsupported Cadence TTC property"));
+        }
+    }
+    if frequency == 0 {
+        return Err(entry.error("Cadence TTC clock frequency must be positive"));
+    }
+    bus.map_cadence_ttc(crate::arm32::cadence_ttc::CadenceTtc::new(
+        entry.name.clone(), entry.address()?, frequency, routes,
+    )).map_err(|error| entry.error(&error))
+}
+
+fn ttc_range(text: &str, limit: usize) -> Result<std::ops::Range<usize>, &'static str> {
+    let text = text.trim();
+    let (first, last) = if let Some(range) = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
+        range.split_once('-').ok_or("invalid Cadence TTC interrupt range")?
+    } else {
+        (text, text)
+    };
+    let first: usize = first.trim().parse().map_err(|_| "invalid Cadence TTC interrupt range")?;
+    let last: usize = last.trim().parse().map_err(|_| "invalid Cadence TTC interrupt range")?;
+    if first > last || last >= limit {
+        return Err("Cadence TTC interrupt range is out of bounds");
+    }
+    Ok(first..last + 1)
 }
 
 fn map_private_timer(
