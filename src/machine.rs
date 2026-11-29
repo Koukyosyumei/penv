@@ -1404,6 +1404,23 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn monitor_step_debug_native_cpu(
+        &mut self, name: &str, steps: u64, single_step: bool, output: &mut impl Write,
+    ) -> Result<(Stop, u64), String> {
+        let hart = self.named_hart(name)?;
+        let slot = hart.slot;
+        if let Some(cpu) = &mut hart.arm32 {
+            cpu.debugger_attached = true;
+            cpu.debugger_single_step = single_step;
+        }
+        let result = self.monitor_step_native_cpu(name, steps, output);
+        if let Some(cpu) = &mut self.hart_mut(slot).arm32 {
+            cpu.debugger_attached = false;
+            cpu.debugger_single_step = false;
+        }
+        result
+    }
+
     pub(crate) fn monitor_step_native_cpu(&mut self, name: &str, steps: u64, output: &mut impl Write)
         -> Result<(Stop, u64), String>
     {
@@ -1570,17 +1587,18 @@ impl Machine {
     }
 
     pub fn set_named_vector_table(&mut self, name: &str, address: u32) -> Result<(), String> {
-        let thumb = self
-            .named_hart(name)?
-            .thumb
-            .as_mut()
-            .ok_or("VectorTableOffset requires a Cortex-M CPU")?;
         if address & 0x7f != 0 {
             return Err("VectorTableOffset requires a 128-byte-aligned address".into());
         }
-        thumb.set_vector_base(address);
+        let hart = self.cortex_m_monitor_cpu(name)?;
+        hart.thumb.as_mut().unwrap().set_vector_base(address);
+        let slot = hart.slot;
+        let previous = self.bus.select_scoped_nvic(slot);
         if let Some(nvic) = self.bus.nvic.as_mut() {
             nvic.set_vector_base(address);
+        }
+        if let Some(previous) = previous {
+            self.bus.select_scoped_nvic(previous);
         }
         Ok(())
     }
@@ -1625,17 +1643,11 @@ impl Machine {
         entry: u32,
         output: &mut impl Write,
     ) -> Result<(), String> {
-        if self.primary.name.as_deref() != Some(name) {
-            return Err(format!("unknown CPU {name:?}"));
-        }
-        let thumb = self
-            .primary
-            .thumb
-            .as_mut()
-            .ok_or("expected a Cortex-M CPU")?;
-        self.primary.pc = thumb.patch_monitor_pc(entry, name, output)?;
-        self.primary.pc_written = true;
-        self.primary.reset_pc_written |= self.primary.reset_held;
+        let hart = self.cortex_m_monitor_cpu(name)?;
+        let thumb = hart.thumb.as_mut().ok_or("expected a Cortex-M CPU")?;
+        hart.pc = thumb.patch_monitor_pc(entry, name, output)?;
+        hart.pc_written = true;
+        hart.reset_pc_written |= hart.reset_held;
         Ok(())
     }
 
@@ -1871,10 +1883,28 @@ impl Machine {
         Ok(hart.csr.retired_instructions())
     }
 
-    pub(crate) fn monitor_arm64_block_size(&mut self, name: &str, size: u32) -> Result<bool, String> {
-        let Some(cpu) = &mut self.named_hart(name)?.arm64 else { return Ok(false) };
-        cpu.max_block_size = size;
+    pub(crate) fn monitor_arm_block_size(&mut self, name: &str, size: u32) -> Result<bool, String> {
+        let hart = self.named_hart(name)?;
+        if let Some(cpu) = &mut hart.arm64 {
+            cpu.max_block_size = size;
+        } else if let Some(cpu) = &mut hart.arm32 {
+            cpu.max_block_size = size;
+        } else {
+            return Ok(false);
+        }
         Ok(true)
+    }
+
+    pub(crate) fn monitor_arm_debug_mode(&mut self, name: &str, enabled: bool) -> Result<(), String> {
+        let cpu = self.named_hart(name)?.arm32.as_mut()
+            .ok_or_else(|| format!("CPU {name:?} does not support ShouldEnterDebugMode"))?;
+        cpu.should_enter_debug_mode = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn monitor_arm_block_hook_slot(&mut self, name: &str) -> Result<Option<usize>, String> {
+        let hart = self.named_hart(name)?;
+        Ok((hart.arm64.is_some() || hart.arm32.is_some()).then_some(hart.slot))
     }
 
     pub(crate) fn monitor_arm64_hook_slot(&mut self, name: &str) -> Result<Option<usize>, String> {
@@ -2091,10 +2121,24 @@ impl Machine {
         self.rv64_hart_by_name(context.rsplit('.').next().unwrap_or(context))
     }
 
-    pub(crate) fn validate_monitor_bus_context(&self, name: &str) -> Result<(), String> {
-        let name = name.strip_prefix("sysbus.").unwrap_or(name);
-        if self.cpu_less || self.hart_count() != 1 || self.primary.name.as_deref() != Some(name) {
-            return Err(format!("unsupported system-bus CPU context {name:?}"));
+    pub(crate) fn validate_monitor_bus_context(&mut self, name: &str) -> Result<usize, String> {
+        let single = self.hart_count() == 1;
+        let hart = self.named_hart(name)?;
+        if hart.thumb.is_some() || single {
+            Ok(hart.slot)
+        } else {
+            Err(format!("unsupported system-bus CPU context {name:?}"))
+        }
+    }
+
+    pub(crate) fn initialize_scoped_cortex_reset(&mut self, name: &str) -> Result<(), String> {
+        let slot = self.cortex_m_monitor_cpu(name)?.slot;
+        let hart = if slot == 0 { &mut self.primary } else { &mut self.secondary[slot - 1] };
+        if !hart.pc_written {
+            let halted = hart.monitor_halted;
+            hart.reset_cortex_m(&mut self.bus)?;
+            hart.monitor_halted = halted;
+            hart.pc_written = true;
         }
         Ok(())
     }
@@ -3223,13 +3267,20 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn monitor_step_debug_cortex_m(&mut self, count: u64, output: &mut impl Write) -> Result<(Stop, u64), String> {
-        self.prepare_monitor_cortex_run()?;
-        let was_paused = std::mem::replace(&mut self.primary.monitor_paused, false);
+    pub(crate) fn monitor_step_debug_cortex_m(&mut self, slot: usize, count: u64, output: &mut impl Write) -> Result<(Stop, u64), String> {
+        if slot == 0 {
+            self.prepare_monitor_cortex_run()?;
+        } else if self.elapsed_steps() == 0 && !self.hart_mut(slot).pc_written {
+            let hart = &mut self.secondary[slot - 1];
+            let halted = hart.monitor_halted;
+            hart.reset_cortex_m(&mut self.bus)?;
+            hart.monitor_halted = halted;
+        }
+        let was_paused = std::mem::replace(&mut self.hart_mut(slot).monitor_paused, false);
         self.resume_cpu();
-        let result = self.run_selected(count, Some(0), output, |_, _| false);
+        let result = self.run_selected(count, Some(slot), output, |_, _| false);
         self.pause_cpu();
-        self.primary.monitor_paused = was_paused;
+        self.hart_mut(slot).monitor_paused = was_paused;
         result
     }
 
@@ -3961,6 +4012,15 @@ impl Hart {
     }
 
     pub(crate) fn reset_cortex_m(&mut self, bus: &mut Bus) -> Result<(), String> {
+        let previous = bus.select_scoped_nvic(self.slot);
+        let result = self.reset_cortex_m_inner(bus);
+        if let Some(previous) = previous {
+            bus.select_scoped_nvic(previous);
+        }
+        result
+    }
+
+    fn reset_cortex_m_inner(&mut self, bus: &mut Bus) -> Result<(), String> {
         let thumb = self.thumb.as_mut().ok_or("Reset requires Cortex-M")?;
         self.monitor_halted = false;
         self.reset_held = self.cpu_wait_asserted;
@@ -4526,6 +4586,18 @@ impl Hart {
         elapsed_steps: u64,
         halted: bool,
         output: &mut impl Write,
+        symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
+    ) -> Result<Step, String> {
+        let previous = self.thumb.is_some().then(|| bus.select_scoped_nvic(self.slot)).flatten();
+        let result = self.execute_step_inner(bus, elapsed_steps, halted, output, symbols);
+        if let Some(previous) = previous {
+            bus.select_scoped_nvic(previous);
+        }
+        result
+    }
+
+    fn execute_step_inner(
+        &mut self, bus: &mut Bus, elapsed_steps: u64, halted: bool, output: &mut impl Write,
         symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, String> {
         if let Some(cpu) = &mut self.rv64 {

@@ -49,7 +49,8 @@ impl Cpu {
                 write_words(output, &[channel.compare, u64::from(channel.control)])?;
             }
         }
-        write_words(output, &[self.executed_instructions])?;
+        write_words(output, &[self.executed_instructions, u64::from(self.max_block_size),
+            u64::from(self.should_enter_debug_mode)])?;
         Ok(())
     }
 
@@ -140,6 +141,11 @@ impl Cpu {
             }
         }
         [self.executed_instructions] = if version >= 17 { read_words(input)? } else { [0] };
+        if version >= 18 {
+            [self.max_block_size] = read_u32s(input)?;
+            let [debug_mode] = read_words(input)?;
+            self.should_enter_debug_mode = read_bool(debug_mode)?;
+        }
         Ok(())
     }
 }

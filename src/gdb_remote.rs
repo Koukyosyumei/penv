@@ -444,13 +444,25 @@ impl Client {
                 return Ok(Some("1".into()));
             }
         }
-        if let Some(encoded) = body.strip_prefix("qRcmd,")
-            && hex_bytes(encoded.as_bytes())? == b"start"
-        {
-            if self.architecture(self.selected).is_cortex_m() {
-                machine.prepare_monitor_cortex_run().map_err(|_| ())?;
+        if let Some(encoded) = body.strip_prefix("qRcmd,") {
+            let command = String::from_utf8(hex_bytes(encoded.as_bytes())?).map_err(|_| ())?;
+            if command.trim() == "start" {
+                if self.architecture(self.selected).is_cortex_m() {
+                    machine.prepare_monitor_cortex_run().map_err(|_| ())?;
+                }
+                return Ok(Some("OK".into()));
             }
-            return Ok(Some("OK".into()));
+            if let Some(value) = command.trim().strip_prefix("echo ") {
+                let message = crate::monitor::monitor_echo(
+                    value.trim(), &Default::default(), std::path::Path::new("."),
+                ).map_err(|_| ())?;
+                let mut reply = String::with_capacity((message.len() + 1) * 2);
+                for byte in message.bytes().chain([b'\n']) {
+                    write!(reply, "{byte:02x}").unwrap();
+                }
+                return Ok(Some(reply));
+            }
+            return Ok(Some(String::new()));
         }
         if matches!(body, "bs" | "bc") && self.multiprocess.is_none() && self.architecture == Architecture::Rv32 {
             let stop_at_breakpoint = body == "bc";
@@ -505,7 +517,7 @@ impl Client {
             }
             if let Some(&first) = steps.first() {
                 for slot in steps {
-                    let (result, hit) = self.run_cpu(machine, slot, 1);
+                    let (result, hit) = self.run_cpu(machine, slot, 1, true);
                     result.map_err(|_| ())?;
                     if let Some(hit) = hit {
                         return Ok(Some(self.watch_reply(slot, hit)));
@@ -545,7 +557,7 @@ impl Client {
             if !address.is_empty() {
                 machine.monitor_named_register(&cpu, "pc", Some(hex_address(address)?)).map_err(|_| ())?;
             }
-            let (result, hit) = self.run_cpu(machine, slot, 1);
+            let (result, hit) = self.run_cpu(machine, slot, 1, true);
             result.map_err(|_| ())?;
             return Ok(Some(match hit {
                 Some(hit) => self.watch_reply(slot, hit),
@@ -655,7 +667,7 @@ impl Client {
         }
         if let Some(&first) = steps.first() {
             for slot in steps {
-                let (result, hit) = self.run_cpu(machine, slot, 1);
+                let (result, hit) = self.run_cpu(machine, slot, 1, true);
                 result.map_err(|_| ())?;
                 if let Some(hit) = hit {
                     return Ok(Some(self.watch_reply(slot, hit)));
@@ -714,7 +726,7 @@ impl Client {
                     return Some(self.stop_reply(slot, harts));
                 }
                 let elapsed = machine.elapsed_steps();
-                let (result, hit) = self.run_cpu(machine, slot, batch);
+                let (result, hit) = self.run_cpu(machine, slot, batch, false);
                 if let Some(hit) = hit {
                     return Some(self.watch_reply(slot, hit));
                 }
@@ -742,7 +754,7 @@ impl Client {
     }
 
     fn run_cpu(
-        &mut self, machine: &mut Machine, slot: usize, steps: u64,
+        &mut self, machine: &mut Machine, slot: usize, steps: u64, single_step: bool,
     ) -> (Result<(crate::machine::Stop, u64), String>, Option<(u64, u8)>) {
         let Some(cpu) = machine.gdb_cpu_name(self.cpus[slot]).map(str::to_owned) else {
             return (Err(format!("invalid GDB CPU slot {slot}")), None);
@@ -768,9 +780,9 @@ impl Client {
         };
         machine.bus.gdb_watchpoints = std::mem::take(points);
         let result = if architecture.is_cortex_m() {
-            machine.monitor_step_debug_cortex_m(steps, &mut io::sink())
+            machine.monitor_step_debug_cortex_m(self.cpus[slot], steps, &mut io::sink())
         } else {
-            machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink())
+            machine.monitor_step_debug_native_cpu(&cpu, steps, single_step, &mut io::sink())
         };
         if let (Some(history), Some(mut state)) = (&mut self.history, reverse_step.take()) {
             machine.end_rv32_reverse_step(&mut state);

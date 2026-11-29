@@ -321,9 +321,12 @@ impl Cpu {
         output: &mut impl Write,
     ) -> Result<Step, String> {
         let was_waiting = self.sleeping();
-        let hooked = bus.has_arm64_hooks(slot);
+        let hooked = bus.has_arm_hooks(slot);
         if hooked && self.block_instructions == 0 && !was_waiting {
-            bus.execute_arm64_hook(slot, 0, self.pc, self.executed_instructions)?;
+            bus.execute_arm_hook(slot, 0, self.pc, self.executed_instructions)?;
+            if std::mem::take(&mut bus.arm_hook_pause_requested) {
+                return Ok(Step::Stop(crate::machine::Stop::Paused));
+            }
         }
         let result = self.step_guest(bus, slot, output, hooked);
         if let Some(fault) = self.memory_fault.take() {
@@ -338,14 +341,17 @@ impl Cpu {
                 self.block_instructions += 1;
                 if self.ends_block || self.block_instructions >= self.max_block_size {
                     self.block_instructions = 0;
-                    bus.execute_arm64_hook(slot, 1, self.pc, self.executed_instructions)?;
+                    bus.execute_arm_hook(slot, 1, self.pc, self.executed_instructions)?;
                 }
                 if was_waiting != self.sleeping() {
-                    bus.execute_arm64_hook(slot, 2, self.pc, self.executed_instructions)?;
+                    bus.execute_arm_hook(slot, 2, self.pc, self.executed_instructions)?;
                 }
             }
         } else if hooked {
             self.block_instructions = 0;
+        }
+        if std::mem::take(&mut bus.arm_hook_pause_requested) {
+            return Ok(Step::RetiredAndPaused);
         }
         result
     }
@@ -416,12 +422,14 @@ impl Cpu {
         let mut next = self.pc.wrapping_add(4);
         match instruction {
             0xd503_201f | 0xd503_203f => {} // NOP or YIELD
-            0xd503_241f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {} // BTI on unguarded pages
             0xd503_205f if bus.arm_events & (1 << slot) != 0 => bus.arm_events &= !(1 << slot),
             0xd503_205f => self.wait = Wait::Event,
             0xd503_207f => self.wait = Wait::Interrupt,
             0xd503_209f => bus.arm_events = u64::MAX,
             0xd503_20bf => bus.arm_events |= 1 << slot,
+            // Hints for unavailable optional features, including pointer
+            // authentication and branch target identification, are NOPs.
+            word if word & 0xffff_f01f == 0xd503_201f => {}
             word if word & 0xffff_f0ff == 0xd503_305f => {
                 bus.take_reservation64(slot); // CLREX
             }

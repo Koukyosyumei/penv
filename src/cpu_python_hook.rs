@@ -150,6 +150,8 @@ class CPU(Credential):
         return scope.get('executed', 0)
     def DisassembleBlock(self, address, length):
         return bytes.fromhex(rpc(f'disassemble {int(address)} {int(length)}')).decode()
+    def Pause(self):
+        rpc('pause-arm-hook')
     def RemoveHooksAt(self, address):
         rpc(f'remove-hooks {int(address)}')
     def GetItState(self):
@@ -198,7 +200,7 @@ for line in sys.stdin:
         if request.IsWrite:
             request.Value = int(fields[3])
         scope['request'] = request
-    elif fields[0] == 'arm64-hook':
+    elif fields[0] == 'arm-hook':
         scope.update(pc=int(fields[1]), executed=int(fields[2]))
     elif fields[0] == 'thumb-block':
         scope.update(pc=int(fields[1]), itstate=int(fields[2]))
@@ -405,8 +407,8 @@ impl Hook {
         Ok(if raised { Err(output) } else { Ok(output) })
     }
 
-    pub(crate) fn execute_arm64_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
-        self.invoke(bus, format_args!("arm64-hook {pc} {count}")).map(|_| ())
+    pub(crate) fn execute_arm_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
+        self.invoke(bus, format_args!("arm-hook {pc} {count}")).map(|_| ())
     }
 
     pub(crate) fn execute_thumb_block(&mut self, bus: &mut Bus, pc: u32, it: u8) -> Result<(), String> {
@@ -440,6 +442,10 @@ impl Hook {
                 "monitor-value-exception" => {
                     self.monitor_output = decode(argument)?;
                     return Ok(Some(1));
+                }
+                "pause-arm-hook" => {
+                    bus.arm_hook_pause_requested = true;
+                    Ok(String::new())
                 }
                 "elapsed-virtual-time" => Ok(crate::monitor::monitor_timestamp(
                     bus.monitor_time_ns(bus.uart_clock_step),

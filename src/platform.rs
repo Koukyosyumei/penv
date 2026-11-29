@@ -607,7 +607,7 @@ fn load_platform(
     if scoped_nvic::matches(&entries) && (!require_ram || entries.iter().any(|entry| {
         matches!(entry.model.as_str(), "Memory.MappedMemory" | "Memory.ArrayMemory")
     })) {
-        return scoped_nvic::construct(&entries);
+        return scoped_nvic::construct(&entries, root.unwrap_or(Path::new(".")), assets);
     }
     apply_repl_overrides(&mut entries)?;
     if arm32::matches(&entries) {

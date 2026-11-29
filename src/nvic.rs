@@ -690,6 +690,11 @@ impl Nvic {
         self.set_external_lines(48);
     }
 
+    pub(crate) fn set_external_line(&mut self, line: u8, high: bool) {
+        let active = self.active.clone();
+        self.set_line(line, high, &active);
+    }
+
     pub fn set_line(&mut self, line: u8, high: bool, active: &ActiveExceptions) {
         if high && usize::from(line) < self.external_lines && !active.contains(16 + line) {
             self.pend(usize::from(line / 32), 1 << (line % 32));

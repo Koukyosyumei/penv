@@ -3,6 +3,19 @@ use super::mmu::{Access, Fault, Stage1, Stage2};
 pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
     ("MPIDR_EL1", 0xd538_00a0),
+    ("MDSCR_EL1", 0xd530_0240),
+    ("OSLSR_EL1", 0xd530_1180),
+    ("ACTLR_EL2", 0xd53c_1020),
+    ("ACTLR_EL3", 0xd53e_1020),
+    ("AMAIR_EL2", 0xd53c_a300),
+    ("RMR_EL3", 0xd53e_c040),
+    ("ID_AA64ISAR0_EL1", 0xd538_0600),
+    ("ID_AA64ISAR1_EL1", 0xd538_0620),
+    ("ID_AA64ISAR2_EL1", 0xd538_0640),
+    ("ID_AA64AFR0_EL1", 0xd538_0580),
+    ("ID_AA64AFR1_EL1", 0xd538_05a0),
+    ("DBGAUTHSTATUS_EL1", 0xd530_7ec0),
+    ("AIDR_EL1", 0xd539_00e0),
     ("VPIDR_EL2", 0xd53c_0000),
     ("VMPIDR_EL2", 0xd53c_00a0),
     ("ID_AA64PFR0_EL1", 0xd538_0400),
@@ -33,6 +46,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("SPSR_IRQ", 0xd53c_4300),
     ("SPSR_UND", 0xd53c_4340),
     ("ID_AA64DFR0_EL1", 0xd538_0500),
+    ("ID_AA64DFR1_EL1", 0xd538_0520),
     ("ID_AA64MMFR2_EL1", 0xd538_0740),
     ("ID_AA64PFR1_EL1", 0xd538_0420),
     ("REVIDR_EL1", 0xd538_00c0),
@@ -97,6 +111,7 @@ pub(super) struct System {
     midr: u64,
     mpidr: u64,
     virtual_ids: [u64; 2],
+    kernel_registers: [u64; 6],
     el2: bool,
     el3: bool,
     pstate: u32,
@@ -128,6 +143,7 @@ impl Default for System {
             midr: 0x410f_d034,
             mpidr: 0x8000_0000,
             virtual_ids: [0x410f_d034, 0x8000_0000],
+            kernel_registers: [0; 6],
             el2: true,
             el3: true,
             pstate: 0x3cd,
@@ -201,7 +217,8 @@ impl System {
         write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])?;
         write_words(output, &self.cortex_a53_control)?;
         write_words(output, &self.auxiliary_registers)?;
-        write_words(output, &self.virtual_ids)
+        write_words(output, &self.virtual_ids)?;
+        write_words(output, &self.kernel_registers)
     }
 
     pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
@@ -260,6 +277,7 @@ impl System {
         self.cortex_a53_control = if version >= 5 { read_words(input)? } else { [0; 8] };
         self.auxiliary_registers = if version >= 5 { read_words(input)? } else { [0; 16] };
         self.virtual_ids = if version >= 6 { read_words(input)? } else { [self.midr, self.mpidr] };
+        self.kernel_registers = if version >= 7 { read_words(input)? } else { [0; 6] };
         Ok(())
     }
 
@@ -516,6 +534,23 @@ impl System {
         let cortex_a53 = self.part_number() == 0xd03;
         let virtualize_id = self.el2 && self.level() <= 1 && !self.secure();
         let (register, mask) = match key {
+            0xd530_0240 => (&mut self.kernel_registers[0], u64::from(u32::MAX)),
+            0xd530_1180 => (&mut self.kernel_registers[1], 0x0f),
+            0xd53c_1020 => (&mut self.kernel_registers[2], u64::MAX),
+            0xd53e_1020 => (&mut self.kernel_registers[3], u64::MAX),
+            0xd53c_a300 => (&mut self.kernel_registers[4], u64::MAX),
+            0xd53e_c040 => (&mut self.kernel_registers[5], 3),
+            0xd538_0600 => return Some(read_only(0x0001_0000, value)),
+            0xd538_0620 => return Some(read_only(0, value)),
+            0xd538_0640 => return Some(read_only(0, value)),
+            0xd538_0580 => return Some(read_only(0, value)),
+            0xd538_05a0 => return Some(read_only(0, value)),
+            0xd530_7ec0 => return Some(read_only(0, value)),
+            0xd539_00e0 => return Some(read_only(0, value)),
+            0xd530_1080 if let Some(value) = value => {
+                self.kernel_registers[1] = (self.kernel_registers[1] & !2) | ((value & 1) << 1);
+                return Some(Ok(None));
+            }
             0xd53c_0000 => (&mut self.virtual_ids[0], u64::from(u32::MAX)),
             0xd53c_00a0 => (&mut self.virtual_ids[1], 0x0000_00ff_ffff_ffff),
             0xd53c_d040 => (&mut self.auxiliary_registers[0], u64::MAX),
@@ -535,6 +570,7 @@ impl System {
             0xd53c_4300 => (&mut self.auxiliary_registers[14], u32::MAX.into()),
             0xd53c_4340 => (&mut self.auxiliary_registers[15], u32::MAX.into()),
             0xd538_0500 => return Some(read_only(6, value)),
+            0xd538_0520 => return Some(read_only(0, value)),
             0xd538_0740 => return Some(read_only(0, value)),
             0xd538_0420 => return Some(read_only(0, value)),
             0xd538_00c0 => return Some(read_only(0, value)),

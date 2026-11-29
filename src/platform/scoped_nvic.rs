@@ -13,14 +13,55 @@ pub(super) fn matches(entries: &[Entry]) -> bool {
         && entries.iter().any(|entry| {
             entry.model == "IRQControllers.NVIC"
                 && entry.registration.as_deref().is_some_and(|registration| {
-                    registration.starts_with("sysbus new Bus.BusPointRegistration")
+                    registration.contains("sysbus new Bus.BusPointRegistration")
                 })
         })
 }
 
+fn registrations(entry: &Entry) -> Result<Vec<&str>, String> {
+    if let Some(items) = entry.registration_list() {
+        return Ok(items);
+    }
+    entry
+        .registration
+        .as_deref()
+        .map(|item| vec![item])
+        .ok_or_else(|| entry.error("missing bus registration"))
+}
+
+fn bus_point<'a>(entry: &Entry, registration: &'a str) -> Result<(u64, Option<&'a str>), String> {
+    if let Some(body) = registration
+        .strip_prefix("sysbus new Bus.BusPointRegistration")
+        .and_then(|fields| fields.trim().strip_prefix('{'))
+        .and_then(|fields| fields.strip_suffix('}'))
+    {
+        let mut address = None;
+        let mut cpu = None;
+        for (key, value) in object_fields(body).map_err(|error| entry.error(error))? {
+            match key {
+                "address" if address.is_none() => address = Some(crate::parse_address64(value)?),
+                "cpu" if cpu.is_none() => cpu = Some(value),
+                _ => return Err(entry.error("invalid or duplicate CPU-scoped bus point property")),
+            }
+        }
+        return Ok((
+            address.ok_or_else(|| entry.error("missing bus point address"))?,
+            cpu,
+        ));
+    }
+    let address = registration
+        .strip_prefix("sysbus ")
+        .ok_or_else(|| entry.error("expected sysbus address"))?;
+    Ok((crate::parse_address64(address.trim())?, None))
+}
+
 /// Construct the CPU and NVIC registration graph for a platform whose
 /// controllers all use CPU-scoped bus points.
-pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
+pub(super) fn construct(
+    entries: &[Entry],
+    root: &std::path::Path,
+    assets: Option<&std::path::Path>,
+) -> Result<Machine, String> {
     let mut names = HashSet::new();
     for entry in entries {
         if !names.insert(entry.name.as_str()) {
@@ -36,24 +77,36 @@ pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
     for entry in entries {
         match entry.model.as_str() {
             "IRQControllers.NVIC" => {
-                let body: Vec<_> = entry.body.iter().filter(|(_, text)| !text.contains("->")).cloned().collect();
-                let properties = super::keys_in(entry, &body, &["priorityMask", "systickFrequency"])?;
+                let body: Vec<_> = entry
+                    .body
+                    .iter()
+                    .filter(|(_, text)| !text.contains("->"))
+                    .cloned()
+                    .collect();
+                let properties =
+                    super::keys_in(entry, &body, &["priorityMask", "systickFrequency"])?;
                 let mut priority = 0xff;
+                let mut frequency = None;
                 for (key, value) in properties {
                     let value = number(value).map_err(|error| entry.error(&error))?;
                     match key {
-                        "priorityMask" => priority = u8::try_from(value).map_err(|_| entry.error("invalid NVIC priority mask"))?,
-                        "systickFrequency" if value != 0 => {}
+                        "priorityMask" => {
+                            priority = u8::try_from(value)
+                                .map_err(|_| entry.error("invalid NVIC priority mask"))?
+                        }
+                        "systickFrequency" if value != 0 => frequency = Some(value),
                         _ => return Err(entry.error("invalid NVIC property")),
                     }
                 }
-                nvics.insert(entry.name.as_str(), (entry, Nvic::new(priority, None)));
-            }
-            "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" => {}
-            _ => {
-                return Err(
-                    entry.error("CPU-scoped NVIC platform check does not support this model")
+                nvics.insert(
+                    entry.name.as_str(),
+                    (entry, Nvic::new(priority, None), frequency),
                 );
+            }
+            "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" | "UART.NXP_FLEXCOMM" => {}
+            "" if entry.name == "sysbus" => {}
+            _ => {
+                return Err(entry.error("unsupported peripheral in multicore Cortex-M platform"));
             }
         }
     }
@@ -61,7 +114,16 @@ pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
         if entry.sysbus()?.is_some() {
             return Err(entry.error("unexpected Cortex-M bus address"));
         }
-        let properties = keys(entry, &["cpuType", "nvic", "id"])?;
+        let properties = keys(
+            entry,
+            &[
+                "cpuType",
+                "nvic",
+                "id",
+                "enableTrustZone",
+                "vectorTableOffset",
+            ],
+        )?;
         let property = |key| {
             properties
                 .iter()
@@ -69,7 +131,18 @@ pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
         };
         let kind = property("cpuType").ok_or_else(|| entry.error("missing Cortex-M CPU type"))?;
         let kind = crate::repl_syntax::quoted_string(kind)
-            .filter(|kind| matches!(kind.as_str(), "cortex-m0" | "cortex-m0+" | "cortex-m4" | "cortex-m4f" | "cortex-m55"))
+            .filter(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "cortex-m0"
+                        | "cortex-m0+"
+                        | "cortex-m3"
+                        | "cortex-m4"
+                        | "cortex-m4f"
+                        | "cortex-m33"
+                        | "cortex-m55"
+                )
+            })
             .ok_or_else(|| {
                 entry.error("unsupported CPU type for CPU-scoped NVIC platform check")
             })?;
@@ -78,10 +151,19 @@ pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
             return Err(entry.error("unknown NVIC reference"));
         }
         let handle = PeripheralHandle::default();
-        let requested = property("id").map(|value| number(value)).transpose().map_err(|error| entry.error(&error))?;
+        let requested = property("id")
+            .map(|value| number(value))
+            .transpose()
+            .map_err(|error| entry.error(&error))?;
         let slot = machine
             .bus
-            .register_cpu_identity(&handle, &kind, Some(CpuRegistrationPoint { slot: requested.map(|slot| slot as usize) }))
+            .register_cpu_identity(
+                &handle,
+                &kind,
+                Some(CpuRegistrationPoint {
+                    slot: requested.map(|slot| slot as usize),
+                }),
+            )
             .map_err(|e| entry.error(&format!("CPU registration failed: {e:?}")))?;
         if slot >= crate::machine::MAX_HARTS {
             return Err(entry.error("CPU-scoped slot exceeds the machine limit"));
@@ -90,70 +172,194 @@ pub(super) fn construct(entries: &[Entry]) -> Result<Machine, String> {
             machine.bus.guest_cpu_names.resize(slot + 1, String::new());
         }
         machine.bus.guest_cpu_names[slot] = entry.name.clone();
-        cpus.insert(entry.name.as_str(), (slot, name));
+        let vectors = property("vectorTableOffset").map(number).transpose()?;
+        let trustzone = match property("enableTrustZone") {
+            None | Some("false" | "False") => false,
+            Some("true" | "True") => true,
+            _ => return Err(entry.error("invalid Cortex-M TrustZone setting")),
+        };
+        cpus.insert(entry.name.as_str(), (slot, name, kind, vectors, trustzone));
+    }
+    if machine.bus.guest_cpu_names.len() != cpus.len() {
+        return Err("multicore Cortex-M CPU slots must be contiguous".into());
+    }
+    machine.configure_harts(cpus.len());
+    for (&name, &(slot, _, ref kind, vectors, trustzone)) in &cpus {
+        let hart = machine.hart_mut(slot);
+        hart.name = Some(name.into());
+        hart.configure_cortex_m(
+            vectors,
+            !matches!(kind.as_str(), "cortex-m0" | "cortex-m0+"),
+        );
+        match kind.as_str() {
+            "cortex-m3" => hart.mark_cortex_m3()?,
+            "cortex-m33" => hart.mark_cortex_m33(trustzone)?,
+            "cortex-m55" => hart.configure_armv81m(trustzone)?,
+            _ => {}
+        }
     }
     let scope_count = nvics.len();
-    for (name, (entry, controller)) in nvics {
-        let body = entry
-            .registration
-            .as_deref()
-            .and_then(|value| value.strip_prefix("sysbus new Bus.BusPointRegistration"))
-            .and_then(|value| value.trim().strip_prefix('{'))
-            .and_then(|value| value.strip_suffix('}'))
-            .ok_or_else(|| entry.error("expected a CPU-scoped NVIC bus point"))?;
-        let mut address = None;
-        let mut cpu = None;
-        for (key, value) in object_fields(body).map_err(|e| entry.error(e))? {
-            match key {
-                "address" if address.is_none() => {
-                    address = Some(number(value).map_err(|e| entry.error(&e))?)
-                }
-                "cpu" if cpu.is_none() => cpu = Some(value),
-                _ => return Err(entry.error("invalid or duplicate NVIC bus point field")),
-            }
-        }
-        let address = address.ok_or_else(|| entry.error("missing NVIC bus point address"))?;
+    for (name, (entry, mut controller, frequency)) in nvics {
+        let registrations = registrations(entry)?;
+        let [registration] = registrations.as_slice() else {
+            return Err(entry.error("expected one CPU-scoped NVIC bus point"));
+        };
+        let (address, cpu) = bus_point(entry, registration)?;
+        let address = u32::try_from(address).map_err(|_| entry.error("invalid NVIC address"))?;
         if address != crate::nvic::BASE {
             return Err(entry.error("invalid NVIC address"));
         }
-        let (slot, referenced) = cpu
+        let (slot, referenced, model, _, trustzone) = cpu
             .and_then(|cpu| cpus.get(cpu))
             .ok_or_else(|| entry.error("unknown NVIC registration CPU"))?;
         if *referenced != name {
             return Err(entry.error("conflicting NVIC registration for Cortex-M CPU"));
         }
+        if matches!(model.as_str(), "cortex-m4f" | "cortex-m33" | "cortex-m55") {
+            controller.enable_fpu();
+        }
+        if matches!(model.as_str(), "cortex-m33" | "cortex-m55") {
+            controller.configure_pmsa_v8(8);
+        }
+        if *trustzone {
+            controller.enable_trustzone();
+        }
+        controller.set_external_lines(crate::nvic::IRQ_LINES);
+        machine.bus.set_scoped_nvic_name(*slot, name.to_owned());
         machine
             .bus
-            .register_scoped_nvic(*slot, address, controller)
+            .register_scoped_nvic(*slot, address, controller, frequency)
             .map_err(|error| entry.error(&error))?;
     }
+    machine.bus.select_scoped_nvic(0);
+    machine.bus.set_step_hz(crate::bus::CORTEX_M_STEP_HZ as u32);
     if scope_count != cpus.len() {
         return Err("expected one CPU-scoped NVIC per Cortex-M CPU".into());
     }
-    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "Memory.MappedMemory" | "Memory.ArrayMemory")) {
+    for entry in entries.iter().filter(|entry| {
+        matches!(
+            entry.model.as_str(),
+            "Memory.MappedMemory" | "Memory.ArrayMemory"
+        )
+    }) {
         let properties = keys(entry, &["size"])?;
-        let [("size", size)] = properties.as_slice() else { return Err(entry.error("scoped memory requires a size")); };
+        let [("size", size)] = properties.as_slice() else {
+            return Err(entry.error("scoped memory requires a size"));
+        };
         let size = number(size).map_err(|error| entry.error(&error))?;
-        let registration = entry.registration.as_deref().ok_or_else(|| entry.error("scoped memory needs a bus registration"))?;
-        let registration = registration.trim().strip_prefix('{')
-            .and_then(|registration| registration.strip_suffix('}')).map(str::trim).unwrap_or(registration);
-        let registration = registration.strip_prefix("sysbus new Bus.BusPointRegistration")
-            .and_then(|fields| fields.trim().strip_prefix('{')).and_then(|fields| fields.strip_suffix('}'))
-            .ok_or_else(|| entry.error("expected a CPU-scoped memory bus point"))?;
-        let mut address = None;
-        let mut cpu = None;
-        for (key, value) in object_fields(registration).map_err(|error| entry.error(error))? {
-            match key {
-                "address" if address.is_none() => {
-                    address = Some(crate::parse_address64(value).map_err(|error| entry.error(&error))?);
+        let backing = machine.bus.allocate_ram_backing(size as usize)?;
+        let mut global = Vec::new();
+        for registration in registrations(entry)? {
+            let (address, cpu) = bus_point(entry, registration)?;
+            let mask = if let Some(cpu) = cpu {
+                let (slot, ..) = cpus
+                    .get(cpu)
+                    .ok_or_else(|| entry.error("unknown scoped memory CPU"))?;
+                1 << slot
+            } else {
+                if let Ok(address) = u32::try_from(address) {
+                    global.push(address);
                 }
-                "cpu" if cpu.is_none() => cpu = cpus.get(value).map(|(slot, _)| *slot),
-                _ => return Err(entry.error("invalid or duplicate scoped memory property")),
+                0
+            };
+            machine
+                .bus
+                .map_alias64(backing, address, size as usize, 0, mask, false)
+                .map_err(|error| entry.error(&error))?;
+        }
+        machine
+            .bus
+            .register_traceable_memory(&entry.name, &global, size);
+    }
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.model == "UART.NXP_FLEXCOMM")
+    {
+        let windows = registrations(entry)?
+            .into_iter()
+            .map(|registration| {
+                let (base, context) = bus_point(entry, registration)?;
+                let slot = context
+                    .map(|cpu| {
+                        cpus.get(cpu)
+                            .map(|(slot, ..)| *slot)
+                            .ok_or_else(|| entry.error("unknown UART initiator"))
+                    })
+                    .transpose()?;
+                Ok((
+                    u32::try_from(base).map_err(|_| entry.error("UART address exceeds 32 bits"))?,
+                    slot,
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        let props: Vec<_> = entry
+            .body
+            .iter()
+            .filter(|(_, line)| !line.contains("->"))
+            .cloned()
+            .collect();
+        let mut fifo = 256;
+        let mut presence = 0x70;
+        for (key, value) in super::keys_in(
+            entry,
+            &props,
+            &["uartFifoSize", "uartPresent", "spiPresent", "i2cPresent"],
+        )? {
+            let mask = match key {
+                "uartFifoSize" => {
+                    fifo = number(value)? as usize;
+                    continue;
+                }
+                "uartPresent" => 0x10,
+                "spiPresent" => 0x20,
+                "i2cPresent" => 0x40,
+                _ => unreachable!(),
+            };
+            match value {
+                "false" | "False" => presence &= !mask,
+                "true" | "True" => {}
+                _ => return Err(entry.error("expected a Flexcomm mode availability boolean")),
             }
         }
-        machine.bus.map_named_monitor_ram(&entry.name, Some(cpu.ok_or_else(|| entry.error("unknown scoped memory CPU"))?),
-            address.ok_or_else(|| entry.error("missing scoped memory address"))?, size)
-            .map_err(|error| entry.error(&error))?;
+        let mut routes = Vec::new();
+        for (_, connection) in &entry.body {
+            let Some((source, targets)) = connection.split_once("->") else {
+                continue;
+            };
+            if !matches!(source.trim(), "" | "IRQ") {
+                return Err(entry.error("unknown Flexcomm output"));
+            }
+            for target in targets.split('|') {
+                let (controller, irq) = target
+                    .trim()
+                    .split_once('@')
+                    .ok_or_else(|| entry.error("invalid Flexcomm IRQ"))?;
+                let slot = machine
+                    .bus
+                    .scoped_nvic_slot(controller.trim())
+                    .ok_or_else(|| entry.error("unknown Flexcomm NVIC"))?;
+                let irq = number(irq.trim())?;
+                if irq as usize >= crate::nvic::IRQ_LINES {
+                    return Err(entry.error("Flexcomm IRQ index exceeds NVIC size"));
+                }
+                routes.push((slot, irq as u8));
+            }
+        }
+        machine
+            .bus
+            .map_nxp_flexcomm(crate::nxp_flexcomm::Flexcomm::new(
+                entry.name.clone(),
+                windows,
+                routes,
+                fifo,
+                presence,
+            )?)?;
+    }
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.name == "sysbus" && entry.model.is_empty())
+    {
+        super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?;
     }
     Ok(machine)
 }

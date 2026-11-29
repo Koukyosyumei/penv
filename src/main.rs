@@ -104,6 +104,7 @@ mod nrf_monitor;
 mod nrf_repl;
 mod ns16550;
 mod nvic;
+mod nxp_flexcomm;
 mod platform;
 mod plic;
 mod pl011;

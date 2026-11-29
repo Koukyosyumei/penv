@@ -215,6 +215,7 @@ enum TesterPort {
     Cadence(usize),
     RenesasSci(usize),
     Samd5(usize),
+    NxpFlexcomm(usize),
 }
 
 #[derive(Clone)]
@@ -457,7 +458,8 @@ pub struct Bus {
     pub(crate) instruction_hooks: Vec<(usize, u32, u32, crate::cpu_python_hook::Hook)>,
     pub(crate) rv64_instruction_hooks: Vec<(usize, String, u64, u64, crate::cpu_python_hook::Hook)>,
     pub(crate) rv64_opcode_counters: std::collections::HashMap<usize, crate::thumb::opcode_counter::OpcodeCounters>,
-    pub(crate) arm64_hooks: BTreeMap<(usize, u8), crate::cpu_python_hook::Hook>,
+    pub(crate) arm_hook_pause_requested: bool,
+    pub(crate) arm_hooks: BTreeMap<(usize, u8), crate::cpu_python_hook::Hook>,
     pub(crate) thumb_block_hooks: [Option<crate::cpu_python_hook::Hook>; 2],
     pub(crate) stack_access_hooks: BTreeMap<usize, crate::cpu_python_hook::Hook>,
     traceable_memory: Vec<(String, Vec<u32>, u32)>,
@@ -718,7 +720,10 @@ pub struct Bus {
     dwt_name: Option<String>,
     pub nvic: Option<Nvic>,
     nvic_mapped: bool,
-    scoped_nvics: BTreeMap<(usize, u32), Nvic>,
+    scoped_nvics: BTreeMap<(usize, u32), (Nvic, SysTick, u32)>,
+    nxp_flexcomms: Vec<crate::nxp_flexcomm::Flexcomm>,
+    active_scoped_nvic: Option<usize>,
+    scoped_nvic_names: BTreeMap<usize, String>,
     nvic_name: Option<String>,
     external_nvic_levels: u32,
     pub clint: Option<Clint>,
@@ -1323,6 +1328,21 @@ impl Bus {
             alias.harts & (1 << slot) != 0 && (alias.base..alias.base + alias.length as u64).contains(&address)
         }).and_then(|alias| alias.arm_tcm.as_ref())
             .is_none_or(|tcm| tcm.register & (1 << u32::from(hypervisor)) != 0)
+    }
+
+    pub(crate) fn map_monitor_ram_overlay(
+        &mut self, entries: &[(&str, Option<usize>, u64, u32)],
+    ) -> Result<(), String> {
+        let (regions, aliases, named) = (self.regions.len(), self.aliases.len(), self.traceable_memory.len());
+        for &(name, hart, address, size) in entries {
+            if let Err(error) = self.map_named_monitor_ram(name, hart, address, size) {
+                self.regions.truncate(regions);
+                self.aliases.truncate(aliases);
+                self.traceable_memory.truncate(named);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn map_named_monitor_ram(&mut self, name: &str, hart: Option<usize>, address: u64, size: u32) -> Result<(), String> {
@@ -3742,6 +3762,9 @@ impl Bus {
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.nxp_flexcomms.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_flexcomm::Flexcomm::SIZE)
+            }))
             || self.arm_pl110.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_isp1761.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.emulator_controllers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::emulator_controller::Controller::SIZE))
@@ -5149,17 +5172,74 @@ impl Bus {
         cpu_slot: usize,
         address: u32,
         controller: Nvic,
+        frequency: Option<u32>,
     ) -> Result<(), String> {
         if self.registered_cpu_architecture(cpu_slot).is_none() {
             return Err("unknown CPU slot for NVIC registration".into());
         }
         match self.scoped_nvics.entry((cpu_slot, address)) {
             std::collections::btree_map::Entry::Vacant(point) => {
-                point.insert(controller);
+                let mut timer = SysTick::default();
+                if let Some(frequency) = frequency {
+                    timer.set_frequency(frequency);
+                }
+                point.insert((controller, timer, 0));
                 Ok(())
             }
             std::collections::btree_map::Entry::Occupied(_) => {
                 Err("duplicate NVIC registration for CPU and address".into())
+            }
+        }
+    }
+
+    pub(crate) fn set_scoped_nvic_name(&mut self, slot: usize, name: String) {
+        self.scoped_nvic_names.insert(slot, name);
+    }
+
+    pub(crate) fn select_scoped_nvic(&mut self, slot: usize) -> Option<usize> {
+        let previous = self.active_scoped_nvic;
+        if previous == Some(slot) {
+            return None;
+        }
+        let (next, timer, levels) = self.scoped_nvics.remove(&(slot, crate::nvic::BASE))?;
+        let previous_levels = std::mem::replace(&mut self.external_nvic_levels, levels);
+        if let Some(previous) = previous {
+            let controller = self.nvic.take().expect("active scoped NVIC is installed");
+            let timer = self.systick.take().expect("active scoped SysTick is installed");
+            self.scoped_nvics.insert((previous, crate::nvic::BASE), (controller, timer, previous_levels));
+        }
+        self.nvic = Some(next);
+        self.systick = Some(timer);
+        self.nvic_mapped = true;
+        self.nvic_name = self.scoped_nvic_names.get(&slot).cloned();
+        self.active_scoped_nvic = Some(slot);
+        previous
+    }
+
+    pub(crate) fn scoped_nvic_slot(&self, target: &str) -> Option<usize> {
+        let bare = target.strip_prefix("sysbus.").unwrap_or(target);
+        self.scoped_nvic_names.iter().find_map(|(&slot, name)| (bare == name).then_some(slot))
+    }
+
+    pub(crate) fn map_nxp_flexcomm(&mut self, device: crate::nxp_flexcomm::Flexcomm) -> Result<(), String> {
+        for &(base, _) in &device.windows {
+            self.check_peripheral_range(base, crate::nxp_flexcomm::Flexcomm::SIZE)?;
+        }
+        self.nxp_flexcomms.push(device);
+        Ok(())
+    }
+
+    fn refresh_nxp_flexcomm_irq(&mut self, index: usize) {
+        let level = self.nxp_flexcomms[index].irq();
+        for route in 0..self.nxp_flexcomms[index].routes.len() {
+            let (slot, irq) = self.nxp_flexcomms[index].routes[route];
+            let nvic = if self.active_scoped_nvic == Some(slot) {
+                self.nvic.as_mut()
+            } else {
+                self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic)
+            };
+            if let Some(nvic) = nvic {
+                nvic.set_external_line(irq, level);
             }
         }
     }
@@ -7528,6 +7608,11 @@ impl Bus {
             self.miv_uart.as_mut().unwrap().queue_input(bytes.collect());
             return Ok(());
         }
+        if let TesterPort::NxpFlexcomm(index) = port {
+            self.nxp_flexcomms[index].queue_input(bytes);
+            self.refresh_nxp_flexcomm_irq(index);
+            return Ok(());
+        }
         if let TesterPort::Samd5(index) = port {
             self.samd5_uarts[index].queue_input(bytes);
             return Ok(());
@@ -7701,6 +7786,8 @@ impl Bus {
             Ok(TesterPort::Ns16550)
         } else if self.miv_uart.as_ref().is_some_and(|uart| uart.name == name) {
             Ok(TesterPort::MiV)
+        } else if let Some(index) = self.nxp_flexcomms.iter().position(|uart| uart.name == name) {
+            Ok(TesterPort::NxpFlexcomm(index))
         } else if let Some(index) = self.samd5_uarts.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::Samd5(index))
         } else if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.name == name) {
@@ -8484,7 +8571,7 @@ impl Bus {
     }
 
     fn supports_arm_snapshot_state(&self) -> bool {
-        !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
+        !self.trace_instructions() && self.aliases.is_empty() && self.arm_hooks.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
@@ -8498,7 +8585,7 @@ impl Bus {
     }
 
     pub(crate) fn supports_arm64_snapshot(&self) -> bool {
-        self.supports_arm_snapshot_state() && self.arm_gic.is_some() && self.arm64_hooks.is_empty()
+        self.supports_arm_snapshot_state() && self.arm_gic.is_some() && self.arm_hooks.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write, extended: bool) -> io::Result<()> {
@@ -9339,14 +9426,14 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn has_arm64_hooks(&self, slot: usize) -> bool {
-        !self.arm64_hooks.is_empty() && self.arm64_hooks.range((slot, 0)..=(slot, 2)).next().is_some()
+    pub(crate) fn has_arm_hooks(&self, slot: usize) -> bool {
+        !self.arm_hooks.is_empty() && self.arm_hooks.range((slot, 0)..=(slot, 2)).next().is_some()
     }
 
-    pub(crate) fn execute_arm64_hook(&mut self, slot: usize, event: u8, pc: u64, count: u64) -> Result<(), String> {
-        let Some(mut hook) = self.arm64_hooks.remove(&(slot, event)) else { return Ok(()) };
-        let result = hook.execute_arm64_hook(self, pc, count);
-        self.arm64_hooks.insert((slot, event), hook);
+    pub(crate) fn execute_arm_hook(&mut self, slot: usize, event: u8, pc: u64, count: u64) -> Result<(), String> {
+        let Some(mut hook) = self.arm_hooks.remove(&(slot, event)) else { return Ok(()) };
+        let result = hook.execute_arm_hook(self, pc, count);
+        self.arm_hooks.insert((slot, event), hook);
         result
     }
 
@@ -9419,7 +9506,7 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, 2, crate::arm32::pmsa::Access::Fetch)?;
         self.check_thumb_bus_context(address, 2)?;
         self.check_thumb_instruction_access(address, 2, false, true)?;
-        let value = if let Some((hart, _)) = self.guest_access {
+        let value = if let Some(hart) = self.guest_access.map(|(hart, _)| hart).or(self.active_scoped_nvic) {
             self.read_cpu_ram::<2>(hart, address)
         } else {
             self.read_ram::<2>(address)
@@ -9431,6 +9518,16 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Read)?;
         self.check_thumb_bus_context(address, N)?;
         self.check_thumb_instruction_access(address, N, false, false)?;
+        if let Some(slot) = self.active_scoped_nvic
+            && let Some(data) = self.scoped_cpu_ram64(slot, u64::from(address), N)
+        {
+            if address as usize & (N - 1) != 0 && !self.nvic.as_ref().is_some_and(Nvic::allows_unaligned_data) {
+                return Err(BusError::Misaligned(address, N).to_string());
+            }
+            let mut bytes = [0; 4];
+            bytes[..N].copy_from_slice(data);
+            return Ok(u32::from_le_bytes(bytes));
+        }
         if self.nvic_mapped
             && let Some(value) = self.nvic.as_ref().and_then(|nvic| nvic.read_fault_status_part(address, N))
         {
@@ -9468,6 +9565,17 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, width, crate::arm32::pmsa::Access::Write)?;
         self.check_thumb_bus_context(address, width)?;
         self.check_thumb_instruction_access(address, width, true, false)?;
+        let allow_unaligned = self.nvic.as_ref().is_some_and(Nvic::allows_unaligned_data);
+        if let Some(slot) = self.active_scoped_nvic
+            && let Some(bytes) = self.scoped_cpu_memory64(slot, u64::from(address), width)
+        {
+            if address as usize & (width - 1) != 0 && !allow_unaligned {
+                return Err(BusError::Misaligned(address, width).to_string());
+            }
+            bytes.copy_from_slice(&value.to_le_bytes()[..width]);
+            self.observe_memory_store(u64::from(address), width, u64::from(value));
+            return Ok(());
+        }
         if address as usize & (width - 1) != 0
             && self.nvic.as_ref().is_some_and(Nvic::allows_unaligned_data)
             && let Ok(bytes) = self.memory(address, width)
@@ -9544,7 +9652,10 @@ impl Bus {
 
     pub fn read_cortex_m_ram_or_mock_word(&self, address: u32) -> Result<u32, BusError> {
         self.read_faulting_peripheral::<4>(address)
-            .unwrap_or_else(|| self.read_ram::<4>(address))
+            .unwrap_or_else(|| match self.active_scoped_nvic {
+                Some(slot) => self.read_cpu_ram::<4>(slot, address),
+                None => self.read_ram::<4>(address),
+            })
     }
 
     pub fn read<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
@@ -9752,6 +9863,15 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.nxp_flexcomms.iter().enumerate().find_map(|(index, device)| {
+                device.offset(address, self.active_scoped_nvic).map(|offset| (index, offset))
+            })
+        {
+            let value = self.nxp_flexcomms[index].read(offset);
+            self.refresh_nxp_flexcomm_irq(index);
+            return Ok(value);
         }
         if N == 4 && address.is_multiple_of(4)
             && let Some((device, offset)) = self.arm_pl110.iter()
@@ -10648,7 +10768,12 @@ impl Bus {
         stack: u32,
         frame: &[u32],
     ) -> Result<(), BusError> {
-        if let Ok(memory) = self.memory(stack, frame.len() * 4) {
+        let bytes = frame.len() * 4;
+        let memory = match self.active_scoped_nvic {
+            Some(slot) => self.cpu_memory64(slot, u64::from(stack), bytes),
+            None => self.memory(stack, bytes).ok(),
+        };
+        if let Some(memory) = memory {
             for (word, value) in memory.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
                 *word = value.to_le_bytes();
             }
@@ -10952,6 +11077,19 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.nxp_flexcomms.iter().enumerate().find_map(|(index, device)| {
+                device.offset(address, self.active_scoped_nvic).map(|offset| (index, offset))
+            })
+        {
+            if let Some(byte) = self.nxp_flexcomms[index].write(offset, value) {
+                uart.write_all(&[byte]).map_err(BusError::Output)?;
+                let console = self.monitor_log_enabled(1);
+                self.observe_uart_output(TesterPort::NxpFlexcomm(index), &[byte], console);
+            }
+            self.refresh_nxp_flexcomm_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

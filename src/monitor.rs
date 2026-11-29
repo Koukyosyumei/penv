@@ -1041,7 +1041,7 @@ enum Action {
     Pl330Overlay(u32),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
     XilinxLedOverlay(String, String, u8),
-    RamOverlay(String, Option<String>, u64, u32),
+    RamOverlay(Vec<(String, Option<String>, u64, u32)>),
     ExternalPmpOverlay(String, String, usize),
     CreateRv64Switch(String),
     ConnectRv64Switch(String, String, Option<String>),
@@ -1127,6 +1127,7 @@ enum Action {
     VectorRegisterLength(String, u64),
     CpuCondition(String, u32),
     CpuBlockSize(String, u32),
+    CpuDebugMode(String, bool),
     CpuBlockHook(String, bool, String),
     CpuWfiHook(String, String),
     CpuExecutedInstructions(String),
@@ -1450,7 +1451,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                 Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
-                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
@@ -1687,8 +1688,17 @@ fn run_commands<'a>(
             }
             Action::ContextBusScalar(access, context) => {
                 let readback = if machine.is_cortex_m() {
-                    machine.validate_monitor_bus_context(context)?;
-                    access.apply_cortex_context(&mut machine.bus, &mut output.reply())
+                    let slot = machine.validate_monitor_bus_context(context)?;
+                    let previous = machine.bus.select_scoped_nvic(slot);
+                    let result = if access.width == 8 {
+                        access.apply_rv64_context(&mut machine.bus, slot, &mut output.reply())
+                    } else {
+                        access.apply_cortex_context(&mut machine.bus, &mut output.reply())
+                    };
+                    if let Some(previous) = previous {
+                        machine.bus.select_scoped_nvic(previous);
+                    }
+                    result
                 } else if let Ok(hart) = machine.monitor_bus_hart(context)
                     .or_else(|_| machine.bus.scoped_cpu_index(context).and_then(|hart| {
                         machine.bus.cpu_ram64(hart, access.address, access.width)
@@ -2132,13 +2142,17 @@ fn run_commands<'a>(
                 if *count == 0 {
                     return Err("MaximumBlockSize requires a positive instruction count".into());
                 }
-                if !machine.monitor_arm64_block_size(cpu, *count)? {
+                if !machine.monitor_arm_block_size(cpu, *count)? {
                     machine.cortex_m_cpu(cpu)?;
                 }
                 Ok(None)
             }
+            Action::CpuDebugMode(cpu, enabled) => {
+                machine.monitor_arm_debug_mode(cpu, *enabled)?;
+                Ok(None)
+            }
             Action::CpuBlockHook(cpu, end, source) => {
-                let slot = machine.monitor_arm64_hook_slot(cpu)?;
+                let slot = machine.monitor_arm_block_hook_slot(cpu)?;
                 if slot.is_none() {
                     machine.cortex_m_cpu(cpu)?;
                 }
@@ -2146,7 +2160,7 @@ fn run_commands<'a>(
                     source, machine.monitor_firmware.clone(), Some(cpu.clone()), cpu,
                 )?;
                 if let Some(slot) = slot {
-                    machine.bus.arm64_hooks.insert((slot, u8::from(*end)), hook);
+                    machine.bus.arm_hooks.insert((slot, u8::from(*end)), hook);
                 } else {
                     machine.bus.thumb_block_hooks[usize::from(*end)] = Some(hook);
                 }
@@ -2157,7 +2171,7 @@ fn run_commands<'a>(
                 let hook = crate::cpu_python_hook::Hook::with_cpu(
                     source, machine.monitor_firmware.clone(), Some(cpu.clone()), cpu,
                 )?;
-                machine.bus.arm64_hooks.insert((slot, 2), hook);
+                machine.bus.arm_hooks.insert((slot, 2), hook);
                 Ok(None)
             }
             Action::CpuExecutedInstructions(cpu) => {
@@ -2382,9 +2396,12 @@ fn run_commands<'a>(
                 let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
                 machine.bus.map_arm_pl330(device).map(|()| None)
             }
-            Action::RamOverlay(name, cpu, address, size) => {
-                let hart = cpu.as_deref().map(|cpu| machine.monitor_bus_hart(cpu)).transpose()?;
-                machine.bus.map_named_monitor_ram(name, hart, *address, *size)
+            Action::RamOverlay(entries) => {
+                let regions = entries.iter().map(|(name, cpu, address, size)| {
+                    let hart = cpu.as_deref().map(|cpu| machine.monitor_bus_hart(cpu)).transpose()?;
+                    Ok((name.as_str(), hart, *address, *size))
+                }).collect::<Result<Vec<_>, String>>()?;
+                machine.bus.map_monitor_ram_overlay(&regions)
                     .map_err(|error| format!("KeywordException: Error E39: Exception was thrown during registration: {error}"))?;
                 Ok(None)
             }
@@ -2750,7 +2767,9 @@ fn run_commands<'a>(
                 let address = u32::try_from(machine.monitor_lookup_symbol(symbol, None, context.as_deref())?)
                     .map_err(|_| "vector table address exceeds Cortex-M address width")?;
                 machine.set_named_vector_table(cpu, address)?;
-                if machine.elapsed_steps() == 0 && context.is_none() {
+                if context.is_some() {
+                    machine.initialize_scoped_cortex_reset(cpu)?;
+                } else if machine.elapsed_steps() == 0 {
                     machine.validate_entry()?;
                 }
                 Ok(None)
@@ -5792,34 +5811,45 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     {
         return Ok(Action::SubobjectTester(entry.name.clone(), entry.address()?));
     }
-    if let [entry] = entries.as_slice()
-        && matches!(entry.model.as_str(), "Memory.ArrayMemory" | "Memory.MappedMemory")
-        && let Some(registration) = entry.registration.as_deref()
-    {
-        let [(_, property)] = entry.body.as_slice() else {
-            return Err("memory overlay requires a size".into());
-        };
-        let size = crate::parse_address(property.strip_prefix("size:").ok_or("expected memory size")?.trim())?;
-        if let Some(fields) = registration.strip_prefix("sysbus new Bus.BusPointRegistration")
-            .and_then(|fields| fields.trim().strip_prefix('{'))
-            .and_then(|fields| fields.strip_suffix('}'))
-        {
-            let mut address = None;
-            let mut cpu = None;
-            for field in fields.split_terminator(';') {
-                let (name, value) = field.trim().split_once(':').ok_or("invalid scoped memory registration")?;
-                match name.trim() {
-                    "address" if address.is_none() => address = Some(crate::parse_address64(value.trim())?),
-                    "cpu" if cpu.is_none() => cpu = Some(value.trim().to_owned()),
-                    _ => return Err("unknown or duplicate scoped memory registration field".into()),
-                }
-            }
-            return Ok(Action::RamOverlay(entry.name.clone(), cpu, address.ok_or("missing memory address")?, size));
+    if !entries.is_empty() && entries.iter().all(|entry| {
+        matches!(entry.model.as_str(), "Memory.ArrayMemory" | "Memory.MappedMemory")
+            && entry.registration.is_some()
+    }) {
+        let mut regions = Vec::new();
+        for entry in entries {
+            let registration = entry.registration.as_deref().unwrap();
+            let registration = registration.strip_prefix('{')
+                .and_then(|points| points.strip_suffix('}')).map(str::trim).unwrap_or(registration);
+            let [(_, property)] = entry.body.as_slice() else {
+                return Err("memory overlay requires a size".into());
+            };
+            let size = crate::parse_address(property.strip_prefix("size:").ok_or("expected memory size")?.trim())?;
+            let (cpu, address) = parse_live_ram_registration(registration)?;
+            regions.push((entry.name, cpu, address, size));
         }
-        let address = registration.strip_prefix("sysbus ").ok_or("memory overlay requires a sysbus address")?;
-        return Ok(Action::RamOverlay(entry.name.clone(), None, crate::parse_address64(address.trim())?, size));
+        return Ok(Action::RamOverlay(regions));
     }
     parse_gpio_overlay(source, root).map(Action::GpioOverlay)
+}
+
+fn parse_live_ram_registration(registration: &str) -> Result<(Option<String>, u64), String> {
+    let address = registration.strip_prefix("sysbus ").ok_or("memory overlay requires a sysbus address")?;
+    let Some(fields) = address.trim().strip_prefix("new Bus.BusPointRegistration") else {
+        return Ok((None, crate::parse_address64(address.trim())?));
+    };
+    let fields = fields.trim().strip_prefix('{').and_then(|fields| fields.strip_suffix('}'))
+        .ok_or("expected scoped memory registration fields")?;
+    let mut address = None;
+    let mut cpu = None;
+    for field in fields.trim().trim_end_matches(';').split(';') {
+        let (name, value) = field.trim().split_once(':').ok_or("invalid scoped memory registration")?;
+        match name.trim() {
+            "address" if address.is_none() => address = Some(crate::parse_address64(value.trim())?),
+            "cpu" if cpu.is_none() => cpu = Some(value.trim().to_owned()),
+            _ => return Err("unknown or duplicate scoped memory registration field".into()),
+        }
+    }
+    Ok((cpu, address.ok_or("missing memory address")?))
 }
 
 fn parse_gpio_overlay(source: &str, root: &Path) -> Result<Vec<(String, u8, String, u8)>, String> {
@@ -5844,7 +5874,7 @@ fn parse_gpio_overlay(source: &str, root: &Path) -> Result<Vec<(String, u8, Stri
     Ok(links)
 }
 
-fn monitor_echo(value: &str, variables: &HashMap<String, String>, origin: &Path) -> Result<String, String> {
+pub(crate) fn monitor_echo(value: &str, variables: &HashMap<String, String>, origin: &Path) -> Result<String, String> {
     if let Some(path) = anchored_path(value, origin, variables)? {
         return Ok(path.display().to_string());
     }
@@ -7363,6 +7393,9 @@ fn execute(
                 .transpose()?.unwrap_or(1);
             Some(Action::CpuStep(cpu.trim_start_matches("sysbus.").into(), count))
         }
+        [target, "ShouldEnterDebugMode", enabled] => Some(Action::CpuDebugMode(
+            resolve(target)?.trim_start_matches("sysbus.").into(), parse_tester_bool(resolve(enabled)?)?,
+        )),
         [target, "MaximumBlockSize", count] => Some(Action::CpuBlockSize(
             resolve(target)?.trim_start_matches("sysbus.").into(), crate::parse_address(resolve(count)?)?,
         )),
@@ -7521,7 +7554,7 @@ fn execute(
             let level = level.first().map(|level| resolve(level).map(unquote).map(str::to_owned)).transpose()?;
             Some(Action::ArmExceptionState(resolve(target)?.trim_start_matches("sysbus.").into(), *property == "SecurityState", level))
         }
-        [target, property @ ("SP" | "CPSR" | "ExceptionVectorAddress"), value @ ..]
+        [target, property @ ("SP" | "LR" | "CPSR" | "ExceptionVectorAddress"), value @ ..]
             if (boot.started || boot.has_platform()) && value.len() <= 1 =>
         {
             let value = value.first()
@@ -7815,7 +7848,7 @@ fn execute(
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
-                        | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                        | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                         | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..) | Action::ReadCpuMips(..)
                         | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)

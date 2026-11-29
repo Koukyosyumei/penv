@@ -601,6 +601,11 @@ pub(crate) struct Cpu {
     gic_system_registers: bool,
     pub(crate) pmu: Option<pmu::Pmu>,
     pub(crate) executed_instructions: u64,
+    pub(crate) max_block_size: u32,
+    pub(crate) should_enter_debug_mode: bool,
+    pub(crate) debugger_attached: bool,
+    pub(crate) debugger_single_step: bool,
+    block_instructions: u32,
     elr_hyp: u32,
     pmsa_v7: Option<pmsa_v7::Pmsa>,
     pmsa: Option<[pmsa::Pmsa; 2]>,
@@ -661,6 +666,11 @@ impl Cpu {
             gic_system_registers: false,
             pmu: None,
             executed_instructions: 0,
+            max_block_size: 256,
+            should_enter_debug_mode: false,
+            debugger_attached: false,
+            debugger_single_step: false,
+            block_instructions: 0,
             elr_hyp: 0,
             pmsa_v7: None,
             pmsa: matches!(profile, Profile::RealTimeV8)
@@ -1978,6 +1988,15 @@ impl Cpu {
         output: &mut impl Write,
     ) -> Result<Step, String> {
         let privileged = self.cpsr & 31 != 0x10;
+        let hooked = bus.has_arm_hooks(slot);
+        let address = *pc;
+        let thumb = self.cpsr & T != 0;
+        if hooked && self.block_instructions == 0 && self.sleep == Sleep::Awake {
+            bus.execute_arm_hook(slot, 0, u64::from(*pc), self.executed_instructions)?;
+            if std::mem::take(&mut bus.arm_hook_pause_requested) {
+                return Ok(Step::Stop(Stop::Paused));
+            }
+        }
         let result = self.step_guest(pc, registers, bus, slot, output);
         let retired = matches!(result, Ok(Step::Retired | Step::RetiredAndPaused));
         self.executed_instructions = self.executed_instructions.wrapping_add(u64::from(retired));
@@ -1989,6 +2008,24 @@ impl Cpu {
                 if let Some((gic, _)) = bus.arm_gic_for_cpu_mut(slot) {
                     gic.set_shared(pin, pmu.irq());
                 }
+            }
+        }
+        if hooked {
+            if retired {
+                self.block_instructions += 1;
+                let linear = *pc == address.wrapping_add(4)
+                    || (thumb && *pc == address.wrapping_add(2));
+                if !linear || self.sleep != Sleep::Awake || self.debugger_single_step
+                    || self.block_instructions >= self.max_block_size
+                {
+                    self.block_instructions = 0;
+                    bus.execute_arm_hook(slot, 1, u64::from(*pc), self.executed_instructions)?;
+                    if std::mem::take(&mut bus.arm_hook_pause_requested) {
+                        return Ok(Step::RetiredAndPaused);
+                    }
+                }
+            } else {
+                self.block_instructions = 0;
             }
         }
         result
@@ -2018,8 +2055,13 @@ impl Cpu {
             .arm_gic_for_cpu(slot)
             .map_or((false, false), |(gic, local)| gic.cpu_inputs(local));
         let (virtual_irq, virtual_fiq) = self.virtual_interrupt_inputs(bus, slot);
-        let fiq = self.interrupt_inputs[1] || gic_fiq;
-        let irq = self.interrupt_inputs[0] || gic_irq;
+        let debug_mode = self.debugger_attached && self.should_enter_debug_mode;
+        let fiq = !debug_mode && (self.interrupt_inputs[1] || gic_fiq);
+        let irq = !debug_mode && (self.interrupt_inputs[0] || gic_irq);
+        let (virtual_irq, virtual_fiq) = (virtual_irq && !debug_mode, virtual_fiq && !debug_mode);
+        if debug_mode {
+            self.sleep = Sleep::Awake;
+        }
         if self.sleep != Sleep::Awake {
             let event = self.sleep == Sleep::Event && bus.arm_events & (1 << slot) != 0;
             if !event && !fiq && !irq && !virtual_irq && !virtual_fiq {
@@ -2239,7 +2281,7 @@ impl Cpu {
                 _ if instruction & 0x0fff_fff0 == 0x0320_f000 => match instruction & 15 {
                     2 if bus.arm_events & (1 << slot) != 0 => bus.arm_events &= !(1 << slot),
                     2 => self.sleep = Sleep::Event,
-                    3 => self.sleep = Sleep::Interrupt,
+                    3 if !debug_mode => self.sleep = Sleep::Interrupt,
                     4 => bus.arm_events = u64::MAX,
                     5 if self.is_v8r() => bus.arm_events |= 1 << slot,
                     _ => {}
