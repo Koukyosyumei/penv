@@ -104,7 +104,7 @@ pub(super) fn construct(
                 );
             }
             "CPU.CortexM" | "Memory.MappedMemory" | "Memory.ArrayMemory" | "UART.NXP_FLEXCOMM"
-            | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" => {}
+            | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" | "Timers.NXP_OsTimer" => {}
             "" if entry.name == "sysbus" => {}
             _ => {
                 return Err(entry.error("unsupported peripheral in multicore Cortex-M platform"));
@@ -356,28 +356,37 @@ pub(super) fn construct(
                 presence,
             )?)?;
     }
-    for entry in entries.iter().filter(|entry| entry.model == "I2C.S32K3XX_LowPowerInterIntegratedCircuit") {
+    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Timers.NXP_OsTimer")) {
         let windows = registrations(entry)?.into_iter().map(|registration| {
             let (base, context) = bus_point(entry, registration)?;
             let slot = context.map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
-            Ok((u32::try_from(base).map_err(|_| entry.error("LPI2C address exceeds 32 bits"))?, slot))
+            Ok((u32::try_from(base).map_err(|_| entry.error("peripheral address exceeds 32 bits"))?, slot))
         }).collect::<Result<_, String>>()?;
         let mut routes = Vec::new();
-        for (_, line) in &entry.body {
+        let (properties, connections): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
+        for (_, line) in &connections {
             let wire = crate::repl_parser::irq_connection(line)?;
             if !matches!(wire.sources.as_deref(), None | Some([crate::repl_parser::IrqEnd::Property("IRQ")])) {
-                return Err(entry.error("unknown LPI2C signal"));
+                return Err(entry.error("unknown peripheral interrupt signal"));
             }
             for destination in wire.destinations {
-                let slot = machine.bus.scoped_nvic_slot(destination.name).ok_or_else(|| entry.error("unknown LPI2C NVIC"))?;
+                let slot = machine.bus.scoped_nvic_slot(destination.name).ok_or_else(|| entry.error("unknown peripheral NVIC"))?;
                 let [crate::repl_parser::IrqEnd::Number(irq)] = destination.groups.as_slice() else {
-                    return Err(entry.error("expected one LPI2C interrupt destination"));
+                    return Err(entry.error("expected one interrupt destination"));
                 };
-                let irq = u8::try_from(*irq).map_err(|_| entry.error("invalid LPI2C IRQ index"))?;
+                let irq = u8::try_from(*irq).map_err(|_| entry.error("invalid NVIC IRQ index"))?;
                 routes.push((slot, irq));
             }
         }
-        machine.bus.map_nxp_lpi2c(crate::nxp_lpi2c::Lpi2c::new(entry.name.clone(), windows, routes))?;
+        if entry.model == "Timers.NXP_OsTimer" {
+            let fields = super::keys_in(entry, &properties, &["frequency"])?;
+            let frequency = fields.first().map(|&(_, value)| crate::parse_address64(value)).transpose()?
+                .filter(|&frequency| frequency != 0).ok_or_else(|| entry.error("OS timer needs a frequency"))?;
+            machine.bus.map_nxp_os_timer(crate::nxp_os_timer::OsTimer::new(windows, routes, frequency))?;
+        } else {
+            super::keys_in(entry, &properties, &[])?;
+            machine.bus.map_nxp_lpi2c(crate::nxp_lpi2c::Lpi2c::new(entry.name.clone(), windows, routes))?;
+        }
     }
     for entry in entries.iter().filter(|entry| entry.model == "Mocks.EchoI2CDevice") {
         let (controller, address) = super::cadence_i2c_device_registration(

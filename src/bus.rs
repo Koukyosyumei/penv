@@ -748,6 +748,7 @@ pub struct Bus {
     pub nvic: Option<Nvic>,
     nvic_mapped: bool,
     scoped_nvics: BTreeMap<(usize, u32), (Nvic, SysTick, u32)>,
+    nxp_os_timers: Vec<crate::nxp_os_timer::OsTimer>,
     nxp_lpi2cs: Vec<crate::nxp_lpi2c::Lpi2c>,
     nxp_flexcomms: Vec<crate::nxp_flexcomm::Flexcomm>,
     active_scoped_nvic: Option<usize>,
@@ -3860,6 +3861,9 @@ impl Bus {
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.nxp_os_timers.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_os_timer::OsTimer::SIZE)
+            }))
             || self.nxp_lpi2cs.iter().any(|device| device.windows.iter().any(|&(base, _)| {
                 overlaps_range(start, end, base, crate::nxp_lpi2c::Lpi2c::SIZE)
             }))
@@ -4772,6 +4776,10 @@ impl Bus {
         }
     }
 
+    pub(crate) fn is_rzg_button(&self, name: &str) -> bool {
+        self.rzg_buttons.contains_key(name.trim_start_matches("sysbus."))
+    }
+
     pub(crate) fn add_rzg_button(&mut self, parent: &str, name: &str, pin: usize) -> Result<(), String> {
         if pin >= crate::arm32::rzg_gpio::Gpio::PINS
             || !self.rzg_gpios.iter().any(|gpio| gpio.name == parent)
@@ -4826,7 +4834,7 @@ impl Bus {
         let irqs = self.rzg_iics[index].irqs();
         for i in 0..self.rzg_iics[index].routes.len() {
             let (signal, route) = self.rzg_iics[index].routes[i];
-            self.route_rzg_interrupt(route, irqs & (1 << signal) != 0);
+            self.route_level_interrupt(route, irqs & (1 << signal) != 0);
         }
     }
 
@@ -4958,6 +4966,19 @@ impl Bus {
         }
     }
 
+    fn route_level_interrupt(&mut self, route: crate::arm32::rzg_timer::IrqRoute, high: bool) {
+        use crate::arm32::rzg_timer::IrqRoute;
+        if let IrqRoute::Nvic { slot, line } = route {
+            let controller = if self.active_scoped_nvic == Some(slot) { self.nvic.as_mut() }
+                else { self.scoped_nvics.get_mut(&(slot, crate::nvic::BASE)).map(|(nvic, _, _)| nvic) };
+            if let Some(nvic) = controller {
+                nvic.set_external_level(line, high);
+            }
+        } else {
+            self.route_rzg_interrupt(route, high);
+        }
+    }
+
     fn route_rzg_interrupt(&mut self, route: crate::arm32::rzg_timer::IrqRoute, high: bool) {
         use crate::arm32::rzg_timer::IrqRoute;
         match route {
@@ -4988,6 +5009,7 @@ impl Bus {
         self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
             || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
             || self.rzg_iics.iter().any(crate::arm32::rzg_iic::Iic::pending)
+            || self.nxp_os_timers.iter().any(crate::nxp_os_timer::OsTimer::pending)
     }
 
     pub(crate) fn advance_rzg_timers(&mut self) {
@@ -5003,6 +5025,11 @@ impl Bus {
             }
             if signals != 0 {
                 self.pulse_rzg_timer(index, signals);
+            }
+        }
+        for index in 0..self.nxp_os_timers.len() {
+            if self.nxp_os_timers[index].advance(now) {
+                self.refresh_nxp_os_timer_irq(index);
             }
         }
         for index in 0..self.rzg_iics.len() {
@@ -5751,6 +5778,22 @@ impl Bus {
         self.scoped_nvic_names.iter().find_map(|(&slot, name)| (bare == name).then_some(slot))
     }
 
+    pub(crate) fn map_nxp_os_timer(&mut self, device: crate::nxp_os_timer::OsTimer) -> Result<(), String> {
+        for &(base, slot) in &device.windows {
+            self.check_scoped_peripheral_range(base, crate::nxp_os_timer::OsTimer::SIZE, slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_os_timers.push(device);
+        Ok(())
+    }
+
+    fn refresh_nxp_os_timer_irq(&mut self, index: usize) {
+        let level = self.nxp_os_timers[index].irq();
+        for route in 0..self.nxp_os_timers[index].routes.len() {
+            let (slot, irq) = self.nxp_os_timers[index].routes[route];
+            self.route_level_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, level);
+        }
+    }
+
     pub(crate) fn map_nxp_lpi2c(&mut self, device: crate::nxp_lpi2c::Lpi2c) -> Result<(), String> {
         for &(base, slot) in &device.windows {
             self.check_scoped_peripheral_range(base, crate::nxp_lpi2c::Lpi2c::SIZE, slot.map_or(0, |slot| 1 << slot))?;
@@ -5763,7 +5806,7 @@ impl Bus {
         let level = self.nxp_lpi2cs[index].irq();
         for route in 0..self.nxp_lpi2cs[index].routes.len() {
             let (slot, irq) = self.nxp_lpi2cs[index].routes[route];
-            self.route_rzg_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, level);
+            self.route_level_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, level);
         }
     }
 
@@ -10618,6 +10661,11 @@ impl Bus {
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
+        if N == 4 && let Some((device, offset)) = self.nxp_os_timers.iter().find_map(|device| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
+        }) {
+            return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
+        }
         if let Some((index, offset)) = self.nxp_lpi2cs.iter().enumerate().find_map(|(index, device)| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
@@ -11974,6 +12022,14 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && let Some((index, offset)) = self.nxp_os_timers.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.nxp_os_timers[index].write(offset, value, now);
+            self.refresh_nxp_os_timer_irq(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.nxp_lpi2cs.iter().enumerate().find_map(|(index, device)| {

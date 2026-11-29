@@ -2460,6 +2460,7 @@ impl Thumb {
                                 bus.clear_reservation(0);
                             }
                         }
+                        (0xf3af, 0x8000..=0x8001) if self.thumb2 => {} // NOP.W and YIELD.W
                         (0xf3bf, 0x8f4f | 0x8f5f | 0x8f6f) => {}
                         (0xf3bf, 0x8f40..=0x8f5f)
                             if self.thumb2 && matches!(low & 15, 2 | 3 | 6 | 7 | 10 | 11 | 14) =>

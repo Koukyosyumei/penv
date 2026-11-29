@@ -75,6 +75,30 @@ impl Cpu {
             }
             _ => {}
         }
+        match word & 0xdfbf_fc00 {
+            0x5ea1_b800 => {
+                let signed = word & (1 << 29) == 0;
+                let value = read(lhs);
+                self.vector[target] = match (double, signed) {
+                    (true, true) => u128::from(value as i64 as u64),
+                    (true, false) => u128::from(value as u64),
+                    (false, true) => u128::from(value as i32 as u32),
+                    (false, false) => u128::from(value as u32),
+                };
+                return true;
+            }
+            0x5e21_d800 => {
+                let signed = word & (1 << 29) == 0;
+                self.vector[target] = match (double, signed) {
+                    (true, true) => u128::from((lhs as i64 as f64).to_bits()),
+                    (true, false) => u128::from((lhs as u64 as f64).to_bits()),
+                    (false, true) => u128::from((lhs as i32 as f32).to_bits()),
+                    (false, false) => u128::from((lhs as u32 as f32).to_bits()),
+                };
+                return true;
+            }
+            _ => {}
+        }
         let sign = 1 << if double { 63 } else { 31 };
         let magnitude = sign - 1;
         match word & 0xff3f_fc00 {

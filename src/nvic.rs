@@ -107,6 +107,7 @@ pub struct Nvic {
     external_lines: usize,
     enabled: [u32; BANKS],
     pending: [u32; BANKS],
+    external_levels: [u32; BANKS],
     priority: [u8; MAX_IRQ_LINES],
     system_priority: [u8; 12],
     priority_mask: u8,
@@ -248,6 +249,7 @@ impl Nvic {
             external_lines: IRQ_LINES,
             enabled: [0; BANKS],
             pending: [0; BANKS],
+            external_levels: [0; BANKS],
             priority: [0; MAX_IRQ_LINES],
             system_priority: [0; 12],
             priority_mask,
@@ -568,7 +570,7 @@ impl Nvic {
     }
 
     pub fn pending_exceptions(&self) -> [u32; BANKS] {
-        self.pending
+        std::array::from_fn(|bank| self.pending[bank] | self.external_levels[bank])
     }
 
     pub fn enable_nrf_mpu(&mut self) {
@@ -710,6 +712,20 @@ impl Nvic {
         self.set_irq(line, high, &active);
     }
 
+    pub(crate) fn set_external_level(&mut self, line: u16, high: bool) {
+        if usize::from(line) >= self.external_lines {
+            return;
+        }
+        let bank = usize::from(line / 32);
+        let mask = 1 << (line % 32);
+        if high {
+            self.pending_event |= self.external_levels[bank] & mask == 0;
+            self.external_levels[bank] |= mask;
+        } else {
+            self.external_levels[bank] &= !mask;
+        }
+    }
+
     pub fn set_line(&mut self, line: u8, high: bool, active: &ActiveExceptions) {
         self.set_irq(u16::from(line), high, active);
     }
@@ -750,7 +766,7 @@ impl Nvic {
     pub fn next_irq(&self, active: &ActiveExceptions) -> Option<(u16, u8)> {
         let mut selected = None;
         for bank in 0..self.external_lines.div_ceil(32) {
-            let mut candidates = self.enabled[bank] & self.pending[bank];
+            let mut candidates = self.enabled[bank] & (self.pending[bank] | self.external_levels[bank]);
             while candidates != 0 {
                 let line = ((bank * 32) as u32 + candidates.trailing_zeros()) as u16;
                 candidates &= candidates - 1;
@@ -1009,7 +1025,7 @@ impl Nvic {
                 return Some(if matches!(base, ENABLE | DISABLE) {
                     self.enabled[bank]
                 } else {
-                    self.pending[bank]
+                    self.pending[bank] | self.external_levels[bank]
                 });
             }
         }

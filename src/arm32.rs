@@ -1994,38 +1994,112 @@ impl Cpu {
         true
     }
 
-    fn simd_compare_equal(&mut self, instruction: u32) -> bool {
+    fn simd_word(&self, index: usize) -> u32 {
+        if index < 32 { self.thumb.debug_vfp_registers().0[index] } else { self.vfp_high_words[index - 32] }
+    }
+
+    fn set_simd_word(&mut self, index: usize, value: u32) {
+        if index < 32 {
+            self.thumb.vfp_words_mut()[index] = value;
+        } else {
+            self.vfp_high_words[index - 32] = value;
+        }
+    }
+
+    fn simd_data_processing(&mut self, instruction: u32) -> bool {
         let d = (((instruction >> 18) & 16) | ((instruction >> 12) & 15)) as usize;
         let n = (((instruction >> 3) & 16) | ((instruction >> 16) & 15)) as usize;
         let m = (((instruction >> 1) & 16) | (instruction & 15)) as usize;
         let quad = instruction & 64 != 0;
         let size = (instruction >> 20) & 3;
-        if size == 3 || quad && (d | n | m) & 1 != 0 {
+        let operation = (instruction >> 8) & 15;
+        let unsigned = instruction & (1 << 24) != 0;
+        if quad && (d | n | m) & 1 != 0 || operation != 1 && size == 3 {
             return false;
         }
-        let bits = 8 << size;
-        let mask = u32::MAX >> (32 - bits);
-        for i in 0..if quad { 4 } else { 2 } {
-            let word = |index| if index < 32 {
-                self.thumb.debug_vfp_registers().0[index]
-            } else {
-                self.vfp_high_words[index - 32]
-            };
-            let unequal = word(2 * n + i) ^ word(2 * m + i);
+        let bits = 8usize << size;
+        if operation == 11 {
+            if quad {
+                return false;
+            }
+            let mask = (1u64 << bits) - 1;
             let mut result = 0;
-            for shift in (0..32).step_by(bits) {
-                if unequal & (mask << shift) == 0 {
-                    result |= mask << shift;
+            for (half, source) in [n, m].into_iter().enumerate() {
+                let value = u64::from(self.simd_word(2 * source)) | (u64::from(self.simd_word(2 * source + 1)) << 32);
+                for shift in (0..64).step_by(2 * bits) {
+                    let pair = ((value >> shift & mask) + (value >> (shift + bits) & mask)) & mask;
+                    result |= pair << (32 * half + shift / 2);
                 }
             }
+            self.set_simd_word(2 * d, result as u32);
+            self.set_simd_word(2 * d + 1, (result >> 32) as u32);
+            return true;
+        }
+        for i in 0..if quad { 4 } else { 2 } {
+            let left = self.simd_word(2 * n + i);
+            let right = self.simd_word(2 * m + i);
             let dest = 2 * d + i;
-            if dest < 32 {
-                self.thumb.vfp_words_mut()[dest] = result;
+            let prior = self.simd_word(dest);
+            let result = if operation == 1 {
+                match (unsigned, size) {
+                    (false, 0) => left & right,
+                    (false, 1) => left & !right,
+                    (false, 2) => left | right,
+                    (false, _) => left | !right,
+                    (true, 0) => left ^ right,
+                    (true, 1) => (left & prior) | (right & !prior),
+                    (true, 2) => (left & right) | (prior & !right),
+                    (true, _) => (left & !right) | (prior & right),
+                }
             } else {
-                self.vfp_high_words[dest - 32] = result;
-            }
+                let mask = u32::MAX >> (32 - bits);
+                let unequal = left ^ right;
+                (0..32).step_by(bits).fold(0, |result, shift| {
+                    let lane = mask << shift;
+                    result | if unequal & lane == 0 { lane } else { 0 }
+                })
+            };
+            self.set_simd_word(dest, result);
         }
         true
+    }
+
+    fn simd_lane_transfer(&mut self, instruction: u32, registers: &mut [u32; 32]) -> bool {
+        let d = (((instruction >> 3) & 16) | ((instruction >> 16) & 15)) as usize;
+        let target = ((instruction >> 12) & 15) as usize;
+        let load = instruction & (1 << 20) != 0;
+        let unsigned = instruction & (1 << 23) != 0;
+        let high_lane = usize::from(instruction & (1 << 21) != 0);
+        let lane_bits = ((instruction >> 5) & 3) as usize;
+        let (bits, lane) = if instruction & (1 << 22) != 0 {
+            (8, high_lane * 4 + lane_bits)
+        } else if lane_bits & 1 != 0 {
+            (16, high_lane * 2 + (lane_bits >> 1))
+        } else if lane_bits == 0 {
+            (32, high_lane)
+        } else {
+            return false;
+        };
+        if target == 15 || !load && unsigned || bits == 32 && unsigned {
+            return false;
+        }
+        let index = 2 * d + lane * bits / 32;
+        let shift = lane * bits % 32;
+        let mask = u32::MAX >> (32 - bits);
+        let word = self.simd_word(index);
+        if load {
+            let scalar = (word >> shift) & mask;
+            registers[target] = if unsigned { scalar } else { ((scalar << (32 - bits)) as i32 >> (32 - bits)) as u32 };
+        } else {
+            self.set_simd_word(index, (word & !(mask << shift)) | ((registers[target] & mask) << shift));
+        }
+        true
+    }
+
+    fn is_simd_data_operation(instruction: u32) -> bool {
+        matches!(instruction & 0xfe80_0f10, 0xf200_0110 | 0xf200_0810 | 0xf200_0b10)
+            && (instruction & 0x0000_0f00 != 0x800 || instruction & (1 << 24) != 0)
+            && (instruction & 0x0000_0f00 != 0xb00 || instruction & (1 << 24) == 0)
     }
 
     fn simd_duplicate_register(&mut self, instruction: u32, registers: &[u32; 32]) -> bool {
@@ -2493,7 +2567,7 @@ impl Cpu {
             if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00
                 || matches!(raw, 0xf3ef | 0xf3ff)
                 || self.has_vfp() && raw & 0xff90 == 0xf900
-                || self.has_vfp() && raw & 0xff80 == 0xff00
+                || self.has_vfp() && matches!(raw & 0xff80, 0xef00 | 0xff00)
             {
                 if let Some(vector) = self.check_protection(
                     pc.wrapping_add(2),
@@ -2507,9 +2581,10 @@ impl Cpu {
                 }
                 let low = self.fetch(bus, slot, pc.wrapping_add(2), 2)?;
                 let instruction = (raw << 16) | low;
-                if self.has_vfp() && (instruction & 0xff90_0f5f == 0xee80_0b10
-                    || instruction & 0xff90_0000 == 0xf900_0000
-                    || instruction & 0xff80_0f10 == 0xff00_0810)
+                let simd_word = (instruction & 0x00ff_ffff) | 0xf200_0000 | ((instruction >> 4) & (1 << 24));
+                let simd_data = matches!(raw & 0xff80, 0xef00 | 0xff00) && Self::is_simd_data_operation(simd_word);
+                if self.has_vfp() && (instruction & 0xff00_0f1f == 0xee00_0b10
+                    || instruction & 0xff90_0000 == 0xf900_0000 || simd_data)
                 {
                     if bus.trace_instructions() {
                         bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
@@ -2524,10 +2599,12 @@ impl Cpu {
                             result = self.simd_structure_transfer(
                                 instruction, *pc, registers, bus, slot, output,
                             )?.unwrap_or(next);
-                        } else if !(if instruction >> 24 == 0xff {
-                            self.simd_compare_equal(instruction)
-                        } else {
+                        } else if !(if simd_data {
+                            self.simd_data_processing(simd_word)
+                        } else if instruction & 0xff90_0f5f == 0xee80_0b10 {
                             self.simd_duplicate_register(instruction, registers)
+                        } else {
+                            self.simd_lane_transfer(instruction, registers)
                         }) {
                             result = self.undefined(next, registers);
                         }
@@ -2644,8 +2721,8 @@ impl Cpu {
                 )? {
                     next = vector;
                 }
-            } else if self.has_vfp() && instruction & 0xff80_0f10 == 0xf300_0810 {
-                if !self.floating_point_enabled() || !self.simd_compare_equal(instruction) {
+            } else if self.has_vfp() && Self::is_simd_data_operation(instruction) {
+                if !self.floating_point_enabled() || !self.simd_data_processing(instruction) {
                     next = self.undefined(next, registers);
                 }
             } else if self.has_vfp() && instruction & 0xfeb8_0090 == 0xf280_0010 {
@@ -2791,6 +2868,37 @@ impl Cpu {
                         next = self.undefined(next, registers);
                     } else {
                         registers[rd] = select_packed_bytes(registers[rn], registers[rm], (self.cpsr >> 16) & 15);
+                    }
+                }
+                _ if instruction & 0x0fa0_0030 == 0x06a0_0010
+                    || instruction & 0x0fb0_0ff0 == 0x06a0_0f30 =>
+                {
+                    let rm = (instruction & 15) as usize;
+                    if rm == 15 || rd == 15 || self.model == "arm926ej-s" {
+                        next = self.undefined(next, registers);
+                    } else {
+                        let unsigned = instruction & (1 << 22) != 0;
+                        let halfwords = instruction & 32 != 0;
+                        let width = (instruction >> 16) & if halfwords { 15 } else { 31 };
+                        let limit = 1i64 << width;
+                        let (min, max) = (if unsigned { 0 } else { -limit }, limit - 1);
+                        let mut saturate = |value: i32| {
+                            let clipped = i64::from(value).clamp(min, max);
+                            self.cpsr |= u32::from(i64::from(value) != clipped) << 27;
+                            clipped as u32
+                        };
+                        let value = registers[rm];
+                        registers[rd] = if halfwords {
+                            (saturate(value as i16 as i32) & 0xffff) | (saturate((value as i32) >> 16) << 16)
+                        } else {
+                            let shift = (instruction >> 7) & 31;
+                            let shifted = if instruction & 64 != 0 {
+                                (value as i32) >> if shift == 0 { 31 } else { shift }
+                            } else {
+                                value.wrapping_shl(shift) as i32
+                            };
+                            saturate(shifted)
+                        };
                     }
                 }
                 _ if matches!(
@@ -3071,6 +3179,11 @@ impl Cpu {
                 }
                 _ if self.has_vfp() && instruction & 0x0f90_0f5f == 0x0e80_0b10 => {
                     if !self.floating_point_enabled() || !self.simd_duplicate_register(instruction, registers) {
+                        next = self.undefined(next, registers);
+                    }
+                }
+                _ if self.has_vfp() && instruction & 0x0f00_0f1f == 0x0e00_0b10 => {
+                    if !self.floating_point_enabled() || !self.simd_lane_transfer(instruction, registers) {
                         next = self.undefined(next, registers);
                     }
                 }

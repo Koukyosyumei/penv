@@ -2906,16 +2906,33 @@ fn run_commands<'a>(
                 .write_bytes(*address, bytes, &mut output)
                 .map_err(|error| error.to_string())
                 .map(|()| None),
-            Action::Button(name, pressed) => machine
-                .external_event(ExternalEvent::Button(name.clone(), *pressed))
-                .map(|()| None),
+            Action::Button(name, pressed) => {
+                let quantum = duration_cycles(machine.monitor_quantum, CORTEX_M_STEP_HZ, machine.bus.monitor_step_hz())?.max(1);
+                let now = machine.elapsed_steps();
+                if machine.bus.is_rzg_button(name) {
+                    machine.schedule_named_button(now.saturating_add(quantum - now % quantum), name.clone(), *pressed);
+                    Ok(None)
+                } else {
+                    machine.external_event(ExternalEvent::Button(name.clone(), *pressed)).map(|()| None)
+                }
+            }
             Action::UnregisterGpio(target) => {
                 machine.bus.unregister_stm32_gpio(target).map(|()| None)
             }
-            Action::ButtonPulse(name) => machine
-                .external_event(ExternalEvent::Button(name.clone(), true))
-                .and_then(|()| machine.external_event(ExternalEvent::Button(name.clone(), false)))
-                .map(|()| None),
+            Action::ButtonPulse(name) => {
+                if machine.bus.is_rzg_button(name) {
+                    let quantum = duration_cycles(machine.monitor_quantum, CORTEX_M_STEP_HZ, machine.bus.monitor_step_hz())?.max(1);
+                    let now = machine.elapsed_steps();
+                    let sync = now.saturating_add(quantum - now % quantum);
+                    machine.schedule_named_button(sync, name.clone(), true);
+                    machine.schedule_named_button(sync, name.clone(), false);
+                    Ok(None)
+                } else {
+                    machine.external_event(ExternalEvent::Button(name.clone(), true))
+                        .and_then(|()| machine.external_event(ExternalEvent::Button(name.clone(), false)))
+                        .map(|()| None)
+                }
+            }
             Action::ToggleButton(name) => machine.bus
                 .set_miv_button(name, crate::litex_panel::ButtonAction::Toggle)
                 .or_else(|_| machine.bus.set_litex_button(name, crate::litex_panel::ButtonAction::Toggle))

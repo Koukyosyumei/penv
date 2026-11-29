@@ -205,6 +205,7 @@ pub enum LiteXUartAction {
 enum Input {
     Uart(Vec<u8>),
     Button(String, ButtonAction),
+    NamedButton(String, bool),
     PhyVendorSpecific1 { name: String, value: u16 },
     SensorTemperature { name: String, value: i32 },
     LedAssertion { name: String, expected: bool },
@@ -3125,6 +3126,10 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn schedule_named_button(&mut self, step: u64, name: String, pressed: bool) {
+        self.schedule_input(step, Input::NamedButton(name, pressed));
+    }
+
     pub fn schedule_stm32_button(
         &mut self,
         step: u64,
@@ -3818,6 +3823,7 @@ impl Machine {
                         .queue_uart_input(bytes)
                         .map_err(|error| error.to_string())?,
                     Input::Button(name, action) => self.bus.set_litex_button(&name, action)?,
+                    Input::NamedButton(name, pressed) => self.external_event(ExternalEvent::Button(name, pressed))?,
                     Input::PhyVendorSpecific1 { name, value } => {
                         self.bus.litex_phy_mut(&name)?.set_vendor_specific1(value);
                     }

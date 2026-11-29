@@ -106,6 +106,7 @@ mod ns16550;
 mod nvic;
 mod nxp_flexcomm;
 mod nxp_lpi2c;
+mod nxp_os_timer;
 mod platform;
 mod plic;
 mod pl011;

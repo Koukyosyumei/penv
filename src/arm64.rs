@@ -991,6 +991,7 @@ impl Cpu {
             {
                 self.memory_single(bus, slot, word, output)?;
             }
+            word if word & 0xdf00_0000 == 0x5e00_0000 && self.scalar_fp(word) => {}
             word if word & 0x1e00_0000 == 0x0e00_0000 => {
                 let Some(result) = vector::integer(
                     word, self.vector[rn as usize], self.vector[rm as usize], self.vector[rd as usize],
