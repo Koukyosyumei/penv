@@ -254,6 +254,7 @@ pub struct Hart {
     pub rv64: Option<Box<Rv64>>,
     pub(crate) arm64: Option<Box<crate::arm64::Cpu>>,
     pub(crate) arm32: Option<Box<crate::arm32::Cpu>>,
+    pub(crate) legacy_cpu: Option<Box<crate::legacy_isa::Cpu>>,
     busy_wait: Option<BusyWait>,
     arm_function_log: Option<ArmFunctionLog>,
     zacas: bool,
@@ -460,6 +461,7 @@ impl Machine {
                 rv64: None,
                 arm64: None,
                 arm32: None,
+                legacy_cpu: None,
                 arm_function_log: None,
                 busy_wait: None,
                 zacas: false,
@@ -1027,6 +1029,15 @@ impl Machine {
         let register = register.to_ascii_lowercase();
         if let Some(cpu) = &mut hart.arm64 {
             return cpu.monitor_register(&register, value);
+        }
+        if let Some(cpu) = &mut hart.legacy_cpu {
+            let index = if register == "pc" {
+                if cpu.architecture == crate::gdb_remote::Architecture::Sparc { 68 } else { 64 }
+            } else {
+                crate::parse_address(register.strip_prefix('r').unwrap_or(&register))?
+            };
+            let result = cpu.register(index, value)?;
+            return Ok(value.is_none().then_some(result));
         }
         if register == "exceptionvectoraddress" && let Some(cpu) = &mut hart.arm32 {
             let value = value.map(u32::try_from).transpose().map_err(|_| "exception vector address exceeds ARMv7 width")?;
@@ -1980,6 +1991,9 @@ impl Machine {
 
     pub(crate) fn native_instruction_count(&mut self, name: &str) -> Result<u64, String> {
         let hart = self.named_hart(name)?;
+        if let Some(cpu) = &hart.legacy_cpu {
+            return Ok(cpu.retired);
+        }
         if let Some(cpu) = &hart.arm64 {
             return Ok(cpu.executed_instructions);
         }
@@ -2001,6 +2015,8 @@ impl Machine {
             cpu.max_block_size = size;
         } else if let Some(cpu) = &mut hart.arm32 {
             cpu.max_block_size = size;
+        } else if let Some(cpu) = &mut hart.legacy_cpu {
+            cpu.block_size = size;
         } else {
             return Ok(false);
         }
@@ -2029,6 +2045,9 @@ impl Machine {
         let architecture = |hart: &Hart| {
             if hart.name.is_none() || hart.csr.embedded_base {
                 return None;
+            }
+            if let Some(cpu) = &hart.legacy_cpu {
+                return Some(cpu.architecture);
             }
             if hart.arm64.is_some() {
                 return Some(Architecture::Arm64);
@@ -2126,7 +2145,7 @@ impl Machine {
             } else if let Some(cpu) = &hart.arm32 {
                 let access = if write.is_some() { crate::arm32::pmsa::Access::Write } else { crate::arm32::pmsa::Access::Read };
                 cpu.debug_address(&self.bus, slot, u32::try_from(va).map_err(|_| ())?, access).ok_or(())?
-            } else if hart.thumb.is_none() {
+            } else if hart.thumb.is_none() && hart.legacy_cpu.is_none() {
                 let va = u32::try_from(va).map_err(|_| ())?;
                 u64::from(hart.translate(&mut self.bus, va, 1, access).map_err(|_| ())?)
             } else {
@@ -4889,6 +4908,9 @@ impl Hart {
     }
 
     pub fn program_counter(&self) -> u64 {
+        if let Some(cpu) = &self.legacy_cpu {
+            return cpu.program_counter();
+        }
         if let Some(cpu) = &self.arm64 {
             return cpu.pc;
         }
@@ -4958,6 +4980,9 @@ impl Hart {
         &mut self, bus: &mut Bus, elapsed_steps: u64, halted: bool, output: &mut impl Write,
         symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, String> {
+        if let Some(cpu) = &mut self.legacy_cpu {
+            return cpu.step(bus, self.slot, output);
+        }
         if let Some(cpu) = &mut self.rv64 {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
         }

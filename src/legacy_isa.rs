@@ -1,0 +1,226 @@
+use std::io::Write;
+
+use crate::{bus::Bus, gdb_remote::Architecture, machine::{Step, Stop}};
+
+#[derive(Clone)]
+pub(crate) struct Cpu {
+    pub(crate) architecture: Architecture,
+    pub(crate) pc: u64,
+    npc: u32,
+    registers: [u64; 32],
+    special: [u64; 8],
+    stopped_store_pc: Option<u64>,
+    pub(crate) retired: u64,
+    pub(crate) block_size: u32,
+}
+
+impl Cpu {
+    pub(crate) fn new(architecture: Architecture, little_endian: bool) -> Self {
+        let mut cpu = Self {
+            architecture, pc: 0, npc: 4, registers: [0; 32], special: [0; 8],
+            stopped_store_pc: None, retired: 0, block_size: 1,
+        };
+        cpu.special[1] = u64::from(little_endian);
+        cpu
+    }
+
+    pub(crate) fn program_counter(&self) -> u64 {
+        self.stopped_store_pc.unwrap_or(self.pc)
+    }
+
+    pub(crate) fn set_pc(&mut self, address: u64) -> Result<(), String> {
+        if address & 3 != 0 || (self.architecture != Architecture::PowerPc64 && address > u32::MAX.into()) {
+            return Err("invalid CPU program counter".into());
+        }
+        self.pc = address;
+        self.npc = (address as u32).wrapping_add(4);
+        self.stopped_store_pc = None;
+        Ok(())
+    }
+
+    pub(crate) fn register(&mut self, index: u32, value: Option<u64>) -> Result<u64, String> {
+        let sparc = self.architecture == Architecture::Sparc;
+        if index == (if sparc { 68 } else { 64 }) {
+            if let Some(value) = value {
+                self.set_pc(value)?;
+            }
+            return Ok(self.program_counter());
+        }
+        if sparc && index == 69 {
+            if let Some(value) = value {
+                self.npc = value as u32 & !3;
+            }
+            return Ok(u64::from(self.npc));
+        }
+        let (register, writable) = match index {
+            0..=31 => (&mut self.registers[index as usize], !sparc || index != 0),
+            64..=67 | 70..=71 if sparc => (&mut self.special[(index - 64) as usize], true),
+            65..=69 if !sparc => (&mut self.special[(index - 64) as usize], true),
+            _ => return Err(format!("unknown CPU register {index}")),
+        };
+        if let Some(value) = value.filter(|_| writable) {
+            *register = value;
+        }
+        Ok(*register)
+    }
+
+    pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize, output: &mut impl Write) -> Result<Step, String> {
+        self.stopped_store_pc = None;
+        let bytes = bus.cpu_ram64(slot, self.pc, 4)
+            .ok_or_else(|| format!("CPU instruction fetch outside RAM at {:#x}", self.pc))?;
+        let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
+        let previous_hit = bus.gdb_watch_hit;
+        if self.architecture == Architecture::Sparc {
+            let old_pc = self.pc;
+            self.execute_sparc(instruction, bus, output)?;
+            if previous_hit.is_none() && bus.gdb_watch_hit.is_some_and(|(_, kind)| kind == 2) {
+                self.stopped_store_pc = Some(old_pc);
+            }
+        } else if !self.execute_power(instruction, slot, bus, output)? {
+            return Ok(Step::Stop(Stop::Paused));
+        }
+        self.retired += 1;
+        Ok(if bus.gdb_watch_hit.is_some() { Step::Stop(Stop::Paused) } else { Step::Retired })
+    }
+
+    fn execute_sparc(&mut self, word: u32, bus: &mut Bus, output: &mut impl Write) -> Result<(), String> {
+        let pc = self.pc as u32;
+        let mut following = self.npc.wrapping_add(4);
+        let rd = ((word >> 25) & 31) as usize;
+        let rs1 = self.registers[((word >> 14) & 31) as usize] as u32;
+        let operand = if word & (1 << 13) != 0 {
+            ((word << 19) as i32 >> 19) as u32
+        } else {
+            self.registers[(word & 31) as usize] as u32
+        };
+        let op3 = (word >> 19) & 63;
+        let unsupported = || format!("unsupported SPARC instruction {word:#010x} at {pc:#x}");
+        match word >> 30 {
+            0 => match (word >> 22) & 7 {
+                4 => self.registers[rd] = u64::from((word & 0x3f_ffff) << 10),
+                2 if (word >> 25) & 15 == 8 => {
+                    following = pc.wrapping_add(((word << 10) as i32 >> 8) as u32);
+                    if word & (1 << 29) != 0 {
+                        self.npc = following;
+                        following = self.npc.wrapping_add(4);
+                    }
+                }
+                _ => return Err(unsupported()),
+            },
+            1 => {
+                self.registers[15] = u64::from(pc);
+                following = pc.wrapping_add(word << 2);
+            }
+            2 => {
+                self.registers[rd] = u64::from(match op3 {
+                    0 => rs1.wrapping_add(operand),
+                    1 => rs1 & operand,
+                    2 => rs1 | operand,
+                    3 => rs1 ^ operand,
+                    4 => rs1.wrapping_sub(operand),
+                    0x25 => rs1 << (operand & 31),
+                    0x26 => rs1 >> (operand & 31),
+                    0x27 => (rs1 as i32 >> (operand & 31)) as u32,
+                    0x38 => {
+                        following = rs1.wrapping_add(operand);
+                        pc
+                    }
+                    _ => return Err(unsupported()),
+                });
+            }
+            _ => {
+                let address = rs1.wrapping_add(operand);
+                match op3 {
+                    0..=2 => self.registers[rd] = u64::from(read(bus, address, [4, 1, 2][op3 as usize], true)?),
+                    4..=6 => write(bus, address, [4, 1, 2][(op3 - 4) as usize], self.registers[rd] as u32, true, output)?,
+                    _ => return Err(unsupported()),
+                }
+            }
+        }
+        self.registers[0] = 0;
+        self.pc = u64::from(self.npc);
+        self.npc = following;
+        Ok(())
+    }
+
+    fn execute_power(
+        &mut self, word: u32, slot: usize, bus: &mut Bus, output: &mut impl Write,
+    ) -> Result<bool, String> {
+        let rd = ((word >> 21) & 31) as usize;
+        let ra = ((word >> 16) & 31) as usize;
+        let base = if ra == 0 { 0 } else { self.registers[ra] };
+        let immediate = word as u16;
+        let displacement = immediate as i16 as i64 as u64;
+        let mut next = self.pc.wrapping_add(4);
+        let opcode = word >> 26;
+        let wide = self.architecture == Architecture::PowerPc64;
+        let big = self.special[1] & 1 == 0;
+        let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        match opcode {
+            14 | 15 => self.registers[rd] = base.wrapping_add(displacement << if opcode == 15 { 16 } else { 0 }) & mask,
+            24..=29 => {
+                let operand = u64::from(immediate) << if opcode & 1 != 0 { 16 } else { 0 };
+                let source = self.registers[rd];
+                self.registers[ra] = match opcode {
+                    24 | 25 => source | operand,
+                    26 | 27 => source ^ operand,
+                    _ => source & operand,
+                };
+                if opcode >= 28 {
+                    let result = self.registers[ra];
+                    let comparison = if result == 0 { 2 } else if result > mask >> 1 { 8 } else { 4 };
+                    self.special[2] = self.special[2] & !(15 << 28) | (comparison | (self.special[5] >> 31 & 1)) << 28;
+                }
+            }
+            18 => {
+                if word & 1 != 0 {
+                    self.special[3] = next;
+                }
+                let offset = ((word << 6) as i32 >> 6) as i64 as u64 & !3;
+                next = if word & 2 == 0 { self.pc.wrapping_add(offset) } else { offset };
+            }
+            32 | 34 | 36 | 38 | 40 | 44 => {
+                let address = (base.wrapping_add(displacement) & mask)
+                    .try_into().map_err(|_| "PowerPC data address exceeds the mapped bus")?;
+                let width = match opcode { 34 | 38 => 1, 40 | 44 => 2, _ => 4 };
+                let load = matches!(opcode, 32 | 34 | 40);
+                if bus.stop_before_gdb_access(slot, self.pc, u64::from(address), width, !load) {
+                    return Ok(false);
+                }
+                if load {
+                    self.registers[rd] = u64::from(read(bus, address, width, big)?);
+                } else {
+                    write(bus, address, width, self.registers[rd] as u32, big, output)?;
+                }
+                bus.gdb_watch_hit = None;
+            }
+            _ => return Err(format!("unsupported PowerPC instruction {word:#010x} at {:#x}", self.pc)),
+        }
+        self.pc = next & mask;
+        Ok(true)
+    }
+}
+
+fn read(bus: &mut Bus, address: u32, width: usize, big: bool) -> Result<u32, String> {
+    let value = match width {
+        1 => bus.read::<1>(address),
+        2 => bus.read::<2>(address),
+        _ => bus.read::<4>(address),
+    }.map_err(|error| error.to_string())?;
+    bus.observe_gdb_access(u64::from(address), width, false);
+    Ok(convert_endian(value, width, big))
+}
+
+fn write(bus: &mut Bus, address: u32, width: usize, value: u32, big: bool, output: &mut impl Write) -> Result<(), String> {
+    bus.write(address, width, convert_endian(value, width, big), output).map_err(|error| error.to_string())?;
+    bus.observe_gdb_access(u64::from(address), width, true);
+    Ok(())
+}
+
+fn convert_endian(value: u32, width: usize, big: bool) -> u32 {
+    match (big, width) {
+        (true, 2) => u32::from((value as u16).swap_bytes()),
+        (true, 4) => value.swap_bytes(),
+        _ => value,
+    }
+}

@@ -5,7 +5,7 @@ use crate::{
         cadence_wdt::Watchdog, ehci::Ehci, global_timer::GlobalTimer, pl330::Pl330,
         private_timer::PrivateTimer, scu::SnoopControlUnit, xilinx_gpio::XilinxGpio,
         xilinx_qspi::Qspi, xilinx_xadc::Xadc, zynq7000_slcr::Slcr,
-        isp1761::Isp1761, pl050::Pl050, pl110::Pl110, smc91x::Smc91x, sp804::Sp804,
+        emulator_controller::Controller, isp1761::Isp1761, pl050::Pl050, pl110::Pl110, smc91x::Smc91x, sp804::Sp804,
         sysctl::SysCtl, versatile_irq::{Vic, Sic}, versatile_pci::VersatilePci,
         zynqmp_dma::ZynqmpDma, zynqmp_ipi::Ipi, zynqmp_qspi::Qspi as ZynqQspi, zynqmp_rtc::Rtc,
     },
@@ -63,6 +63,7 @@ pub(super) struct VersatileDevices {
     display: Vec<Pl110>,
     system: Vec<SysCtl>,
     flash: Vec<Registration>,
+    controllers: Vec<Controller>,
 }
 
 fn load_devices<T: DeviceState, Identity: Eq>(
@@ -86,7 +87,6 @@ impl Bus {
         !self.trace_instructions()
             && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty()
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
-            && self.emulator_controllers.is_empty()
             && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty()
             && self.rzg_gpios.is_empty() && self.rzg_iics.is_empty() && self.rzg_irq_controllers.is_empty()
             && self.rzg_dmacs.is_empty() && self.rzg_scifas.is_empty() && self.virtual_consoles.is_empty()
@@ -104,6 +104,7 @@ impl Bus {
 
     pub(super) fn supports_arm64_device_snapshot(&self) -> bool {
         self.supports_common_arm_device_snapshot() && self.zynq_power_actions.is_empty()
+            && self.emulator_controllers.is_empty()
             && self.arm_sp804.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty()
             && self.arm_pl110.is_empty() && self.arm_sysctl.is_empty() && self.versatile_vics.is_empty()
             && self.versatile_sics.is_empty() && self.smc91x.is_empty() && self.versatile_pci.is_empty()
@@ -163,10 +164,10 @@ impl Bus {
             device.ports[0].base.save_state(output)?;
             device.cfi_flash().unwrap().save_snapshot(output)?;
         }
-        Ok(())
+        self.emulator_controllers.save_state(output)
     }
 
-    pub(super) fn load_versatile_snapshot(&self, input: &mut impl Read) -> io::Result<VersatileDevices> {
+    pub(super) fn load_versatile_snapshot(&self, input: &mut impl Read, version: u8) -> io::Result<VersatileDevices> {
         let mut devices = VersatileDevices {
             vics: load_devices(input, &self.versatile_vics, |d| (d.name.clone(), d.base, d.slot))?,
             sics: load_devices(input, &self.versatile_sics, |d| (d.name.clone(), d.base, d.parent.clone()))?,
@@ -178,6 +179,7 @@ impl Bus {
             display: load_devices(input, &self.arm_pl110, |d| (d.base, d.aperture))?,
             system: load_devices(input, &self.arm_sysctl, |d| (d.base, d.aperture))?,
             flash: Vec::new(),
+            controllers: Vec::new(),
         };
         let count = usize::load_state(input)?;
         if count > 256 {
@@ -203,6 +205,9 @@ impl Bus {
             device.name = name;
             devices.flash.push(device);
         }
+        if version >= 26 {
+            devices.controllers = load_devices(input, &self.emulator_controllers, |controller| controller.base)?;
+        }
         Ok(devices)
     }
 
@@ -217,6 +222,7 @@ impl Bus {
         self.arm_pl110 = devices.display;
         self.arm_sysctl = devices.system;
         self.translated_peripherals = devices.flash;
+        self.emulator_controllers = devices.controllers;
     }
 
     pub(crate) fn snapshot_smc91x_link(&self) -> Option<(&str, &LocalPort)> {

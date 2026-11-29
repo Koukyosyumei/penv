@@ -60,6 +60,7 @@ mod dwt;
 mod ethernet;
 mod ethernet_switch;
 mod gdb_remote;
+mod legacy_isa;
 mod event_trace;
 mod hex_string;
 mod float;

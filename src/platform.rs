@@ -584,6 +584,76 @@ pub fn check(path: &Path) -> Result<(), String> {
     load_platform(path, None, false, false, None).map(|_| ())
 }
 
+fn load_legacy_cpu(entries: &[Entry], root: &Path) -> Result<Machine, String> {
+    use crate::gdb_remote::Architecture;
+    let mut machine = Machine::without_default_ram();
+    for entry in entries {
+        match entry.model.as_str() {
+            "CPU.Sparc" | "CPU.PowerPc" | "CPU.PowerPc64" => {
+                let (architecture, default) = match entry.model.as_str() {
+                    "CPU.Sparc" => (Architecture::Sparc, "leon3"),
+                    "CPU.PowerPc" => (Architecture::PowerPc, "e200z6"),
+                    _ => (Architecture::PowerPc64, "620"),
+                };
+                let mut model = default;
+                let mut little_endian = false;
+                for (key, value) in keys(entry, &["cpuType", "endianness"])? {
+                    match key {
+                        "cpuType" => model = value.trim_matches('"'),
+                        "endianness" => little_endian = match value {
+                            "Endianess.LittleEndian" => true,
+                            "Endianess.BigEndian" => false,
+                            _ => return Err(entry.error("unsupported PowerPC endianness")),
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                if model != default || little_endian && architecture != Architecture::PowerPc64
+                    || entry.sysbus()?.is_some() || machine.primary.legacy_cpu.is_some()
+                {
+                    return Err(entry.error("unsupported native CPU configuration"));
+                }
+                machine.primary.name = Some(entry.name.clone());
+                machine.primary.legacy_cpu = Some(Box::new(crate::legacy_isa::Cpu::new(architecture, little_endian)));
+            }
+            "Memory.MappedMemory" | "Memory.ArrayMemory" => {
+                let properties = keys(entry, &["size"])?;
+                let [("size", size)] = properties.as_slice() else {
+                    return Err(entry.error("expected a RAM size"));
+                };
+                let address = entry.address()?;
+                let size = number(size)?;
+                machine.bus.map_ram(address, size as usize)?;
+                machine.bus.register_traceable_memory(&entry.name, &[address], size);
+            }
+            "Python.PythonPeripheral" => {
+                let (script, size, initable) = python_peripheral_parameters(entry, root)?;
+                machine.bus.map_pydev(&script, entry.address()?, size, initable)?;
+            }
+            "" if entry.name == "sysbus" => {
+                for (_, property) in &entry.body {
+                    if let Some(value) = property.strip_prefix("Endianess:") {
+                        machine.bus.monitor_big_endian = match value.trim() {
+                            "Endianess.BigEndian" => true,
+                            "Endianess.LittleEndian" => false,
+                            _ => return Err(entry.error("unsupported sysbus endianness")),
+                        };
+                    }
+                }
+            }
+            // The CPU can execute from the declared RAM while these board peripherals
+            // remain unregistered. An access to their addresses uses the bus's unmapped behavior.
+            "Bus.GaislerAHBPlugAndPlayInfo" | "Bus.GaislerAPBController"
+            | "MemoryControllers.ESAMemoryController" | "IRQControllers.GaislerMIC"
+            | "UART.GaislerAPBUART" | "Timers.Gaisler_GPTimer" | "Network.GaislerEth"
+            | "GPIOPort.Gaisler_GPIO" | "UART.MPC5567_UART" | "IRQControllers.MPC5567_INTC"
+            | "Network.FastEthernetController" | "GPIOPort.Emios" | "UART.Potato_UART" => {}
+            _ => return Err(entry.error(&format!("unsupported platform model {:?}", entry.model))),
+        }
+    }
+    Ok(machine)
+}
+
 fn load_platform(
     path: &Path,
     root: Option<&Path>,
@@ -613,6 +683,9 @@ fn load_platform(
         return scoped_nvic::construct(&entries, root.unwrap_or(Path::new(".")), assets);
     }
     apply_repl_overrides(&mut entries)?;
+    if entries.iter().any(|entry| matches!(entry.model.as_str(), "CPU.Sparc" | "CPU.PowerPc" | "CPU.PowerPc64")) {
+        return load_legacy_cpu(&entries, root.unwrap_or(Path::new(".")));
+    }
     if arm32::matches(&entries) {
         return arm32::construct(&entries, require_ram, root.unwrap_or(Path::new(".")), assets);
     }

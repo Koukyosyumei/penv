@@ -1393,6 +1393,20 @@ impl BusScalar {
         let address32 = u32::try_from(address)
             .ok()
             .filter(|&address| address.checked_add(width as u32 - 1).is_some());
+        if bus.monitor_big_endian && bus.ram64(address, width).is_some() {
+            if let Some(value) = value {
+                let bytes = value.to_be_bytes();
+                let memory = bus.memory64(address, width)
+                    .ok_or_else(|| format!("unmapped RAM at {address:#x}"))?;
+                memory.copy_from_slice(&bytes[8 - width..]);
+                bus.observe_memory_store(address, width, value);
+            } else {
+                let mut bytes = [0; 8];
+                bytes[8 - width..].copy_from_slice(bus.ram64(address, width).expect("validated RAM"));
+                number_mode.print(u64::from_be_bytes(bytes), width, output)?;
+            }
+            return Ok(());
+        }
         if let Some(value) = value {
             if width == 8 && let Some(result) = bus.access_pydev(address, 8, Some(value)) {
                 return result.map(|_| ()).map_err(|error| error.to_string());

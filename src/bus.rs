@@ -543,6 +543,7 @@ pub struct Bus {
     trace_rcc: bool,
     pydevs: Vec<crate::pydev::Peripheral>,
     scoped_pydevs: Vec<(Vec<crate::arm32::rzg_timer::Window>, u32, crate::pydev::Peripheral)>,
+    pub(crate) monitor_big_endian: bool,
     pub(crate) monitor_gdb_ci: bool,
     pub(crate) gdb_fatal_exception: Option<String>,
     pub(crate) gdb_watchpoints: Vec<crate::gdb_remote::Watchpoint>,
@@ -9655,7 +9656,7 @@ impl Bus {
         }
         let devices = device_state.then(|| self.load_arm32_device_snapshot(input, version)).transpose()?;
         let arm64_state = arm64_devices.then(|| self.load_arm64_device_snapshot(input)).transpose()?;
-        let versatile = (!extended && version >= 24).then(|| self.load_versatile_snapshot(input)).transpose()?;
+        let versatile = (!extended && version >= 24).then(|| self.load_versatile_snapshot(input, version)).transpose()?;
         let contents = self.read_sparse_memory(input)?;
         for (region, contents) in self.regions.iter_mut().zip(contents) {
             region.bytes = contents;

@@ -144,3 +144,38 @@ impl Controller {
         }
     }
 }
+
+
+impl crate::snapshot::DeviceState for Controller {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.base.save_state(output)?;
+        self.active.save_state(output)?;
+        output.write_all(&self.strings)?;
+        output.write_all(&self.file_buffer)?;
+        self.values.save_state(output)?;
+        self.keys.as_ref().map(|keys| keys.as_slice().to_vec()).save_state(output)?;
+        self.key_to_set.save_state(output)?;
+        let elapsed = self.elapsed.saturating_add(self.running.map_or(std::time::Duration::ZERO, |start| start.elapsed()));
+        self.running.is_some().save_state(output)?;
+        elapsed.as_secs().save_state(output)?;
+        elapsed.subsec_nanos().save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut controller = Self::new(u32::load_state(input)?);
+        controller.active = bool::load_state(input)?;
+        input.read_exact(&mut controller.strings)?;
+        input.read_exact(&mut controller.file_buffer)?;
+        controller.values = BTreeMap::load_state(input)?;
+        controller.keys = Option::<Vec<String>>::load_state(input)?.map(Vec::into_iter);
+        controller.key_to_set = Option::load_state(input)?;
+        controller.running = bool::load_state(input)?.then(Instant::now);
+        let seconds = u64::load_state(input)?;
+        let nanos = u32::load_state(input)?;
+        if nanos >= 1_000_000_000 {
+            return Err(crate::snapshot::invalid("invalid emulator controller duration"));
+        }
+        controller.elapsed = std::time::Duration::new(seconds, nanos);
+        Ok(controller)
+    }
+}
