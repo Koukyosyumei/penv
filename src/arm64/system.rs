@@ -3,6 +3,8 @@ use super::mmu::{Access, Fault, Stage1, Stage2};
 pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
     ("MPIDR_EL1", 0xd538_00a0),
+    ("VPIDR_EL2", 0xd53c_0000),
+    ("VMPIDR_EL2", 0xd53c_00a0),
     ("ID_AA64PFR0_EL1", 0xd538_0400),
     ("ID_AA64MMFR0_EL1", 0xd538_0700),
     ("ID_AA64MMFR1_EL1", 0xd538_0720),
@@ -94,6 +96,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
 pub(super) struct System {
     midr: u64,
     mpidr: u64,
+    virtual_ids: [u64; 2],
     el2: bool,
     el3: bool,
     pstate: u32,
@@ -124,6 +127,7 @@ impl Default for System {
         Self {
             midr: 0x410f_d034,
             mpidr: 0x8000_0000,
+            virtual_ids: [0x410f_d034, 0x8000_0000],
             el2: true,
             el3: true,
             pstate: 0x3cd,
@@ -196,7 +200,8 @@ impl System {
         }
         write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])?;
         write_words(output, &self.cortex_a53_control)?;
-        write_words(output, &self.auxiliary_registers)
+        write_words(output, &self.auxiliary_registers)?;
+        write_words(output, &self.virtual_ids)
     }
 
     pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
@@ -254,6 +259,7 @@ impl System {
             if version >= 2 { read_words(input)? } else { [0; 3] };
         self.cortex_a53_control = if version >= 5 { read_words(input)? } else { [0; 8] };
         self.auxiliary_registers = if version >= 5 { read_words(input)? } else { [0; 16] };
+        self.virtual_ids = if version >= 6 { read_words(input)? } else { [self.midr, self.mpidr] };
         Ok(())
     }
 
@@ -271,6 +277,7 @@ impl System {
             _ => 0,
         };
         self.mpidr = 0x8000_0000 | u64::from(affinity);
+        self.virtual_ids = [self.midr, self.mpidr];
     }
 
     pub(super) fn set_available(&mut self, el2: bool, el3: bool) {
@@ -507,7 +514,10 @@ impl System {
         flags: &mut u8,
     ) -> Option<Result<Option<u64>, &'static str>> {
         let cortex_a53 = self.part_number() == 0xd03;
+        let virtualize_id = self.el2 && self.level() <= 1 && !self.secure();
         let (register, mask) = match key {
+            0xd53c_0000 => (&mut self.virtual_ids[0], u64::from(u32::MAX)),
+            0xd53c_00a0 => (&mut self.virtual_ids[1], 0x0000_00ff_ffff_ffff),
             0xd53c_d040 => (&mut self.auxiliary_registers[0], u64::MAX),
             0xd53e_d040 => (&mut self.auxiliary_registers[1], u64::MAX),
             0xd538_1020 => (&mut self.auxiliary_registers[2], u64::MAX),
@@ -537,7 +547,7 @@ impl System {
             0xd539_b060 if cortex_a53 => (&mut self.cortex_a53_control[6], u64::MAX),
             0xd539_f260 if cortex_a53 => (&mut self.cortex_a53_control[7], u64::MAX),
 
-            0xd538_0000 => return Some(read_only(self.midr, value)),
+            0xd538_0000 => return Some(read_only(if virtualize_id { self.virtual_ids[0] } else { self.midr }, value)),
             0xd53b_00e0 => return Some(read_only(4, value)),
             0xd53b_0020 => return Some(read_only(0x8444_8004, value)),
             0xd539_0020 => return Some(read_only(0x0a20_0023, value)),
@@ -551,7 +561,7 @@ impl System {
                 ));
             }
             0xd53a_0000 => (&mut self.cache_selector, 15),
-            0xd538_00a0 => return Some(read_only(self.mpidr, value)),
+            0xd538_00a0 => return Some(read_only(if virtualize_id { self.virtual_ids[1] } else { self.mpidr }, value)),
             0xd538_0400 => {
                 let features =
                     0x22 | if self.el2 { 0x200 } else { 0 } | if self.el3 { 0x2000 } else { 0 };
