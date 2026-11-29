@@ -2795,6 +2795,24 @@ impl Cpu {
                             (registers[lhs] as i32).wrapping_div(registers[rhs] as i32) as u32;
                     }
                 }
+                _ if instruction & 0x0fb0_0ff0 == 0x0100_0090 => {
+                    let source = (instruction & 15) as usize;
+                    let allowed = self.model == "arm926ej-s" || self.sctlr & (1 << 10) != 0;
+                    if !allowed || [rn, rd, source].contains(&15) {
+                        next = self.undefined(next, registers);
+                    } else {
+                        let width = if instruction & (1 << 22) == 0 { 4 } else { 1 };
+                        let target = registers[rn];
+                        let aligned = if width == 4 { target & !3 } else { target };
+                        let previous = self.load(bus, slot, aligned, width)?;
+                        self.store(bus, slot, aligned, width, registers[source], output)?;
+                        registers[rd] = if width == 4 {
+                            previous.rotate_right((target & 3) * 8)
+                        } else {
+                            previous
+                        };
+                    }
+                }
                 _ if instruction & 0x0f80_0cf0 == 0x0180_0c90 && instruction & 0xf00 != 0xd00 => {
                     let load = instruction & (1 << 20) != 0;
                     let exclusive = instruction & (1 << 9) != 0;
@@ -3178,6 +3196,11 @@ impl Cpu {
                     {
                         next = self.undefined(next, registers);
                     }
+                }
+                _ if self.model == "arm926" && instruction & 0x0000_0e00 == 0x0000_0a00
+                    && instruction & 0x0c00_0000 == 0x0c00_0000 =>
+                {
+                    next = self.undefined(next, registers);
                 }
                 _ if instruction & 0x0fef_0fff == 0x0ee8_0a10
                     || self.has_vfp() && instruction & 0x0fe0_0fff == 0x0ee0_0a10
