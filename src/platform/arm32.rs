@@ -392,6 +392,23 @@ pub(super) fn construct(
                 let device = crate::constant_mmio::ConstantMmio::doubleword_at(base, aperture, 0x24, u32::MAX)?;
                 machine.bus.map_constant_mmio(device)?;
             }
+            "Video.PL110" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                let fields = super::keys(entry, &["screenWidth", "screenHeight"])?;
+                let size = |key, default| fields.iter().find(|(name, _)| *name == key)
+                    .map(|&(_, value)| number(value)).transpose().map(|size| size.unwrap_or(default) as usize);
+                machine.bus.map_arm_pl110(crate::arm32::pl110::Pl110::new(base, aperture, size("screenWidth", 640)?, size("screenHeight", 480)?)?)?;
+            }
+            "Miscellaneous.EmulatorController" => {
+                super::keys(entry, &[])?;
+                machine.bus.map_emulator_controller(crate::arm32::emulator_controller::Controller::new(entry.address()?))?;
+            }
+            "USBDeprecated.ISP1761" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x10000)?;
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_arm_isp1761(crate::arm32::isp1761::Isp1761::new(entry.name.clone(), base, aperture, routes))?;
+            }
+            "USBDeprecated.UsbHub" | "USBDeprecated.USBMouse" | "USBDeprecated.USBKeyboard" => {}
             "Input.PL050" => {
                 let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
                 let fields = keys_in(entry, &properties, &["size"])?;
@@ -418,6 +435,31 @@ pub(super) fn construct(
             }
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
+    }
+    let mut hubs = std::collections::BTreeMap::new();
+    let usb_registration = |entry: &Entry| -> Result<(String, u8), String> {
+        let (parent, port) = entry.registration.as_deref().and_then(|registration| registration.split_once(' '))
+            .ok_or_else(|| entry.error("USB registration requires controller and port"))?;
+        let port = u8::try_from(number(port.trim())?).map_err(|_| entry.error("USB port exceeds byte width"))?;
+        Ok((parent.into(), port))
+    };
+    for entry in entries.iter().filter(|entry| entry.model == "USBDeprecated.UsbHub") {
+        let (parent, port) = usb_registration(entry)?;
+        let props = super::keys(entry, &["nrPorts"])?;
+        let ports = props.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(4);
+        machine.bus.attach_isp1761_hub(&parent, port, u8::try_from(ports).map_err(|_| entry.error("invalid USB hub ports"))?)?;
+        hubs.insert(entry.name.as_str(), parent);
+    }
+    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "USBDeprecated.USBMouse" | "USBDeprecated.USBKeyboard")) {
+        super::keys(entry, &[])?;
+        let (hub, port) = usb_registration(entry)?;
+        let controller = hubs.get(hub.as_str()).ok_or_else(|| entry.error("unknown USB input hub"))?;
+        let input = if entry.model == "USBDeprecated.USBKeyboard" {
+            crate::arm32::isp1761::UsbInput::Keyboard
+        } else {
+            crate::arm32::isp1761::UsbInput::Mouse
+        };
+        machine.bus.attach_isp1761_input(controller, port, input)?;
     }
     for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "Input.PS2Keyboard" | "Input.PS2Mouse")) {
         super::keys(entry, &[])?;

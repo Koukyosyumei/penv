@@ -246,7 +246,7 @@ Options:
   --wait-for-frame STEP:PATH  Stop when the LiteX framebuffer matches a PNG or P6 RGB PPM
   --wait-for-frame-roi STEP:X:Y:WIDTH:HEIGHT:PATH  Wait for identical RGB pixels in a region
   --frame-waits-after-uart STEPS:TEXT  Start queued waits on UART text and give each STEPS
-  --framebuffer-out PATH  Write the final LiteX framebuffer as PPM
+  --framebuffer-out PATH  Write the final framebuffer as PPM
   --asset-dir DIR    Resolve RESC firmware URLs to local files by filename
   --script PATH      Read boot settings from a Renode RESC file
                      Use - with --monitor-stdio for a PENV-STARTUP byte frame
@@ -2582,6 +2582,8 @@ fn run() -> Result<ExitCode, String> {
     if let Some(path) = framebuffer_out {
         if machine.bus.litex_video.is_some() {
             machine.bus.capture_litex_framebuffer(&path)?;
+        } else if machine.bus.has_pl110() {
+            machine.bus.capture_pl110(&path)?;
         } else {
             machine.bus.capture_ltdc(&path)?;
         }

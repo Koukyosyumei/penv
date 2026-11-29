@@ -553,6 +553,9 @@ pub struct Bus {
     arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
     arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
     pub(crate) arm_sysctl_reset_requested: bool,
+    arm_pl110: Vec<crate::arm32::pl110::Pl110>,
+    arm_isp1761: Vec<crate::arm32::isp1761::Isp1761>,
+    emulator_controllers: Vec<crate::arm32::emulator_controller::Controller>,
     arm_pl050: Vec<crate::arm32::pl050::Pl050>,
     arm_pl330: Vec<crate::arm32::pl330::Pl330>,
     zynq7000_slcrs: Vec<crate::arm32::zynq7000_slcr::Slcr>,
@@ -3739,6 +3742,9 @@ impl Bus {
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.arm_pl110.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.arm_isp1761.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.emulator_controllers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::emulator_controller::Controller::SIZE))
             || self.arm_pl050.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_pl330.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::pl330::Pl330::SIZE))
             || self.zynq7000_slcrs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::zynq7000_slcr::Slcr::SIZE))
@@ -4356,6 +4362,56 @@ impl Bus {
         for device in &mut self.arm_sysctl {
             device.reset();
         }
+    }
+
+    pub(crate) fn map_arm_pl110(&mut self, device: crate::arm32::pl110::Pl110) -> Result<(), String> {
+        self.check_peripheral_range(device.base, device.aperture)?;
+        self.arm_pl110.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn has_pl110(&self) -> bool {
+        !self.arm_pl110.is_empty()
+    }
+
+    pub(crate) fn capture_pl110(&self, path: &Path) -> Result<(), String> {
+        self.arm_pl110.first().ok_or("no PL110 framebuffer")?.capture(self, path)
+    }
+
+    pub(crate) fn map_arm_isp1761(&mut self, device: crate::arm32::isp1761::Isp1761) -> Result<(), String> {
+        self.check_peripheral_range(device.base, device.aperture)?;
+        self.arm_isp1761.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn attach_isp1761_hub(&mut self, controller: &str, port: u8, ports: u8) -> Result<(), String> {
+        self.arm_isp1761.iter_mut().find(|device| device.name == controller)
+            .ok_or("unknown ISP1761 controller")?.attach_hub(port, ports)
+    }
+
+    pub(crate) fn attach_isp1761_input(
+        &mut self, controller: &str, port: u8, input: crate::arm32::isp1761::UsbInput,
+    ) -> Result<(), String> {
+        self.arm_isp1761.iter_mut().find(|device| device.name == controller)
+            .ok_or("unknown ISP1761 controller")?.attach_input(port, input)
+    }
+
+    fn refresh_isp1761_irq(&mut self, index: usize) {
+        let level = self.arm_isp1761[index].irq();
+        for route in 0..self.arm_isp1761[index].routes.len() {
+            let (slot, pin) = self.arm_isp1761[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
+    pub(crate) fn map_emulator_controller(
+        &mut self, device: crate::arm32::emulator_controller::Controller,
+    ) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::emulator_controller::Controller::SIZE)?;
+        self.emulator_controllers.push(device);
+        Ok(())
     }
 
     pub(crate) fn map_arm_pl050(&mut self, device: crate::arm32::pl050::Pl050) -> Result<(), String> {
@@ -8431,7 +8487,7 @@ impl Bus {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
             && self.arm_ehci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
@@ -9697,6 +9753,26 @@ impl Bus {
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_pl110.iter()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_isp1761.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let value = self.arm_isp1761[index].read(offset);
+            self.refresh_isp1761_irq(index);
+            return Ok(value);
+        }
+        if matches!(N, 1 | 4)
+            && let Some((device, offset)) = self.emulator_controllers.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok((device.read(offset & !3) >> ((offset & 3) * 8)) & (u32::MAX >> (32 - N * 8)));
+        }
         if matches!(N, 1 | 4) && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_pl050.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
@@ -10876,6 +10952,34 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_pl110.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_isp1761.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.arm_isp1761[index].write(offset, value);
+            self.refresh_isp1761_irq(index);
+            return Ok(());
+        }
+        if matches!(width, 1 | 4)
+            && let Some((device, offset)) = self.emulator_controllers.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            if width == 1 && offset >= 0x100 {
+                let shift = (offset & 3) * 8;
+                let word = (device.read(offset & !3) & !(255 << shift)) | ((value & 255) << shift);
+                device.write(offset & !3, word);
+            } else {
+                device.write(offset & !3, value << ((offset & 3) * 8));
+            }
             return Ok(());
         }
         if matches!(width, 1 | 4) && address.is_multiple_of(4)
