@@ -86,6 +86,7 @@ pub struct Session {
     seed: u32,
     memory_symbols: HashMap<String, std::collections::BTreeSet<(u64, u64)>>,
     named_machines: NamedMachines,
+    gdb_server: Option<crate::gdb_remote::Server>,
     host_terminals: HashMap<String, crate::host_pty::HostPty>,
     python: Option<crate::cpu_python_hook::SharedHook>,
     led_testers: Vec<(Option<String>, String, u64)>,
@@ -378,6 +379,7 @@ impl Session {
     }
 
     fn clear_emulation(&mut self, machine: &mut Machine) {
+        self.gdb_server = None;
         let mut empty = Machine::without_default_ram();
         empty.cpu_less = true;
         empty.empty_monitor = true;
@@ -1121,6 +1123,8 @@ enum Action {
     CpuPaused(String, Option<bool>),
     CpuHalted(String, Option<bool>),
     ClusterHalted(String, bool),
+    StartGdbServer(u16),
+    StopGdbServer,
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
     CpuRegister(String, String, Option<u64>),
@@ -2107,6 +2111,21 @@ fn run_commands<'a>(
                     }
                     Ok(None)
                 })
+            }
+            Action::StartGdbServer(port) => {
+                if !machine.has_single_rv32_debug_cpu() || !session.named_machines.detached.is_empty() {
+                    return Err("unsupported GDB target: requires a single RV32 CPU".into());
+                }
+                if session.gdb_server.is_some() {
+                    return Err("GDB server is already running".into());
+                }
+                session.gdb_server = Some(crate::gdb_remote::Server::bind(*port)
+                    .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
+                Ok(None)
+            }
+            Action::StopGdbServer => {
+                session.gdb_server = None;
+                Ok(None)
             }
             Action::ClusterHalted(cluster, halted) => {
                 for cpu in machine.monitor_cluster_members(cluster)? {
@@ -3249,10 +3268,14 @@ pub fn serve(
 
     let mut background_stop = None;
     loop {
-        let command = if machine.monitor_is_active() {
+        if let Some(server) = &mut session.gdb_server {
+            server.poll(machine);
+        }
+        let command = if machine.monitor_is_active() || session.gdb_server.is_some() {
             match commands.recv_timeout(Duration::from_millis(5)) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) if !machine.monitor_is_active() => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     let steps = (machine.bus.monitor_step_hz() / 1_000).max(1);
                     let start = machine.elapsed_steps();
@@ -5896,6 +5919,15 @@ fn execute(
             }
             Some(Action::LastLog(count))
         }
+        ["machine", "StartGdbServer", port] => {
+            let port = u16::try_from(crate::parse_address(resolve(port)?)?)
+                .map_err(|_| "GDB server port out of range")?;
+            if port == 0 {
+                return Err("GDB server requires a nonzero port".into());
+            }
+            Some(Action::StartGdbServer(port))
+        }
+        ["machine", "StopGdbServer"] => Some(Action::StopGdbServer),
         ["emulation" | "machine", "GetTimeSourceInfo"] => Some(Action::TimeSourceInfo),
         ["emulation", "SingleStepBlocking", value @ ..] if value.len() <= 1 => {
             Some(Action::SingleStepBlocking(value.first()
@@ -7310,7 +7342,7 @@ fn execute(
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
-                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::CpuPaused(..) | Action::CpuWait(..)
+                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(_) | Action::StopGdbServer | Action::CpuPaused(..) | Action::CpuWait(..)
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)

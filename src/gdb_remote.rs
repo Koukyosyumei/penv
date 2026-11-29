@@ -1,0 +1,282 @@
+use std::fmt::Write as _;
+use std::io::{self, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+use crate::machine::Machine;
+
+pub(crate) struct Server {
+    listener: TcpListener,
+    client: Option<Client>,
+}
+
+struct Client {
+    stream: TcpStream,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    running: bool,
+    breakpoints: std::collections::BTreeSet<u32>,
+}
+
+const MAX_PACKET: usize = 4096;
+const REGISTER_NAMES: [&str; 33] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
+    "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+    "t3", "t4", "t5", "t6", "pc",
+];
+
+impl Server {
+    pub(crate) fn bind(port: u16) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, client: None })
+    }
+
+    pub(crate) fn poll(&mut self, machine: &mut Machine) {
+        if self.client.is_none() && let Ok((stream, _)) = self.listener.accept() {
+            if stream.set_nonblocking(true).is_err() {
+                return;
+            }
+            machine.set_monitor_active(false);
+            self.client = Some(Client {
+                stream, input: Vec::new(), output: Vec::new(), running: false,
+                breakpoints: std::collections::BTreeSet::new(),
+            });
+        }
+        if self.client.as_mut().is_some_and(|client| client.poll(machine).is_err()) {
+            self.client = None;
+        }
+    }
+}
+
+impl Client {
+    fn poll(&mut self, machine: &mut Machine) -> io::Result<()> {
+        let mut block = [0; MAX_PACKET];
+        match self.stream.read(&mut block) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => self.input.extend_from_slice(&block[..count]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        while let Some(first) = self.input.first().copied() {
+            if first != b'$' {
+                self.input.remove(0);
+                if first == 3 {
+                    self.running = false;
+                    machine.set_monitor_active(false);
+                    self.reply("S02");
+                }
+                continue;
+            }
+            let Some(end) = self.input.iter().position(|&b| b == b'#') else { break };
+            if self.input.len() < end + 3 {
+                break;
+            }
+            let packet: Vec<_> = self.input.drain(..end + 3).collect();
+            let expected = checksum(&packet[1..end]);
+            if hex_number(&packet[end + 1..]).ok() != Some(u32::from(expected)) {
+                self.output.push(b'-');
+                continue;
+            }
+            self.output.push(b'+');
+            let body = std::str::from_utf8(&packet[1..end]).unwrap_or("");
+            match self.command(machine, body) {
+                Ok(Some(response)) => self.reply(&response),
+                Ok(None) => {}
+                Err(()) => self.reply("E01"),
+            }
+        }
+        if self.input.len() > MAX_PACKET || self.output.len() > MAX_PACKET * 4 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.running && let Some(status) = self.run_slice(machine) {
+            self.running = false;
+            self.reply(status);
+        }
+        match self.stream.write(&self.output) {
+            Ok(count) => { self.output.drain(..count); }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if let Some(address) = body.strip_prefix('c') {
+            let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+            if !address.is_empty() {
+                machine.set_named_entry(&cpu, hex_number(address.as_bytes())?).map_err(|_| ())?;
+            }
+            self.running = true;
+            return Ok(None);
+        }
+        if let Some((insert, value)) = body.strip_prefix('Z').map(|value| (true, value))
+            .or_else(|| body.strip_prefix('z').map(|value| (false, value)))
+        {
+            let (kind, rest) = value.split_once(',').ok_or(())?;
+            if !matches!(kind, "0" | "1") {
+                return Ok(Some(String::new()));
+            }
+            let (address, width) = rest.split_once(',').ok_or(())?;
+            let address = hex_number(address.as_bytes())?;
+            if !matches!(width, "2" | "4") {
+                return Err(());
+            }
+            if insert {
+                self.breakpoints.insert(address);
+            } else {
+                self.breakpoints.remove(&address);
+            }
+            return Ok(Some("OK".into()));
+        }
+        command(machine, body).map(Some)
+    }
+
+    fn run_slice(&mut self, machine: &mut Machine) -> Option<&'static str> {
+        let Ok(cpu) = machine.monitor_single_cpu_name().map(str::to_owned) else {
+            return Some("E01");
+        };
+        let batch = if self.breakpoints.is_empty() { 1024 } else { 1 };
+        let mut output = io::sink();
+        for _ in 0..(1024 / batch) {
+            if self.breakpoints.contains(&(machine.primary.program_counter() as u32)) {
+                return Some("S05");
+            }
+            match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
+                Ok((crate::machine::Stop::Limit, count)) if count != 0 => {}
+                Ok(_) => return Some("S05"),
+                Err(_) => return Some("E01"),
+            }
+        }
+        None
+    }
+
+    fn reply(&mut self, body: &str) {
+        self.output.extend_from_slice(format!("${body}#{:02x}", checksum(body.as_bytes())).as_bytes());
+    }
+}
+
+fn checksum(message: &[u8]) -> u8 {
+    message.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))
+}
+
+fn hex_number(text: &[u8]) -> Result<u32, ()> {
+    u32::from_str_radix(std::str::from_utf8(text).map_err(|_| ())?, 16).map_err(|_| ())
+}
+
+fn hex_bytes(text: &[u8]) -> Result<Vec<u8>, ()> {
+    if !text.len().is_multiple_of(2) {
+        return Err(());
+    }
+    text.chunks_exact(2).map(|byte| hex_number(byte).map(|n| n as u8)).collect()
+}
+
+fn register(machine: &mut Machine, index: u32, value: Option<u32>) -> Result<u32, ()> {
+    if index == 32 {
+        let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+        return machine.monitor_pc(&cpu, value).map(|value| value.unwrap_or(0)).map_err(|_| ());
+    }
+    if index >= 32 {
+        return Err(());
+    }
+    if index == 0 {
+        return Ok(0);
+    }
+    machine.primary.monitor_integer_register(index, value)
+        .map(|value| value.unwrap_or(0)).map_err(|_| ())
+}
+
+fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
+    if body.starts_with("qSupported") {
+        return Ok("PacketSize=1000;qXfer:features:read+".into());
+    }
+    if let Some(range) = body.strip_prefix("qXfer:features:read:target.xml:") {
+        let (offset, count) = range.split_once(',').ok_or(())?;
+        let offset = hex_number(offset.as_bytes())? as usize;
+        let count = (hex_number(count.as_bytes())? as usize).min(MAX_PACKET - 1);
+        let mut xml = String::from("<?xml version=\"1.0\"?><target><architecture>riscv:rv32</architecture><feature name=\"org.gnu.gdb.riscv.cpu\">");
+        for name in REGISTER_NAMES {
+            write!(xml, "<reg name=\"{name}\" bitsize=\"32\"/>").map_err(|_| ())?;
+        }
+        xml.push_str("</feature></target>");
+        let end = offset.saturating_add(count).min(xml.len());
+        return Ok(if offset >= xml.len() {
+            "l".into()
+        } else {
+            format!("{}{}", if end == xml.len() { 'l' } else { 'm' }, &xml[offset..end])
+        });
+    }
+    match body {
+        "?" => return Ok("S05".into()),
+        "qAttached" => return Ok("1".into()),
+        "qC" => return Ok("QC1".into()),
+        "qfThreadInfo" => return Ok("m1".into()),
+        "qsThreadInfo" => return Ok("l".into()),
+        "Hc-1" | "Hc0" | "Hc1" | "Hg0" | "Hg1" | "T1" | "D" => return Ok("OK".into()),
+        "g" => {
+            let mut output = String::new();
+            for index in 0..33 {
+                for byte in register(machine, index, None)?.to_le_bytes() {
+                    write!(output, "{byte:02x}").map_err(|_| ())?;
+                }
+            }
+            return Ok(output);
+        }
+        _ => {}
+    }
+    let Some((verb, arguments)) = body.split_at_checked(1) else { return Ok(String::new()) };
+    match verb {
+        "p" => {
+            let index = hex_number(arguments.as_bytes())?;
+            Ok(register(machine, index, None)?.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
+        }
+        "G" => {
+            let bytes = hex_bytes(arguments.as_bytes())?;
+            if bytes.len() != 33 * 4 {
+                return Err(());
+            }
+            for (index, value) in bytes.chunks_exact(4).enumerate() {
+                register(machine, index as u32, Some(u32::from_le_bytes(value.try_into().unwrap())))?;
+            }
+            Ok("OK".into())
+        }
+        "P" => {
+            let (index, value) = arguments.split_once('=').ok_or(())?;
+            let index = hex_number(index.as_bytes())?;
+            let value = u32::from_le_bytes(hex_bytes(value.as_bytes())?.try_into().map_err(|_| ())?);
+            register(machine, index, Some(value))?;
+            Ok("OK".into())
+        }
+        "m" | "M" => {
+            let (range, data) = arguments.split_once(':').map_or((arguments, None), |(r, d)| (r, Some(d)));
+            let (address, count) = range.split_once(',').ok_or(())?;
+            let address = hex_number(address.as_bytes())?;
+            let count = hex_number(count.as_bytes())? as usize;
+            if count > MAX_PACKET / 2 {
+                return Err(());
+            }
+            if verb == "M" {
+                let bytes = hex_bytes(data.ok_or(())?.as_bytes())?;
+                if bytes.len() != count {
+                    return Err(());
+                }
+                machine.bus.write_bytes(address, &bytes, &mut io::sink()).map_err(|_| ())?;
+                Ok("OK".into())
+            } else {
+                let mut output = String::new();
+                for byte in machine.bus.read_bytes(address, count).map_err(|_| ())? {
+                    write!(output, "{:02x}", byte.map_err(|_| ())?).map_err(|_| ())?;
+                }
+                Ok(output)
+            }
+        }
+        "s" => {
+            let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+            if !arguments.is_empty() {
+                machine.set_named_entry(&cpu, hex_number(arguments.as_bytes())?).map_err(|_| ())?;
+            }
+            machine.monitor_step_native_cpu(&cpu, 1, &mut io::sink()).map_err(|_| ())?;
+            Ok("S05".into())
+        }
+        _ => Ok(String::new()),
+    }
+}

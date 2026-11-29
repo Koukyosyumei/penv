@@ -1530,6 +1530,12 @@ impl Machine {
         }
     }
 
+    pub(crate) fn has_single_rv32_debug_cpu(&self) -> bool {
+        !self.cpu_less && self.secondary.is_empty() && self.primary.name.is_some()
+            && self.primary.rv64.is_none() && self.primary.arm32.is_none()
+            && self.primary.thumb.is_none() && !self.primary.csr.embedded_base
+    }
+
     pub fn is_cortex_m(&self) -> bool {
         self.primary.thumb.is_some()
     }

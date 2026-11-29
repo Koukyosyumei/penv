@@ -58,6 +58,7 @@ pub mod dma_engine;
 mod dwt;
 mod ethernet;
 mod ethernet_switch;
+mod gdb_remote;
 mod event_trace;
 mod hex_string;
 mod float;
