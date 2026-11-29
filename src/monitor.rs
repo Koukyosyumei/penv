@@ -3737,12 +3737,19 @@ pub fn serve(
         }
     }).map_err(|error| error.to_string())?;
 
+    let ci_mode = std::env::var_os("RENODE_CI_MODE").is_some_and(|mode| mode == "YES");
     let mut background_stop = None;
     loop {
         if let Some(mut server) = session.gdb_server.take() {
             server.poll(machine, |machine, text| {
-                execute_gdb_monitor_command(machine, &mut session, &mut builtins, text, path, root)
+                machine.bus.monitor_gdb_ci = ci_mode;
+                let reply = execute_gdb_monitor_command(machine, &mut session, &mut builtins, text, path, root);
+                machine.bus.monitor_gdb_ci = false;
+                reply
             });
+            if let Some(error) = machine.bus.gdb_fatal_exception.take() {
+                return Err(format!("GDB unhandled peripheral exception: {error}"));
+            }
             session.gdb_server = Some(server);
         }
         let command = if machine.monitor_is_active() || session.gdb_server.is_some() {

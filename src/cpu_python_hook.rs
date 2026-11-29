@@ -85,6 +85,7 @@ class RuntimeHelpers:
 for name in ('Antmicro', 'Antmicro.Renode', 'Antmicro.Renode.Peripherals',
              'System', 'System.Runtime'):
     add_namespace(name)
+add_namespace('Antmicro.Renode').Emulator = SimpleNamespace(InCIMode=os.environ.get('RENODE_CI_MODE') == 'YES')
 add_namespace('Antmicro.Renode.Peripherals.Bus').BusRangeRegistration = BusRangeRegistration
 add_namespace('Antmicro.Renode.Peripherals.CPU').RegisterValue = RegisterValue
 add_namespace('System.IO').FileInfo = FileInfo
@@ -220,7 +221,7 @@ def compatible_import(name, globals=None, locals=None, fromlist=(), level=0):
 level = SimpleNamespace(Noisy=-1, Debug=0, Info=1, Warning=2, Error=3)
 cpu = CPU(sys.argv[2])
 scope = dict(machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
-             System=sys.modules['System'],
+             System=sys.modules['System'], Antmicro=sys.modules['Antmicro'],
              emulationManager=SimpleNamespace(Instance=SimpleNamespace(CurrentEmulation=
                  SimpleNamespace(Machines=[cpu.Machine]))),
              __builtins__=dict(vars(builtins), __import__=compatible_import))

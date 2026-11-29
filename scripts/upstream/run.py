@@ -303,6 +303,7 @@ def main():
         parser.error("commit tracked changes before producing pinned evidence")
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["DOTNET_CLI_UI_LANGUAGE"] = "en-US"
+    os.environ["RENODE_CI_MODE"] = "YES"
     system = {"Linux": "linux", "Darwin": "osx"}.get(platform.system(), "windows")
     arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "i386"
     host = dict(os=system, arch=arch, build_arch="arm" if arch == "aarch64" else "i386",

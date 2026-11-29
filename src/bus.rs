@@ -543,6 +543,8 @@ pub struct Bus {
     trace_rcc: bool,
     pydevs: Vec<crate::pydev::Peripheral>,
     scoped_pydevs: Vec<(Vec<crate::arm32::rzg_timer::Window>, u32, crate::pydev::Peripheral)>,
+    pub(crate) monitor_gdb_ci: bool,
+    pub(crate) gdb_fatal_exception: Option<String>,
     pub(crate) gdb_watchpoints: Vec<crate::gdb_remote::Watchpoint>,
     pub(crate) gdb_watch_hit: Option<(u64, u8)>,
     pub(crate) gdb_watch_restart: Option<(usize, u64, u64, u8)>,
@@ -7059,11 +7061,20 @@ impl Bus {
                 let offset = address.checked_sub(u64::from(window.base))?;
                 (offset + u64::from(width) <= u64::from(*size)).then_some(offset)
             }) {
-                return Some(device.access_at_offset(address, offset, width, value).map_err(BusError::Python));
+                let result = device.access_at_offset(address, offset, width, value);
+                return Some(self.handle_python_peripheral_result(result));
             }
         }
         let device = self.pydevs.iter_mut().find(|device| device.contains(address, width))?;
-        Some(device.access(address, width, value).map_err(BusError::Python))
+        let result = device.access(address, width, value);
+        Some(self.handle_python_peripheral_result(result))
+    }
+
+    fn handle_python_peripheral_result(&mut self, result: Result<u64, String>) -> Result<u64, BusError> {
+        if let Err(error) = &result && self.monitor_gdb_ci {
+            self.gdb_fatal_exception = Some(error.clone());
+        }
+        result.map_err(BusError::Python)
     }
 
     pub(crate) fn map_pydev_range(

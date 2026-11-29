@@ -136,6 +136,13 @@ class SuiteListener:
 
         case, directory = self.active[data.name]
         self.endpoint.begin_case(directory)
+        log_dir = self.out / "logs"
+        log_dir.mkdir(exist_ok=True)
+        stderr = directory / "penv.stderr"
+        stderr.touch(exist_ok=True)
+        log = log_dir / f"{result.parent.name}.renode_stderr.log"
+        log.unlink(missing_ok=True)
+        log.hardlink_to(stderr)
         self.endpoint.response_timeout = max(120, self.case_timeouts.get(case["id"], 120))
         missing = [state for state in keyword_states(data, "Requires")
                    if state not in self.endpoint.states]

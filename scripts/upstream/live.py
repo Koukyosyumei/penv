@@ -802,6 +802,8 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 self.send_monitor_frame("PENV-COMMAND", command.encode())
                 status, value = self.receive()
         except (BrokenPipeError, RuntimeError) as exc:
+            if isinstance(exc, BrokenPipeError) or self.proc.poll() is not None:
+                raise PenvExecutionError(f"Connection to remote server broken during {command}: {exc}") from exc
             raise PenvExecutionError(f"penv monitor stopped during {command}: {exc}") from exc
         groups = []
         binary_result = None
