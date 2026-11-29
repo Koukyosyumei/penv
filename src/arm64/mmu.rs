@@ -7,10 +7,12 @@ pub(super) enum Access {
     Fetch,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Fault {
     pub(super) address: u64,
     pub(super) access: Access,
     pub(super) status: u8,
+    pub(super) stage2: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -30,10 +32,18 @@ impl Stage1 {
         user: bool,
         el: usize,
     ) -> Result<u64, Fault> {
+        self.walk(address, access, user, el, |entry| Ok(read_descriptor(bus, slot, entry)))
+    }
+
+    pub(super) fn walk(
+        &self, address: u64, access: Access, user: bool, el: usize,
+        mut read_entry: impl FnMut(u64) -> Result<Option<u64>, Fault>,
+    ) -> Result<u64, Fault> {
         let fault = |status| Fault {
             address,
             access,
             status,
+            stage2: None,
         };
         let high = el == 1 && address & (1 << 55) != 0;
         let tcr = self.control;
@@ -74,9 +84,7 @@ impl Stage1 {
         for level in start..=3 {
             let shift = granule + (3 - level) * stride;
             let index = (address >> shift) & ((1 << stride.min(bits - shift)) - 1);
-            let descriptor = bus
-                .cpu_ram64(slot, table + index * 8, 8)
-                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            let descriptor = read_entry(table + index * 8)?
                 .ok_or_else(|| fault(0x14 + level as u8))?;
             let table_descriptor = descriptor & 2 != 0;
             if descriptor & 1 == 0
@@ -112,6 +120,105 @@ impl Stage1 {
             return Ok((descriptor & output_mask & !page_mask) | (address & page_mask));
         }
         Err(fault(7))
+    }
+}
+
+fn read_descriptor(bus: &Bus, slot: usize, address: u64) -> Option<u64> {
+    bus.cpu_ram64(slot, address, 8)
+        .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Stage2 {
+    pub(super) control: u64,
+    pub(super) ttbr: u64,
+}
+
+impl Stage2 {
+    pub(super) fn translate(
+        &self, bus: &Bus, slot: usize, ipa: u64, va: u64, access: Access, table_walk: bool,
+    ) -> Result<u64, Fault> {
+        let fault = |status| Fault { address: va, access, status, stage2: Some((ipa, table_walk)) };
+        let bits = 64 - (self.control & 63) as u32;
+        let pa_bits = match (self.control >> 16) & 7 {
+            0 => 32,
+            1 => 36,
+            2 => 40,
+            3 => 42,
+            4 => 44,
+            5 => 48,
+            _ => return Err(fault(0)),
+        };
+        let granule: u32 = match (self.control >> 14) & 3 {
+            0 => 12,
+            1 => 16,
+            2 => 14,
+            _ => return Err(fault(0)),
+        };
+        let start: u32 = match ((self.control >> 6) & 3, granule) {
+            (0, _) => 2,
+            (1, _) => 1,
+            (2, 12) => 0,
+            _ => return Err(fault(0)),
+        };
+        let stride = granule - 3;
+        let root_shift = granule + (3 - start) * stride;
+        if bits <= root_shift || bits > (root_shift + stride + 4).min(48) || ipa >> bits != 0 {
+            return Err(fault(0));
+        }
+        let table_mask = (1u64 << pa_bits) - 1;
+        let root_mask = (1u64 << (bits - root_shift + 3)) - 1;
+        let mut table = self.ttbr & 0x0000_ffff_ffff_ffff & !root_mask & !1;
+        let access_kind = if table_walk { Access::Read } else { access };
+        for level in start..=3 {
+            if table & !table_mask != 0 {
+                return Err(fault(level as u8));
+            }
+            let shift = granule + (3 - level) * stride;
+            let index_bits = if level == start { bits - shift } else { stride };
+            let index = (ipa >> shift) & ((1u64 << index_bits) - 1);
+            let descriptor = read_descriptor(bus, slot, table + index * 8)
+                .ok_or_else(|| fault(0x14 + level as u8))?;
+            let is_table = descriptor & 2 != 0;
+            if descriptor & 1 == 0 || level == 0 && !is_table || level == 3 && !is_table {
+                return Err(fault(4 + level as u8));
+            }
+            let next = descriptor & 0x0000_ffff_ffff_f000;
+            if is_table && level < 3 {
+                table = next & !((1 << granule) - 1);
+                continue;
+            }
+            if descriptor & (1 << 10) == 0 {
+                return Err(fault(8 + level as u8));
+            }
+            let permitted = match access_kind {
+                Access::Read => descriptor & (1 << 6) != 0,
+                Access::Write => descriptor & (1 << 7) != 0,
+                Access::Fetch => descriptor & ((1 << 6) | (1 << 54)) == 1 << 6,
+            };
+            if !permitted {
+                return Err(fault(12 + level as u8));
+            }
+            let mask = (1u64 << shift) - 1;
+            let physical = (next & !mask) | (ipa & mask);
+            return if physical & !table_mask == 0 { Ok(physical) } else { Err(fault(level as u8)) };
+        }
+        Err(fault(7))
+    }
+
+    pub(super) fn combine(
+        &self, bus: &Bus, slot: usize, va: u64, access: Access,
+        stage1: Option<(&Stage1, usize, bool)>,
+    ) -> Result<u64, Fault> {
+        let ipa = if let Some((stage, level, user)) = stage1 {
+            stage.walk(va, access, user, level, |table| {
+                let physical = self.translate(bus, slot, table, va, access, true)?;
+                Ok(read_descriptor(bus, slot, physical))
+            })?
+        } else {
+            va
+        };
+        self.translate(bus, slot, ipa, va, access, false)
     }
 }
 

@@ -1960,7 +1960,7 @@ impl Machine {
             || crate::snapshot::arm32_version(&header).is_some()
             || crate::snapshot::rv64_version(&header).is_some()
             || &header == crate::snapshot::CORTEX_MAGIC
-            || &header == crate::snapshot::ARM64_MAGIC
+            || crate::snapshot::arm64_version(&header).is_some()
         {
             Ok(())
         } else {
@@ -2386,7 +2386,7 @@ impl Machine {
         write().map_err(|error| error.to_string())
     }
 
-    fn read_arm64_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
+    fn read_arm64_snapshot(&mut self, input: &mut impl Read, version: u8) -> Result<(), String> {
         use crate::snapshot::{invalid, read_bool, read_text, read_words};
         let platform = self.arm64_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         let mut read = || -> std::io::Result<()> {
@@ -2407,7 +2407,7 @@ impl Machine {
             let [active, stop_when_halted, paused, hart_halted, single_step, step_blocking, pc_written] = flags;
             let flags = [active?, stop_when_halted?, paused?, hart_halted?, single_step?, step_blocking?, pc_written?];
             let mut arm64 = self.primary.arm64.as_ref().unwrap().clone();
-            arm64.load_snapshot(input)?;
+            arm64.load_snapshot(input, version)?;
             self.bus.load_arm_snapshot(input, 16, true)?;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.set_monitor_cpu_rate(rate).map_err(std::io::Error::other)?;
@@ -2485,8 +2485,8 @@ impl Machine {
         }
         let mut header = [0; 9];
         input.read_exact(&mut header).map_err(|error| error.to_string())?;
-        if &header == crate::snapshot::ARM64_MAGIC {
-            return self.read_arm64_snapshot(input);
+        if let Some(version) = crate::snapshot::arm64_version(&header) {
+            return self.read_arm64_snapshot(input, version);
         }
         if let Some(version) = crate::snapshot::arm32_version(&header) {
             return self.read_arm32_snapshot(input, version);

@@ -1,4 +1,4 @@
-use super::mmu::{Access, Fault, Stage1};
+use super::mmu::{Access, Fault, Stage1, Stage2};
 
 pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("MIDR_EL1", 0xd538_0000),
@@ -40,6 +40,9 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("SCTLR_EL3", 0xd53e_1000),
     ("SCR_EL3", 0xd53e_1100),
     ("HCR_EL2", 0xd53c_1100),
+    ("VTTBR_EL2", 0xd53c_2100),
+    ("VTCR_EL2", 0xd53c_2140),
+    ("HPFAR_EL2", 0xd53c_6080),
     ("VBAR_EL1", 0xd538_c000),
     ("VBAR_EL2", 0xd53c_c000),
     ("VBAR_EL3", 0xd53e_c000),
@@ -76,6 +79,8 @@ pub(super) struct System {
     esr: [u64; 4],
     far: [u64; 4],
     translations: [Stage1; 4],
+    stage2: Stage2,
+    hpfar: u64,
     sp: [u64; 4],
     coprocessor_control: [u64; 3],
     thread_id: [u64; 3],
@@ -102,6 +107,8 @@ impl Default for System {
             esr: [0; 4],
             far: [0; 4],
             translations: std::array::from_fn(|_| Stage1::default()),
+            stage2: Stage2::default(),
+            hpfar: 0,
             sp: [0; 4],
             coprocessor_control: [0; 3],
             thread_id: [0; 3],
@@ -153,10 +160,10 @@ impl System {
                 ],
             )?;
         }
-        Ok(())
+        write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])
     }
 
-    pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
+    pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
         use crate::snapshot::{invalid, read_bool, read_words};
         let [
             midr,
@@ -207,6 +214,8 @@ impl System {
             stage.ttbr = [low, high];
             stage.memory_attributes = attributes;
         }
+        [self.stage2.control, self.stage2.ttbr, self.hpfar] =
+            if version >= 2 { read_words(input)? } else { [0; 3] };
         Ok(())
     }
 
@@ -258,6 +267,10 @@ impl System {
         (self.sctlr[regime] & 1 != 0).then_some((&self.translations[regime], regime, level == 0))
     }
 
+    pub(super) fn stage2(&self) -> Option<&Stage2> {
+        (self.el2 && self.level() < 2 && !self.secure() && self.hcr & 1 != 0).then_some(&self.stage2)
+    }
+
     pub(super) fn trap_fp_access(&mut self, pc: u64, flags: u8) -> Option<u64> {
         let source = self.level();
         let fpen = (self.coprocessor_control[0] >> 20) & 3;
@@ -280,7 +293,7 @@ impl System {
 
     pub(super) fn memory_abort(&mut self, fault: Fault, pc: u64, flags: u8) -> u64 {
         let source = self.level();
-        let target = source.max(1);
+        let target = if fault.stage2.is_some() { 2 } else { source.max(1) };
         let execute = fault.access == Access::Fetch;
         let same = u64::from(source == target);
         let class = if execute { 0x20 } else { 0x24 } | same;
@@ -288,6 +301,10 @@ impl System {
             | (1 << 25)
             | u64::from(fault.status)
             | (u64::from(fault.access == Access::Write) << 6);
+        if let Some((ipa, walk)) = fault.stage2 {
+            self.hpfar = (ipa >> 8) & 0x0000_00ff_ffff_fff0;
+            self.esr[target] |= u64::from(walk) << 7;
+        }
         self.far[target] = fault.address;
         self.enter(target, pc, flags)
     }
@@ -444,6 +461,9 @@ impl System {
             }
             0xd53e_1100 => (&mut self.scr, 0x3fff),
             0xd53c_1100 => (&mut self.hcr, u64::MAX),
+            0xd53c_2100 => (&mut self.stage2.ttbr, u64::MAX),
+            0xd53c_2140 => (&mut self.stage2.control, u64::MAX),
+            0xd53c_6080 => (&mut self.hpfar, 0x0000_00ff_ffff_fff0),
             0xd53c_1160 => (&mut self.hstr, 0xffff),
             0xd53b_4400 => (&mut self.fpcr, 0x07f7_9f00),
             0xd53b_4420 => (&mut self.fpsr, 0xf800_009f),

@@ -24,16 +24,9 @@ pub(crate) struct Cpu {
     system: system::System,
     nzcv: u8,
     wait: Wait,
-    memory_fault: Option<PendingFault>,
+    memory_fault: Option<mmu::Fault>,
     tlb: mmu::Cache,
     pub(crate) timer: Option<timer::Timer>,
-}
-
-#[derive(Clone, Copy)]
-struct PendingFault {
-    address: u64,
-    access: mmu::Access,
-    status: u8,
 }
 
 impl Default for Cpu {
@@ -171,6 +164,9 @@ impl Cpu {
         address: u64,
         access: mmu::Access,
     ) -> Result<u64, mmu::Fault> {
+        if let Some(stage2) = self.system.stage2() {
+            return stage2.combine(bus, slot, address, access, self.system.translation());
+        }
         self.system
             .translation()
             .map_or(Ok(address), |(stage, level, user)| {
@@ -186,12 +182,14 @@ impl Cpu {
         width: usize,
         access: mmu::Access,
     ) -> Result<u64, String> {
-        let Some((stage, level, user)) = self.system.translation() else {
+        let stage1 = self.system.translation();
+        let physical = if let Some(stage2) = self.system.stage2() {
+            stage2.combine(bus, slot, address, access, stage1)
+        } else if let Some((stage, level, user)) = stage1 {
+            self.tlb.translate(bus, slot, stage, level, user, address, access)
+        } else {
             return Ok(address);
         };
-        let physical = self
-            .tlb
-            .translate(bus, slot, stage, level, user, address, access);
         let physical = self.record_fault(physical)?;
         if address & 0xfff > 0x1000 - width as u64 {
             let end = address.wrapping_add((width - 1) as u64);
@@ -208,11 +206,7 @@ impl Cpu {
 
     fn record_fault<T>(&mut self, result: Result<T, mmu::Fault>) -> Result<T, String> {
         result.map_err(|fault| {
-            self.memory_fault = Some(PendingFault {
-                address: fault.address,
-                access: fault.access,
-                status: fault.status,
-            });
+            self.memory_fault = Some(fault);
             format!("AArch64 translation fault at {:#x}", fault.address)
         })
     }
@@ -240,21 +234,8 @@ impl Cpu {
         output: &mut impl Write,
     ) -> Result<Step, String> {
         let result = self.step_guest(bus, slot, output);
-        if let Some(PendingFault {
-            address,
-            access,
-            status,
-        }) = self.memory_fault.take()
-        {
-            self.pc = self.system.memory_abort(
-                mmu::Fault {
-                    address,
-                    access,
-                    status,
-                },
-                self.pc,
-                self.nzcv,
-            );
+        if let Some(fault) = self.memory_fault.take() {
+            self.pc = self.system.memory_abort(fault, self.pc, self.nzcv);
             return Ok(Step::Trap);
         }
         result

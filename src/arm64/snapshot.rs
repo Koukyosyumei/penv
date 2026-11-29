@@ -26,7 +26,7 @@ impl Cpu {
         Ok(())
     }
 
-    pub(crate) fn load_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+    pub(crate) fn load_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
         let [pc, nzcv, wait, timer] = read_words(input)?;
         if nzcv > 15 || read_bool(timer)? != self.timer.is_some() || !pc.is_multiple_of(4) {
             return Err(invalid("invalid AArch64 snapshot CPU configuration"));
@@ -44,7 +44,7 @@ impl Cpu {
             let [low, high] = read_words(input)?;
             *destination = u128::from(low) | (u128::from(high) << 64);
         }
-        self.system.load_snapshot(input)?;
+        self.system.load_snapshot(input, version)?;
         if let Some(timer) = &mut self.timer {
             timer.load_snapshot(input)?;
         }
