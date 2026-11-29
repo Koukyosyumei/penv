@@ -162,6 +162,9 @@ impl Cpu {
                 };
                 self.write(rd, value, wide, false);
             }
+            word if word & 0x3fa0_7c00 == 0x08a0_7c00 || word & 0xbfa0_7c00 == 0x0820_7c00 => {
+                self.compare_and_swap(bus, slot, word)?;
+            }
             word if word & 0x3f80_0000 == 0x0800_0000 => {
                 self.exclusive(bus, slot, word)?;
             }
@@ -202,6 +205,43 @@ impl Cpu {
         }
         self.pc = next;
         Ok(Step::Retired)
+    }
+
+    fn compare_and_swap(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
+        let paired = word & (1 << 23) == 0;
+        let width = if paired {
+            4 << (word >> 30)
+        } else {
+            1 << (word >> 30)
+        };
+        let count = if paired { 2 * width } else { width };
+        let target = word & 31;
+        let expected = word >> 16 & 31;
+        let address = self.read(word >> 5 & 31, true);
+        if !address.is_multiple_of(count as u64) || (paired && (target | expected) & 1 != 0) {
+            return Err(format!("invalid AArch64 compare-and-swap at {address:#x}"));
+        }
+        // Renode's store table invalidates other cores' reservations on both outcomes.
+        let bytes = bus
+            .cpu_memory64(slot, address, count)
+            .ok_or_else(|| format!("unmapped AArch64 compare-and-swap at {address:#x}"))?;
+        let first = unpack(&bytes[..width]);
+        let second = paired.then(|| unpack(&bytes[width..]));
+        let mask = u64::MAX >> (64 - width * 8);
+        let matches = self.read(expected, false) & mask == first
+            && second.is_none_or(|value| self.read(expected + 1, false) & mask == value);
+        if matches {
+            bytes[..width].copy_from_slice(&self.read(target, false).to_le_bytes()[..width]);
+            if paired {
+                bytes[width..]
+                    .copy_from_slice(&self.read(target + 1, false).to_le_bytes()[..width]);
+            }
+        }
+        self.write(expected, first, width == 8, false);
+        if let Some(second) = second {
+            self.write(expected + 1, second, width == 8, false);
+        }
+        Ok(())
     }
 
     fn memory_pair(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
