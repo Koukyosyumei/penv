@@ -1041,6 +1041,9 @@ enum Action {
     CreateVirtualConsole(String),
     LoadSeggerRtt,
     SetupSeggerRtt(String, [bool; 5]),
+    NxpAudioFile(String, PathBuf, bool, bool),
+    NxpMicfilSamples(String, PathBuf, bool, u8, u32, Vec<u8>),
+    NxpVoiceActivity(String, bool),
     RzgAdxl345(String, String, u16),
     RzgButton(String, String, usize),
     RzgAdxl345Sample(String, [i16; 3], i32),
@@ -1466,7 +1469,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SetEmulationPaused(_)
                     | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..)
-                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
+                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
@@ -2455,6 +2458,11 @@ fn run_commands<'a>(
                 Ok(None)
             }
             Action::SetupSeggerRtt(name, options) => machine.setup_segger_rtt(name, *options).map(|()| None),
+            Action::NxpAudioFile(target, path, write, little) => machine.bus.nxp_audio(target)?
+                .set_file(path, *write, *little).map(|()| None),
+            Action::NxpMicfilSamples(target, path, little, depth, rate, channels) => machine.bus.nxp_audio(target)?
+                .load_microphone_samples(path, *little, *depth, *rate, channels).map(|()| None),
+            Action::NxpVoiceActivity(target, detected) => machine.bus.nxp_voice_event(target, *detected).map(|()| None),
             Action::RzgButton(parent, name, pin) => machine.bus.add_rzg_button(parent, name, *pin).map(|()| None),
             Action::RzgAdxl345(controller, name, address) =>
                 machine.bus.attach_rzg_adxl345(controller, name.clone(), *address).map(|()| None),
@@ -7712,6 +7720,24 @@ fn execute(
             )),
         [target, property @ ("APBClockFrequency" | "RootClockFrequency")] if !matches!(*target, "cpu" | "sysbus.cpu") =>
             Some(Action::EgisSysconProperty(resolve(target)?.into(), (*property).into())),
+        [target, method @ ("SetInputFile" | "SetOutputFile"), value, little] => {
+            let path = snapshot_path(value, monitor_origin(variables), variables)?;
+            Some(Action::NxpAudioFile(resolve(target)?.into(), path, *method == "SetOutputFile", parse_tester_bool(resolve(little)?)?))
+        }
+        [target, "LoadSamplesForDataChannels", value, little, depth, rate, channels @ ..] if !channels.is_empty() => {
+            let path = snapshot_path(value, monitor_origin(variables), variables)?;
+            let channels = channels.join(" ");
+            let channels = channels.trim().strip_prefix('[').and_then(|value| value.strip_suffix(']'))
+                .ok_or("MICFIL channels require a list of byte indices")?;
+            let channels = channels.split(',').map(|channel| {
+                u8::try_from(crate::parse_address(channel.trim())?).map_err(|_| String::from("invalid MICFIL channel"))
+            }).collect::<Result<Vec<_>, _>>()?;
+            let depth = u8::try_from(crate::parse_address(resolve(depth)?)?).map_err(|_| "invalid MICFIL bit depth")?;
+            Some(Action::NxpMicfilSamples(resolve(target)?.into(), path, parse_tester_bool(resolve(little)?)?,
+                depth, crate::parse_address(resolve(rate)?)?, channels))
+        }
+        [target, "SetVoiceActivityEvent", detected] =>
+            Some(Action::NxpVoiceActivity(resolve(target)?.into(), parse_tester_bool(resolve(detected)?)?)),
         ["machine", "CreateVirtualConsole", name] =>
             Some(Action::CreateVirtualConsole(monitor_string(resolve(name)?).unwrap_or_else(|| unquote(name).to_owned()))),
         ["setup_segger_rtt", console, options @ ..] if options.len() <= 5 => {
@@ -7960,7 +7986,7 @@ fn execute(
                         | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
-                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
+                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
                         | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)

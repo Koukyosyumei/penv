@@ -757,6 +757,7 @@ pub struct Bus {
     pub nvic: Option<Nvic>,
     nvic_mapped: bool,
     scoped_nvics: BTreeMap<(usize, u32), (Nvic, SysTick, u32)>,
+    nxp_audio: Vec<crate::nxp_audio::Audio>,
     nxp_clocks: Vec<crate::nxp_clock::ClockControl>,
     nxp_syscons: Vec<crate::nxp_clock::SystemControl>,
     nxp_mus: Vec<crate::nxp_mu::MessagingUnit>,
@@ -3874,6 +3875,9 @@ impl Bus {
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
             || self.versatile_sics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Sic::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.nxp_audio.iter().any(|device| device.windows.iter().any(|&(base, _)| {
+                overlaps_range(start, end, base, crate::nxp_audio::Audio::SIZE)
+            }))
             || self.nxp_clocks.iter().any(|device| device.windows.iter().any(|&(base, _)| {
                 overlaps_range(start, end, base, crate::nxp_clock::ClockControl::SIZE)
             }))
@@ -5030,14 +5034,48 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn rzg_quiet_steps(&self, slot: usize, limit: u64) -> u64 {
+        if self.rzg_timers.is_empty() || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
+            || self.rzg_iics.iter().any(crate::arm32::rzg_iic::Iic::pending)
+            || self.nxp_audio.iter().any(crate::nxp_audio::Audio::running)
+            || self.nxp_os_timers.iter().any(crate::nxp_os_timer::OsTimer::pending)
+            || !self.rzg_cpu_actions.is_empty() || self.arm_sysctl_reset_requested
+        {
+            return 0;
+        }
+        let (nvic, systick) = if self.active_scoped_nvic == Some(slot) {
+            (self.nvic.as_ref(), self.systick.as_ref())
+        } else {
+            self.scoped_nvics.get(&(slot, crate::nvic::BASE))
+                .map_or((None, None), |(nvic, systick, _)| (Some(nvic), Some(systick)))
+        };
+        if nvic.is_none_or(Nvic::has_wake_event)
+            || systick.is_some_and(|timer| timer.pending_exceptions() != 0 || timer.quiet_steps(u64::MAX) != u64::MAX)
+        {
+            return 0;
+        }
+        let deadline = self.rzg_timers.iter().try_fold(None, |deadline: Option<u128>, timer| {
+            Ok::<_, ()>(match (deadline, timer.quiet_deadline()?) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            })
+        });
+        let Ok(Some(deadline)) = deadline else { return 0; };
+        let at_step = (deadline.saturating_sub(self.monitor_clock_ns) * u128::from(self.monitor_step_hz()))
+            .div_ceil(1_000_000_000);
+        let now = u128::from(self.uart_clock_step.wrapping_sub(self.monitor_clock_step));
+        (at_step.saturating_sub(now + 1).min(u128::from(limit))) as u64
+    }
+
     pub(crate) fn rzg_timer_running(&self) -> bool {
         self.rzg_timers.iter().any(crate::arm32::rzg_timer::Timer::clocked)
             || self.rzg_scifas.iter().any(|uart| uart.deadline().is_some())
             || self.rzg_iics.iter().any(crate::arm32::rzg_iic::Iic::pending)
             || self.nxp_os_timers.iter().any(crate::nxp_os_timer::OsTimer::pending)
+            || self.nxp_audio.iter().any(crate::nxp_audio::Audio::running)
     }
 
-    pub(crate) fn advance_rzg_timers(&mut self) {
+    pub(crate) fn advance_rzg_timers(&mut self, output: &mut impl Write) {
         if !self.rzg_timer_running() {
             return;
         }
@@ -5050,6 +5088,18 @@ impl Bus {
             }
             if signals != 0 {
                 self.pulse_rzg_timer(index, signals);
+            }
+        }
+        for index in 0..self.nxp_audio.len() {
+            if self.nxp_audio[index].running() {
+                self.nxp_audio[index].advance(now);
+                for route in 0..self.nxp_audio[index].dma_routes.len() {
+                    let (signal, (mux, peripheral)) = self.nxp_audio[index].dma_routes[route];
+                    if self.nxp_audio[index].dma(signal) {
+                        self.nxp_dma_request(mux, peripheral, output);
+                    }
+                }
+                self.refresh_nxp_audio_irq(index);
             }
         }
         for index in 0..self.nxp_os_timers.len() {
@@ -5801,6 +5851,36 @@ impl Bus {
     pub(crate) fn scoped_nvic_slot(&self, target: &str) -> Option<usize> {
         let bare = target.strip_prefix("sysbus.").unwrap_or(target);
         self.scoped_nvic_names.iter().find_map(|(&slot, name)| (bare == name).then_some(slot))
+    }
+
+    pub(crate) fn map_nxp_audio(&mut self, device: crate::nxp_audio::Audio) -> Result<(), String> {
+        for &(base, slot) in &device.windows {
+            self.check_scoped_peripheral_range(base, crate::nxp_audio::Audio::SIZE, slot.map_or(0, |slot| 1 << slot))?;
+        }
+        self.nxp_audio.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn nxp_audio(&mut self, target: &str) -> Result<&mut crate::nxp_audio::Audio, String> {
+        let name = target.trim_start_matches("sysbus.");
+        self.nxp_audio.iter_mut().find(|device| device.name == name).ok_or_else(|| format!("unknown NXP audio device {target:?}"))
+    }
+
+    pub(crate) fn nxp_voice_event(&mut self, target: &str, detected: bool) -> Result<(), String> {
+        let name = target.trim_start_matches("sysbus.");
+        let index = self.nxp_audio.iter().position(|device| device.name == name)
+            .ok_or_else(|| format!("unknown NXP audio device {target:?}"))?;
+        self.nxp_audio[index].trigger_voice(detected)?;
+        self.refresh_nxp_audio_irq(index);
+        Ok(())
+    }
+
+    fn refresh_nxp_audio_irq(&mut self, index: usize) {
+        for route in 0..self.nxp_audio[index].irq_routes.len() {
+            let (signal, (slot, irq)) = self.nxp_audio[index].irq_routes[route];
+            let high = self.nxp_audio[index].irq(signal);
+            self.route_level_interrupt(crate::arm32::rzg_timer::IrqRoute::Nvic { slot, line: irq.into() }, high);
+        }
     }
 
     pub(crate) fn map_nxp_clock(&mut self, device: crate::nxp_clock::ClockControl) -> Result<(), String> {
@@ -10758,6 +10838,13 @@ impl Bus {
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
+        if let Some((index, offset)) = self.nxp_audio.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let value = self.nxp_audio[index].read(offset, N);
+            self.refresh_nxp_audio_irq(index);
+            return Ok(value);
+        }
         if let Some((device, offset)) = self.nxp_clocks.iter().find_map(|device| {
             device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (device, offset))
         }) {
@@ -12141,6 +12228,14 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.nxp_audio.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
+        }) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.nxp_audio[index].write(offset, width, value, now);
+            self.refresh_nxp_audio_irq(index);
             return Ok(());
         }
         if width == 4 && let Some((device, offset)) = self.nxp_clocks.iter_mut().find_map(|device| {

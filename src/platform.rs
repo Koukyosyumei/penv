@@ -306,7 +306,11 @@ fn parse(
     let mut remainder = None;
     while let Some((index, raw)) = remainder.take().or_else(|| lines.next()) {
         if multiline_script {
-            if raw.contains("'''") {
+            let (_, property) = current.as_mut().and_then(|entry: &mut Entry| entry.body.last_mut())
+                .ok_or_else(|| format!("{}:{}: script has no declaration", path.display(), index + 1))?;
+            property.push('\n');
+            property.push_str(raw);
+            if raw.trim() == "'''" {
                 multiline_script = false;
             }
             continue;
@@ -4356,16 +4360,31 @@ fn map_sysbus_ranges(entry: &Entry, bus: &mut Bus, root: &Path, assets: Option<&
             (crate::parse_address64(start).map_err(|e| error(&e))?, crate::parse_address64(size).map_err(|e| error(&e))?)
         };
         let tail = tail.trim();
+        let tag_arguments = || -> Result<(&str, Option<u64>, bool), String> {
+            let (name, options) = tail.strip_prefix('"').and_then(|quoted| quoted.split_once('"'))
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| error("expected a quoted bus tag name"))?;
+            let mut default = None;
+            let mut silent = None;
+            for option in options.split_whitespace() {
+                if let Some(value) = option.strip_prefix("silent=") {
+                    if silent.is_some() {
+                        return Err(error("duplicate Tag silent option"));
+                    }
+                    silent = Some(boolean_value(value).ok_or_else(|| error("invalid Tag silent option"))?);
+                } else if default.is_none() {
+                    default = Some(crate::parse_address64(option).map_err(|e| error(&e))?);
+                } else {
+                    return Err(error("unexpected Tag argument"));
+                }
+            }
+            Ok((name, default, silent.unwrap_or(false)))
+        };
         if command == "Tag" && (u32::try_from(start).is_err()
             || start.checked_add(size).is_some_and(|end| end > 1 << 32))
         {
-            let (_, default) = tail.strip_prefix('"').and_then(|quoted| quoted.split_once('"'))
-                .filter(|(name, _)| !name.is_empty())
-                .ok_or_else(|| error("expected a quoted bus tag name"))?;
-            let value = if default.trim().is_empty() { 0 } else {
-                crate::parse_address64(default.trim()).map_err(|e| error(&e))?
-            };
-            bus.map_high_bus_tag(start, size, value).map_err(|e| error(&e))?;
+            let (_, default, _) = tag_arguments()?;
+            bus.map_high_bus_tag(start, size, default.unwrap_or(0)).map_err(|e| error(&e))?;
             continue;
         }
         let start = u32::try_from(start).map_err(|_| error("invalid 32-bit sysbus range start"))?;
@@ -4373,15 +4392,11 @@ fn map_sysbus_ranges(entry: &Entry, bus: &mut Bus, root: &Path, assets: Option<&
         match command {
             "SilenceRange" if tail.is_empty() => bus.map_silencer(start, size),
             "Tag" => {
-                let (name, default) = tail.strip_prefix('"')
-                    .and_then(|quoted| quoted.split_once('"'))
-                    .filter(|(name, _)| !name.is_empty())
-                    .ok_or_else(|| error("expected a quoted bus tag name"))?;
-                if default.trim().is_empty() {
+                let (name, default, silent) = tag_arguments()?;
+                if default.is_none() && !silent {
                     bus.map_tag(start, size)
                 } else {
-                    let default = crate::parse_address64(default.trim()).map_err(|detail| error(&detail))?;
-                    bus.tag_named(start, size, default, false, name, false)
+                    bus.tag_named(start, size, default.unwrap_or(0), false, name, silent)
                 }
             }
             _ => return Err(error("expected SilenceRange or Tag")),

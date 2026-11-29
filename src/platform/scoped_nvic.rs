@@ -107,7 +107,8 @@ pub(super) fn construct(
             | "I2C.S32K3XX_LowPowerInterIntegratedCircuit" | "Mocks.EchoI2CDevice" | "Timers.NXP_OsTimer"
             | "DMA.NXP_eDMA" | "DMA.NXP_eDMA_Channels" | "DMA.IMXRT700_DmaMux"
             | "Miscellaneous.IMXRT700_MessagingUnit" | "Miscellaneous.IMXRT700_ClockControl"
-            | "Miscellaneous.IMXRT700_SYSCON0" | "Miscellaneous.IMXRT700_SYSCON1" | "Timers.IMXRT700_OSC32KNP" => {}
+            | "Miscellaneous.IMXRT700_SYSCON0" | "Miscellaneous.IMXRT700_SYSCON1" | "Timers.IMXRT700_OSC32KNP"
+            | "Sound.IMXRT700_SAI" | "Sound.IMXRT700_MICFIL" | "Python.PythonPeripheral" => {}
             "" if entry.name == "sysbus" => {}
             _ => {
                 return Err(entry.error("unsupported peripheral in multicore Cortex-M platform"));
@@ -390,6 +391,12 @@ pub(super) fn construct(
             }
         }
     }
+    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "Sound.IMXRT700_SAI" | "Sound.IMXRT700_MICFIL")) {
+        map_audio(&mut machine, entry, entries)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Python.PythonPeripheral") {
+        map_python(&mut machine, entry, root)?;
+    }
     for entry in entries.iter().filter(|entry| entry.model == "Miscellaneous.IMXRT700_MessagingUnit") {
         map_messaging_unit(&mut machine, entry)?;
     }
@@ -563,4 +570,77 @@ fn map_messaging_unit(machine: &mut Machine, entry: &Entry) -> Result<(), String
         }
     }
     machine.bus.map_nxp_mu(MessagingUnit::new(windows, routes))
+}
+
+
+fn map_audio(machine: &mut Machine, entry: &Entry, entries: &[Entry]) -> Result<(), String> {
+    use crate::repl_parser::{IrqEnd, irq_connection};
+    let microphone = entry.model == "Sound.IMXRT700_MICFIL";
+    let windows = registrations(entry)?.into_iter().map(|registration| {
+        let (base, context) = bus_point(entry, registration)?;
+        let slot = context.map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
+        Ok((u32::try_from(base).map_err(|_| entry.error("audio peripheral address exceeds 32 bits"))?, slot))
+    }).collect::<Result<_, String>>()?;
+    let (properties, connections): (Vec<_>, Vec<_>) = entry.body.iter().cloned().partition(|(_, line)| !line.contains("->"));
+    let fields = super::keys_in(entry, &properties, &["clockRootFrequencyHz"])?;
+    let clock = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(24_576_000);
+    if clock == 0 {
+        return Err(entry.error("invalid audio peripheral clock"));
+    }
+    let mut irq_routes = Vec::new();
+    let mut dma_routes = Vec::new();
+    for (_, line) in &connections {
+        let wire = irq_connection(line)?;
+        let (dma, signal) = match wire.sources.as_deref() {
+            None | Some([IrqEnd::Property("IRQ")]) => (false, 0),
+            Some([IrqEnd::Property("HWVAD")]) if microphone => (false, 1),
+            Some([IrqEnd::Property("DmaRequest")]) if microphone => (true, 0),
+            Some([IrqEnd::Property("DmaReceiveRequest")]) if !microphone => (true, 0),
+            Some([IrqEnd::Property("DmaTransmitRequest")]) if !microphone => (true, 1),
+            _ => return Err(entry.error("unknown audio interrupt source")),
+        };
+        for destination in wire.destinations {
+            let [IrqEnd::Number(line)] = destination.groups.as_slice() else {
+                return Err(entry.error("expected one audio request destination"));
+            };
+            if dma {
+                let local = destination.local.filter(|_| entries.iter().any(|mux| mux.name == destination.name && mux.model == "DMA.IMXRT700_DmaMux"));
+                let mux = local.ok_or_else(|| entry.error("unknown audio DMA request destination"))?;
+                if *line >= 128 {
+                    return Err(entry.error("invalid audio DMA request"));
+                }
+                dma_routes.push((signal, (mux, *line as u8)));
+            } else {
+                let slot = machine.bus.scoped_nvic_slot(destination.name)
+                    .ok_or_else(|| entry.error("unknown audio IRQ destination"))?;
+                if destination.local.is_some() || *line as usize >= crate::nvic::IRQ_LINES {
+                    return Err(entry.error("invalid audio interrupt line"));
+                }
+                irq_routes.push((signal, (slot, *line as u8)));
+            }
+        }
+    }
+    machine.bus.map_nxp_audio(crate::nxp_audio::Audio::new(entry.name.clone(), windows, irq_routes, dma_routes, clock, microphone))
+}
+
+fn map_python(machine: &mut Machine, entry: &Entry, root: &std::path::Path) -> Result<(), String> {
+    let fields = keys(entry, &["size", "script", "filename", "initable"])?;
+    let field = |name| fields.iter().find_map(|&(key, value)| (key == name).then_some(value));
+    let size = field("size").map(number).transpose()?.ok_or_else(|| entry.error("Python peripheral requires a size"))?;
+    let initable = match field("initable") {
+        Some("true") => true,
+        None | Some("false") => false,
+        _ => return Err(entry.error("invalid Python peripheral initable flag")),
+    };
+    let source = match (field("script"), field("filename")) {
+        (Some(value), None) => super::multiline_value(value).or_else(|| crate::repl_syntax::quoted_string(value))
+            .ok_or_else(|| entry.error("expected a quoted Python peripheral script"))?,
+        (None, Some(value)) => {
+            let path = crate::repl_syntax::quoted_string(value).ok_or_else(|| entry.error("expected a Python script filename"))?;
+            std::fs::read_to_string(root.join(path)).map_err(|error| entry.error(&error.to_string()))?
+        }
+        _ => return Err(entry.error("Python peripheral requires one script source")),
+    };
+    let (base, _) = super::sysbus_range(entry, size)?;
+    machine.bus.map_pydev(&source, base, size, initable)
 }

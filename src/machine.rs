@@ -2943,7 +2943,7 @@ impl Machine {
     }
 
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        if self.bus.has_redirects() {
+        if self.bus.has_redirects() && self.primary.arm32.is_none() {
             return Err("unsupported snapshot platform with bus redirects".into());
         }
         if self.boot_memory_cleared {
@@ -3670,6 +3670,27 @@ impl Machine {
         (quiet, if period.is_some() { quiet } else { 0 })
     }
 
+    fn mixed_cortex_m_quiet_steps(&self, remaining: u64) -> u64 {
+        if self.primary.arm64.is_none() || remaining <= 1
+            || self.cpu_paused || self.cpu_halted || self.cpu_clock_stopped
+            || self.profile.is_some() || self.pc_trace.is_some() || !self.rtt_hooks.is_empty()
+            || !self.python_hooks.is_empty() || self.recorder.is_some() || !self.replay.is_empty()
+            || !self.inputs.is_empty() || !self.reset_steps.is_empty() || !self.button_events.is_empty()
+            || !self.adc_events.is_empty() || !self.adxl_events.is_empty() || !self.uart_device_events.is_empty()
+            || self.frame_wait_trigger.is_some()
+        {
+            return 0;
+        }
+        let mut running = std::iter::once(&self.primary).chain(&self.secondary).filter(|hart| {
+            !hart.monitor_halted && !hart.monitor_paused && !hart.reset_held && self.halted & (1 << hart.slot) == 0
+        });
+        let Some(hart) = running.next() else { return 0; };
+        if running.next().is_some() || hart.monitor_single_step || !hart.thumb.as_ref().is_some_and(Thumb::sleeping) {
+            return 0;
+        }
+        self.bus.rzg_quiet_steps(hart.slot, remaining)
+    }
+
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
         if self.bus.rzg_timer_running() || remaining <= 1
             || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
@@ -3739,7 +3760,10 @@ impl Machine {
             // Give newly delivered host events a regular scheduler cycle
             // before considering an idle span.
             let (quiet, repeated) = if selected.is_none() && remaining != limit {
-                let arm = if ethernet_link { 0 } else { self.arm_quiet_steps(remaining) };
+                let arm = if ethernet_link { 0 } else {
+                    let mixed = self.mixed_cortex_m_quiet_steps(remaining);
+                    if mixed == 0 { self.arm_quiet_steps(remaining) } else { mixed }
+                };
                 if arm == 0 {
                     self.stm32_quiet_steps(remaining)
                 } else {
@@ -3787,7 +3811,7 @@ impl Machine {
                 .grant_until(self.time_source.elapsed().saturating_add(1));
             self.elapsed_steps = self.elapsed_steps.wrapping_add(1);
             self.bus.uart_clock_step = self.elapsed_steps;
-            self.bus.advance_rzg_timers();
+            self.bus.advance_rzg_timers(output);
             while let Some(index) = self
                 .uart_device_events
                 .iter()

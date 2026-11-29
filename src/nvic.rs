@@ -599,7 +599,7 @@ impl Nvic {
 
     pub(crate) fn has_wake_event(&self) -> bool {
         self.pending_event || self.hardfault_pending || self.reset_requested
-            || self.enabled.iter().zip(self.pending).any(|(&enabled, pending)| enabled & pending != 0)
+            || self.enabled.iter().zip(self.pending_exceptions()).any(|(&enabled, pending)| enabled & pending != 0)
     }
 
     pub fn signal_pending_event(&mut self) {

@@ -123,6 +123,22 @@ impl Timer {
         }
     }
 
+    pub(crate) fn quiet_deadline(&self) -> Result<Option<u128>, ()> {
+        match &self.state {
+            TimerState::General(timer) if timer.enabled => {
+                let distance = if timer.mode & 2 != 0 {
+                    timer.compare.wrapping_sub(timer.count)
+                } else {
+                    timer.count
+                };
+                let tick = timer.tick + u128::from(distance) + 1;
+                Ok(Some((tick * 1_000_000_000).div_ceil(u128::from(timer.clock))))
+            }
+            _ if self.clocked() => Err(()),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn advance(&mut self, now: u128) -> u128 {
         match &mut self.state {
             TimerState::General(timer) => u128::from(timer.advance(now)),
