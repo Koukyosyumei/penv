@@ -506,6 +506,7 @@ pub struct Bus {
     pub(crate) arm_events: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
     arm_gic_slots: Vec<usize>,
+    arm_r5_tcm: std::collections::BTreeMap<(usize, usize), u32>,
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
@@ -1118,6 +1119,26 @@ impl Bus {
         let base = u32::try_from(alias.base).map_err(|_| "ARM TCM exceeds 32-bit address space")?;
         alias.arm_tcm = Some(ArmTcm { index, register: base | size | 3, reset_address: alias.base });
         Ok(())
+    }
+
+    pub(crate) fn register_r5_tcm(&mut self, cpu: usize, interface: usize, base: u64, size: usize) -> Result<(), String> {
+        let base = u32::try_from(base).map_err(|_| "Cortex-R5 TCM exceeds 32-bit address space")?;
+        if interface >= 2 || base & 4095 != 0 || size < 512 || !size.is_power_of_two()
+            || self.arm_r5_tcm.contains_key(&(cpu, interface))
+        {
+            return Err("invalid or duplicate Cortex-R5 TCM registration".into());
+        }
+        self.arm_r5_tcm.insert((cpu, interface), base | ((size / 512).trailing_zeros() << 2) | 1);
+        Ok(())
+    }
+
+    pub(crate) fn r5_tcm_register(&self, cpu: usize, interface: usize, value: Option<u32>) -> Option<Option<u32>> {
+        let register = self.arm_r5_tcm.get(&(cpu, interface)).copied().unwrap_or(0);
+        match value {
+            None => Some(Some(register)),
+            Some(value) if value == register => Some(None),
+            _ => None,
+        }
     }
 
     pub(crate) fn fill_arm_memory(&mut self, backing: usize, pattern: &[u8]) {

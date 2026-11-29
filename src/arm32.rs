@@ -1752,6 +1752,15 @@ impl Cpu {
             && let Some(reply) = self
                 .access_cp15(key, write.then_some(registers[rd]))
                 .or_else(|| {
+                    if matches!(self.model.as_str(), "cortex-r5" | "cortex-r5f")
+                        && matches!(key, 0x0009_0001 | 0x0009_0021)
+                    {
+                        bus.r5_tcm_register(slot, ((key >> 5) & 1) as usize, write.then_some(registers[rd]))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
                     self.is_v8r()
                         .then(|| {
                             Self::access_tcm_register(

@@ -49,6 +49,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     let mut affinities = Vec::new();
     let mut cpu_controllers = Vec::new();
     let mut tcm = Vec::new();
+    let mut r5_tcm = Vec::new();
     for (hart, entry) in cpus.iter().enumerate() {
         let cluster = cluster_path(entries, entry)?;
         let (properties, init) = split_init(entry);
@@ -101,7 +102,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             .ok_or_else(|| entry.error("missing quoted ARMv7 cpuType"))?;
         let profile = match (entry.model.as_str(), model.as_str()) {
             ("CPU.ARMv7A", "cortex-a7" | "cortex-a9" | "cortex-a15") => Profile::Application,
-            ("CPU.ARMv7R", "cortex-r4" | "cortex-r5" | "cortex-r7" | "cortex-r8") => {
+            ("CPU.ARMv7R", "cortex-r4" | "cortex-r5" | "cortex-r5f" | "cortex-r7" | "cortex-r8") => {
                 Profile::RealTime
             }
             ("CPU.ARMv8R", "cortex-r52") if controller.is_some() => Profile::RealTimeV8,
@@ -138,6 +139,15 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 ["IsHalted", "true"] => cpu.monitor_halted = true,
                 ["ExecutionMode", "SingleStep"] => single_step = Some(true),
                 ["ExecutionMode", "Continuous"] => single_step = Some(false),
+                ["RegisterTCMRegion", memory, interface, region]
+                    if cpu.arm32.as_ref().is_some_and(|cpu| matches!(cpu.model.as_str(), "cortex-r5" | "cortex-r5f")) =>
+                {
+                    let interface = number(interface).map_err(|error| entry.error(&error))? as usize;
+                    if number(region).map_err(|error| entry.error(&error))? != 0 {
+                        return Err(entry.error("unsupported Cortex-R5 TCM region index"));
+                    }
+                    r5_tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), interface));
+                }
                 ["RegisterTCMRegion", memory, index] if cpu.arm32.as_deref().is_some_and(Cpu::is_v8r) => {
                     let index = number(index).map_err(|error| entry.error(&error))? as usize;
                     tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), index));
@@ -161,7 +171,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
             "CPU.Cluster" => {}
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
-                map_memory(&mut machine, entry, &mut tcm)?;
+                map_memory(&mut machine, entry, &mut tcm, &mut r5_tcm)?;
                 mapped = true;
             }
             "UART.PL011" | "UART.Cadence_UART" => {
@@ -194,7 +204,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
     }
-    if let Some((_, memory, _)) = tcm.first() {
+    if let Some((_, memory, _)) = tcm.first().or_else(|| r5_tcm.first()) {
         return Err(format!(
             "ARM TCM {memory:?} has no corresponding CPU-scoped registration"
         ));
@@ -500,6 +510,7 @@ fn map_memory(
     machine: &mut Machine,
     entry: &Entry,
     tcm: &mut Vec<(usize, String, usize)>,
+    r5_tcm: &mut Vec<(usize, String, usize)>,
 ) -> Result<(), String> {
     let (properties, init) = split_init(entry);
     let fields = keys_in(entry, properties, &["size"])?;
@@ -600,6 +611,13 @@ fn map_memory(
             .bus
             .map_alias64(backing, address, size, 0, mask, cluster)
             .map_err(|error| entry.error(&error))?;
+        if let Some(request) = r5_tcm.iter()
+            .position(|(slot, memory, _)| !cluster && *memory == entry.name && mask == 1 << slot)
+        {
+            let (slot, _, interface) = r5_tcm.remove(request);
+            machine.bus.register_r5_tcm(slot, interface, address, size)
+                .map_err(|error| entry.error(&error))?;
+        }
         if let Some(request) = tcm
             .iter()
             .position(|(slot, memory, _)| !cluster && *memory == entry.name && mask == 1 << slot)
