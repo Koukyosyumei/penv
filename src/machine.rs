@@ -1292,10 +1292,11 @@ impl Machine {
     pub(crate) fn monitor_step_native_cpu(&mut self, name: &str, steps: u64, output: &mut impl Write)
         -> Result<(Stop, u64), String>
     {
-        let index = std::iter::once(&self.primary).chain(&self.secondary)
-            .position(|hart| hart.name.as_deref() == Some(name) && hart.thumb.is_none())
-            .ok_or_else(|| format!("unknown CPU {name:?}"))?;
-        let hart = self.hart_mut(index);
+        let hart = self.named_hart(name)?;
+        if hart.thumb.is_some() {
+            return Err(format!("CPU {name:?} requires Cortex-M stepping"));
+        }
+        let index = hart.slot;
         if hart.monitor_halted {
             return Ok((Stop::Limit, 0));
         }
