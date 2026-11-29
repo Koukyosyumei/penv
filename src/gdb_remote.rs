@@ -6,6 +6,7 @@ use crate::machine::Machine;
 
 pub(crate) struct Server {
     listener: TcpListener,
+    logging: bool,
     client: Option<Client>,
     architecture: Architecture,
 }
@@ -15,6 +16,7 @@ struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     running: bool,
+    logging: bool,
     selected: usize,
     continue_cpu: Option<usize>,
     breakpoints: std::collections::BTreeSet<u64>,
@@ -97,7 +99,18 @@ impl Server {
     pub(crate) fn bind(port: u16, architecture: Architecture) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture })
+        Ok(Self { listener, client: None, architecture, logging: false })
+    }
+
+    pub(crate) fn set_logging(&mut self, port: u16, enabled: bool) -> Result<(), String> {
+        if self.listener.local_addr().map_err(|error| error.to_string())?.port() != port {
+            return Err(format!("no GDB server listening on port {port}"));
+        }
+        self.logging = enabled;
+        if let Some(client) = &mut self.client {
+            client.logging = enabled;
+        }
+        Ok(())
     }
 
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
@@ -111,7 +124,7 @@ impl Server {
             }
             machine.set_monitor_active(false);
             self.client = Some(Client {
-                stream, input: Vec::new(), output: Vec::new(), running: false, selected: 0, continue_cpu: None,
+                stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, continue_cpu: None,
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
@@ -152,7 +165,16 @@ impl Client {
             }
             self.output.push(b'+');
             let body = std::str::from_utf8(&packet[1..end]).unwrap_or("");
-            match self.command(machine, body) {
+            let response = self.command(machine, body);
+            if self.logging {
+                let message = if response.is_err() {
+                    format!("GDB '{body}' command failed")
+                } else {
+                    format!("GDB received '{body}'")
+                };
+                crate::monitor_log::record(0, &message);
+            }
+            match response {
                 Ok(Some(response)) => self.reply(&response),
                 Ok(None) => {}
                 Err(()) => self.reply("E01"),
@@ -266,9 +288,11 @@ impl Client {
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
         let batch = if self.breakpoints.is_empty() { 1024 } else { 1 };
         let mut output = io::sink();
+        let harts = machine.hart_count();
         for _ in 0..(1024 / batch) {
             let mut progressed = false;
-            for slot in 0..machine.hart_count() {
+            for offset in 0..harts {
+                let slot = (self.selected + offset) % harts;
                 if self.continue_cpu.is_some_and(|selected| selected != slot) {
                     continue;
                 }
@@ -277,16 +301,16 @@ impl Client {
                     continue;
                 }
                 if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
-                    return Some(self.stop_reply(slot, machine.hart_count()));
+                    return Some(self.stop_reply(slot, harts));
                 }
                 match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
                     Ok((crate::machine::Stop::Limit, count)) => progressed |= count != 0,
-                    Ok(_) => return Some(self.stop_reply(slot, machine.hart_count())),
+                    Ok(_) => return Some(self.stop_reply(slot, harts)),
                     Err(_) => return Some("E01".into()),
                 }
             }
             if !progressed {
-                return Some(self.stop_reply(self.selected, machine.hart_count()));
+                return Some(self.stop_reply(self.selected, harts));
             }
         }
         None

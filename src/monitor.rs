@@ -1129,6 +1129,7 @@ enum Action {
     ClusterHalted(String, bool),
     CpuUsing(Option<String>),
     StartGdbServer(u16),
+    GdbLogging(u16, bool),
     StopGdbServer,
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
@@ -2128,6 +2129,10 @@ fn run_commands<'a>(
                 session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture)
                     .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
                 Ok(None)
+            }
+            Action::GdbLogging(port, enabled) => {
+                session.gdb_server.as_mut().ok_or("no GDB server is running")?
+                    .set_logging(*port, *enabled).map(|()| None)
             }
             Action::StopGdbServer => {
                 session.gdb_server = None;
@@ -5960,6 +5965,11 @@ fn execute(
             }
             Some(Action::StartGdbServer(port))
         }
+        ["machine", "EnableGdbLogging", port, value] => {
+            let port = u16::try_from(crate::parse_address(resolve(port)?)?)
+                .map_err(|_| "GDB server port out of range")?;
+            Some(Action::GdbLogging(port, parse_tester_bool(resolve(value)?)?))
+        }
         ["machine", "StopGdbServer"] => Some(Action::StopGdbServer),
         ["emulation" | "machine", "GetTimeSourceInfo"] => Some(Action::TimeSourceInfo),
         ["emulation", "SingleStepBlocking", value @ ..] if value.len() <= 1 => {
@@ -7376,7 +7386,7 @@ fn execute(
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
-                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(_) | Action::StopGdbServer | Action::CpuPaused(..) | Action::CpuWait(..)
+                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(_) | Action::StopGdbServer | Action::GdbLogging(..) | Action::CpuPaused(..) | Action::CpuWait(..)
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
