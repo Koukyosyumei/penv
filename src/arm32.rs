@@ -2379,7 +2379,7 @@ impl Cpu {
                 {
                     next = self.vfp_system_transfer(instruction, next, registers);
                 }
-                _ if self.is_v8r()
+                _ if (self.is_v8r() || self.model == "cortex-r8")
                     && Thumb::is_fpu_instruction(
                         (instruction >> 16) & 0x0fff | 0xe000,
                         instruction & 0xffff,
