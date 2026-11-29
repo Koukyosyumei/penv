@@ -178,7 +178,7 @@ impl Cpu {
                 )?;
                 self.write(rd, old, width == 8, false);
             }
-            word if word & 0x3f80_0000 == 0x3900_0000 || word & 0x3fa0_0c00 == 0x3800_0000 => {
+            word if word & 0x3f80_0000 == 0x3900_0000 || matches!(word & 0x3fa0_0c00, 0x3800_0000 | 0x3800_0800) => {
                 let width = 1usize << (word >> 30);
                 let offset = if word & (1 << 24) != 0 {
                     i64::from((word >> 10) & 0xfff) * width as i64
