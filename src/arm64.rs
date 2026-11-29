@@ -174,6 +174,9 @@ impl Cpu {
             word if word & 0xffff_feff == 0xd500_40bf => {
                 self.system.select_stack(word & 0x100 != 0);
             }
+            word if matches!(word & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf | 0xd503_30df) => {
+                // The interpreter executes memory accesses in program order.
+            }
             word if word & 0xffd0_0000 == 0xd510_0000 => {
                 let read = word & (1 << 21) != 0;
                 let input = (!read).then(|| self.read(rd, false));
@@ -207,6 +210,27 @@ impl Cpu {
                     }
                 }
                 self.write(rd, u64::from(result), false, false);
+            }
+            word if word & 0x1f00_0000 == 0x1000_0000 => {
+                let bits = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3);
+                let offset = sign_extend(bits, 21);
+                let address = if wide {
+                    (self.pc & !0xfff).wrapping_add_signed(offset << 12)
+                } else {
+                    self.pc.wrapping_add_signed(offset)
+                };
+                self.write(rd, address, true, false);
+            }
+            word if word & 0x3f00_0000 == 0x1800_0000 => {
+                let kind = word >> 30;
+                if kind != 3 { // PRFM literal has no architectural effect.
+                    let offset = sign_extend((word >> 5) & 0x7ffff, 19) << 2;
+                    let address = self.pc.wrapping_add_signed(offset);
+                    let width = if kind == 1 { 8 } else { 4 };
+                    let word = read_memory(bus, slot, address, width)?;
+                    let value = if kind == 2 { word as i32 as i64 as u64 } else { word };
+                    self.write(rd, value, kind != 0, false);
+                }
             }
             word if word & 0x7c00_0000 == 0x1400_0000 => {
                 if wide {

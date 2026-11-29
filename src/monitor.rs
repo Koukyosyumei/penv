@@ -2492,7 +2492,11 @@ fn run_commands<'a>(
                 })
             }
             Action::ArmSystemRegister(cpu, register, value) => {
-                if let Some(value) = machine.monitor_arm_system_register(cpu, register, *value)? {
+                if let Some(value) = machine.monitor_arm_system_register(cpu, register, *value)
+                    .map_err(|error| {
+                        if error.starts_with("Writing the ") { format!("KeywordException: {error}") } else { error }
+                    })?
+                {
                     writeln!(output.reply(), "0x{value:x}").map_err(|error| error.to_string())?;
                 }
                 Ok(None)

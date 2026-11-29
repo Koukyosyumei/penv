@@ -1056,7 +1056,7 @@ mod tests {
         gic.write_distributor(0, 0xd04, 1 << 2);
         gic.write_distributor(0, 0x104, 7);
         gic.set_priority_mask(0, 0xff);
-        assert_eq!(gic.access_aarch64(0, 0xd538_c8c0, Some(1)), Some(None));
+        assert_eq!(gic.access_aarch64(0, 0xd538_ccc0, Some(1)), Some(None));
         assert_eq!(gic.access_aarch64(0, 0xd53e_cce0, Some(3)), Some(None));
 
         gic.set_shared(1, true);
