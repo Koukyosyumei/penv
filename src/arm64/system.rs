@@ -221,6 +221,10 @@ impl System {
         Ok(())
     }
 
+    pub(super) fn part_number(&self) -> u64 {
+        (self.midr >> 4) & 0xfff
+    }
+
     pub(super) fn set_identity(&mut self, model: &str, affinity: u32) {
         self.midr = match model {
             "cortex-a53" => 0x410f_d034,
@@ -448,7 +452,7 @@ impl System {
                 return Some(read_only(features, value));
             }
             0xd538_0700 => {
-                let physical_range = match (self.midr >> 4) & 0xfff {
+                let physical_range = match self.part_number() {
                     0xd03 => 2, // Cortex-A53 has a 40-bit physical address bus.
                     0xd08 => 4, // Cortex-A72 has a 44-bit physical address bus.
                     _ => 5,

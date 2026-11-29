@@ -585,6 +585,7 @@ pub(crate) struct Cpu {
     affinity: u32,
     gic_system_registers: bool,
     pub(crate) pmu: Option<pmu::Pmu>,
+    pub(crate) executed_instructions: u64,
     elr_hyp: u32,
     pmsa_v7: Option<pmsa_v7::Pmsa>,
     pmsa: Option<[pmsa::Pmsa; 2]>,
@@ -644,6 +645,7 @@ impl Cpu {
             affinity: 0,
             gic_system_registers: false,
             pmu: None,
+            executed_instructions: 0,
             elr_hyp: 0,
             pmsa_v7: None,
             pmsa: matches!(profile, Profile::RealTimeV8)
@@ -1957,8 +1959,10 @@ impl Cpu {
     ) -> Result<Step, String> {
         let privileged = self.cpsr & 31 != 0x10;
         let result = self.step_guest(pc, registers, bus, slot, output);
+        let retired = matches!(result, Ok(Step::Retired | Step::RetiredAndPaused));
+        self.executed_instructions = self.executed_instructions.wrapping_add(u64::from(retired));
         if let Some(pmu) = &mut self.pmu {
-            if matches!(result, Ok(Step::Retired | Step::RetiredAndPaused)) {
+            if retired {
                 pmu.retire(privileged);
             }
             for &(slot, pin) in &pmu.routes {

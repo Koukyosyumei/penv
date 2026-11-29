@@ -54,6 +54,17 @@ impl Default for Cpu {
 }
 
 impl Cpu {
+    pub(crate) fn model(&self) -> &'static str {
+        match self.system.part_number() {
+            0xd03 => "cortex-a53",
+            0xd05 => "cortex-a55",
+            0xd08 => "cortex-a72",
+            0xd0b => "cortex-a76",
+            0xd41 => "cortex-a78",
+            _ => "aarch64",
+        }
+    }
+
     pub(crate) fn set_platform_identity(&mut self, model: &str, affinity: u32) {
         self.system.set_identity(model, affinity);
     }

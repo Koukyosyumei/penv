@@ -49,6 +49,7 @@ impl Cpu {
                 write_words(output, &[channel.compare, u64::from(channel.control)])?;
             }
         }
+        write_words(output, &[self.executed_instructions])?;
         Ok(())
     }
 
@@ -138,6 +139,7 @@ impl Cpu {
                 channel.control = control as u32;
             }
         }
+        [self.executed_instructions] = if version >= 17 { read_words(input)? } else { [0] };
         Ok(())
     }
 }

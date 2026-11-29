@@ -1827,10 +1827,10 @@ impl Machine {
         if let Some(cpu) = &hart.rv64 {
             return Ok(cpu.privilege.retired_instructions());
         }
-        if hart.rv64.is_none() && hart.arm32.is_none() {
-            return Ok(hart.csr.retired_instructions());
+        if let Some(cpu) = &hart.arm32 {
+            return Ok(cpu.executed_instructions);
         }
-        Err("instruction count is unavailable on this CPU".into())
+        Ok(hart.csr.retired_instructions())
     }
 
     pub(crate) fn monitor_arm64_block_size(&mut self, name: &str, size: u32) -> Result<bool, String> {
@@ -1877,8 +1877,17 @@ impl Machine {
             if let Ok(hart) = self.named_hart(target) {
                 return Ok(vec![hart.slot]);
             }
-            let members = self.monitor_cluster_members(target)?;
-            return members.iter().map(|cpu| self.named_hart(cpu).map(|hart| hart.slot)).collect();
+            if target.eq_ignore_ascii_case("all") {
+                return Ok((0..self.hart_count()).collect());
+            }
+            if let Ok(members) = self.monitor_cluster_members(target) {
+                return members.iter().map(|cpu| self.named_hart(cpu).map(|hart| hart.slot)).collect();
+            }
+            let slots: Vec<_> = std::iter::once(&self.primary).chain(&self.secondary)
+                .filter(|hart| hart.arm32.as_ref().is_some_and(|cpu| cpu.model == target)
+                    || hart.arm64.as_ref().is_some_and(|cpu| cpu.model() == target))
+                .map(|hart| hart.slot).collect();
+            return if slots.is_empty() { Err(format!("No CPU or GDB cluster named {target:?} exists")) } else { Ok(slots) };
         }
         Ok((0..self.hart_count()).collect())
     }

@@ -2194,17 +2194,29 @@ fn run_commands<'a>(
             }
             Action::StartGdbServer(port, target) => {
                 let cpus = machine.gdb_cpu_slots(target.as_deref())?;
-                let Some(architecture) = machine.gdb_architecture(&cpus)
-                    .filter(|_| session.named_machines.detached.is_empty()) else {
-                    return Err("unsupported GDB target: requires homogeneous RISC-V or Arm CPUs".into());
-                };
-                if let Some(server) = &mut session.gdb_server {
-                    server.add_cpus(*port, architecture, cpus)?;
+                if !session.named_machines.detached.is_empty() {
+                    return Err("GDB server requires a single selected machine".into());
+                }
+                let groups = if let Some(architecture) = machine.gdb_architecture(&cpus) {
+                    vec![(architecture, cpus)]
+                } else if target.as_deref().is_some_and(|target| target.eq_ignore_ascii_case("all")) {
+                    cpus.into_iter().map(|slot| {
+                        machine.gdb_architecture(&[slot]).map(|architecture| (architecture, vec![slot]))
+                            .ok_or_else(|| "CPU does not support GDB".to_owned())
+                    }).collect::<Result<Vec<_>, _>>()?
                 } else {
-                    let mut server = crate::gdb_remote::Server::bind(*port, architecture, cpus)
-                        .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?;
-                    server.set_automatic_snapshot_history(machine.auto_snapshot_enabled());
-                    session.gdb_server = Some(server);
+                    return Err("CPUs of different architectures are present in this platform. Specify a CPU cluster or all.".into());
+                };
+                for (architecture, cpus) in groups {
+                    if let Some(server) = &mut session.gdb_server {
+                        server.add_cpus(*port, architecture, cpus)?;
+                    } else {
+                        let mut server = crate::gdb_remote::Server::bind(*port, architecture, cpus)
+                            .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?;
+                        server.set_automatic_snapshot_history(machine.auto_snapshot_enabled());
+                        server.set_machine_name(session.machine.clone().unwrap_or_else(|| "machine-0".into()));
+                        session.gdb_server = Some(server);
+                    }
                 }
                 Ok(None)
             }
@@ -6176,12 +6188,15 @@ fn execute(
                 return Err("GDB server requires a nonzero port".into());
             }
             let target = match options {
-                [] | ["cpuCluster=\"all\""] => None,
-                [autostart, cpu] => {
-                    if !parse_tester_bool(resolve(autostart)?)? {
-                        return Err("unsupported GDB server without autostart".into());
+                [] => None,
+                [autostart] if parse_tester_bool(resolve(autostart)?).is_ok() => None,
+                [cpu] | [_, cpu] => {
+                    if let [autostart, _] = options {
+                        parse_tester_bool(resolve(autostart)?)?;
                     }
-                    Some(resolve(cpu)?.to_owned())
+                    let cpu = resolve(cpu)?;
+                    let cpu = cpu.strip_prefix("cpuCluster=").or_else(|| cpu.strip_prefix("cpu=")).unwrap_or(cpu);
+                    Some(unquote(cpu).to_owned())
                 }
                 _ => return Err("unsupported GDB server options".into()),
             };

@@ -8,6 +8,7 @@ use crate::machine::{Machine, ReverseStep};
 pub(crate) struct Server {
     listener: TcpListener,
     cpus: Vec<usize>,
+    cpu_architectures: Vec<Architecture>,
     logging: bool,
     reverse_enabled: bool,
     auto_snapshot_enabled: bool,
@@ -26,7 +27,6 @@ struct Process {
 struct Multiprocess {
     processes: Vec<Process>,
     attached: Vec<bool>,
-    machine_name: String,
     breakpoints: BTreeSet<(usize, u64)>,
     watchpoints: BTreeMap<usize, Vec<Watchpoint>>,
     resume: Option<BTreeSet<usize>>,
@@ -66,6 +66,7 @@ struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     running: bool,
+    halted_at_resume: u8,
     logging: bool,
     history: Option<VecDeque<ReverseStep>>,
     selected: usize,
@@ -74,6 +75,7 @@ struct Client {
     watchpoints: Vec<Watchpoint>,
     breakpoints: std::collections::BTreeSet<u64>,
     architecture: Architecture,
+    machine_name: String,
     multiprocess: Option<Multiprocess>,
 }
 
@@ -202,7 +204,7 @@ impl Server {
     pub(crate) fn bind(port: u16, architecture: Architecture, cpus: Vec<usize>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture, cpus, logging: false, reverse_enabled: false, auto_snapshot_enabled: false, processes: Vec::new(), machine_name: String::new() })
+        Ok(Self { listener, client: None, architecture, cpu_architectures: vec![architecture; cpus.len()], cpus, logging: false, reverse_enabled: false, auto_snapshot_enabled: false, processes: Vec::new(), machine_name: String::new() })
     }
 
     pub(crate) fn bind_processes(port: u16, groups: Vec<(Architecture, Vec<usize>)>, machine_name: String) -> io::Result<Self> {
@@ -218,20 +220,28 @@ impl Server {
         }
         let architecture = processes.first().ok_or(io::ErrorKind::InvalidInput)?.architecture;
         let mut server = Self::bind(port, architecture, cpus)?;
+        for process in &processes {
+            server.cpu_architectures[process.threads.clone()].fill(process.architecture);
+        }
         server.processes = processes;
         server.machine_name = machine_name;
         Ok(server)
     }
 
+    pub(crate) fn set_machine_name(&mut self, name: String) {
+        self.machine_name = name;
+    }
+
     pub(crate) fn add_cpus(&mut self, port: u16, architecture: Architecture, cpus: Vec<usize>) -> Result<(), String> {
         if self.listener.local_addr().map_err(|error| error.to_string())?.port() != port
-            || self.architecture != architecture || self.client.is_some() || !self.processes.is_empty()
+            || self.client.is_some() || !self.processes.is_empty()
         {
             return Err("adding GDB CPUs requires a matching server without a connected client".into());
         }
         for cpu in cpus {
             if !self.cpus.contains(&cpu) {
                 self.cpus.push(cpu);
+                self.cpu_architectures.push(architecture);
             }
         }
         Ok(())
@@ -272,7 +282,9 @@ impl Server {
 
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
         let valid = if self.processes.is_empty() {
-            machine.gdb_architecture(&self.cpus) == Some(self.architecture)
+            self.cpus.iter().zip(&self.cpu_architectures).all(|(&slot, &arch)| {
+                machine.gdb_architecture(&[slot]) == Some(arch)
+            })
         } else {
             self.processes.iter().all(|process| {
                 machine.gdb_architecture(&self.cpus[process.threads.clone()]) == Some(process.architecture)
@@ -288,12 +300,12 @@ impl Server {
             }
             machine.set_monitor_active(false);
             self.client = Some(Client {
-                stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
+                stream, input: Vec::new(), output: Vec::new(), running: false, halted_at_resume: 0, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
                 watchpoints: Vec::new(),
                 history: (self.reverse_enabled || self.auto_snapshot_enabled).then(VecDeque::new),
-                breakpoints: BTreeSet::new(), architecture: self.architecture,
+                breakpoints: BTreeSet::new(), architecture: self.architecture, machine_name: self.machine_name.clone(),
                 multiprocess: (!self.processes.is_empty()).then(|| Multiprocess {
-                    processes: self.processes.clone(), machine_name: self.machine_name.clone(),
+                    processes: self.processes.clone(),
                     attached: (0..self.processes.len()).map(|index| index == 0).collect(),
                     breakpoints: BTreeSet::new(), watchpoints: BTreeMap::new(), resume: None,
                 }),
@@ -386,22 +398,22 @@ impl Client {
     }
 
     fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if let Some(range) = body.strip_prefix("qXfer:threads:read::") {
+            let mut xml = String::from("<?xml version=\"1.0\"?><threads>");
+            for (slot, &machine_slot) in self.cpus.iter().enumerate() {
+                if self.multiprocess.as_ref().is_none_or(|multi| multi.attached[multi.pid(slot)]) {
+                    let name = machine.gdb_cpu_name(machine_slot).ok_or(())?;
+                    let name = format!("{}.{name}", self.machine_name)
+                        .replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+                    write!(xml, "<thread id=\"{}\" name=\"{name}\"/>", self.thread_id(slot)).map_err(|_| ())?;
+                }
+            }
+            xml.push_str("</threads>");
+            return read_xml_chunk(&xml, range).map(Some);
+        }
         if let Some(multi) = &mut self.multiprocess {
             if body.starts_with("qSupported") {
                 return Ok(Some("PacketSize=1000;qXfer:features:read+;qXfer:threads:read+;vContSupported+;multiprocess+".into()));
-            }
-            if let Some(range) = body.strip_prefix("qXfer:threads:read::") {
-                let mut xml = String::from("<?xml version=\"1.0\"?><threads>");
-                for (slot, &machine_slot) in self.cpus.iter().enumerate() {
-                    if multi.attached[multi.pid(slot)] {
-                        let name = machine.gdb_cpu_name(machine_slot).ok_or(())?;
-                        let name = format!("{}.{name}", multi.machine_name)
-                            .replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
-                        write!(xml, "<thread id=\"{}\" name=\"{name}\"/>", multi.thread_id(slot)).map_err(|_| ())?;
-                    }
-                }
-                xml.push_str("</threads>");
-                return read_xml_chunk(&xml, range).map(Some);
             }
             if body == "!" {
                 return Ok(Some("OK".into()));
@@ -502,7 +514,7 @@ impl Client {
                 return Ok(Some(self.stop_reply(first, self.cpus.len())));
             }
             self.continue_cpu = resume.ok_or(())?;
-            self.running = true;
+            self.resume(machine);
             return Ok(None);
         }
         if let Some(thread) = body.strip_prefix("Hg").or_else(|| body.strip_prefix("Hc")) {
@@ -520,7 +532,7 @@ impl Client {
         }
         if let Some(thread) = body.strip_prefix("qThreadExtraInfo,") {
             let name = machine.gdb_cpu_name(*self.cpus.get(self.thread_slot(thread)?).ok_or(())?).ok_or(())?;
-            let name = self.multiprocess.as_ref().map_or_else(|| name.into(), |multi| format!("{}.{name}", multi.machine_name));
+            let name = format!("{}.{name}", self.machine_name);
             return Ok(Some(name.bytes().map(|byte| format!("{byte:02x}")).collect()));
         }
         if let Some(thread) = body.strip_prefix('T') {
@@ -548,7 +560,7 @@ impl Client {
             if let Some(multi) = &mut self.multiprocess {
                 multi.resume = self.continue_cpu.map(|slot| BTreeSet::from([slot]));
             }
-            self.running = true;
+            self.resume(machine);
             return Ok(None);
         }
         if let Some((insert, value)) = body.strip_prefix('Z').map(|value| (true, value))
@@ -651,8 +663,18 @@ impl Client {
             return Err(());
         }
         self.multiprocess.as_mut().unwrap().resume = Some(resumes);
-        self.running = true;
+        self.resume(machine);
         Ok(None)
+    }
+
+    fn resume(&mut self, machine: &mut Machine) {
+        self.halted_at_resume = 0;
+        for (slot, &machine_slot) in self.cpus.iter().enumerate() {
+            if machine.hart_mut(machine_slot).monitor_halted {
+                self.halted_at_resume |= 1 << slot;
+            }
+        }
+        self.running = true;
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
@@ -673,6 +695,11 @@ impl Client {
                     continue;
                 }
                 if machine.hart_mut(self.cpus[slot]).monitor_halted {
+                    if self.halted_at_resume & (1 << slot) == 0 {
+                        self.selected = slot;
+                        machine.set_monitor_active(false);
+                        return Some(format!("T02thread:{};", self.thread_id(slot)));
+                    }
                     continue;
                 }
                 let pc = machine.hart_mut(self.cpus[slot]).program_counter();
@@ -723,7 +750,7 @@ impl Client {
         if reverse_step.is_some() {
             crate::monitor_log::record(-1, &format!("{cpu}: Stepping {steps} step(s)"));
         }
-        let architecture = self.architecture(slot);
+        let architecture = machine.gdb_architecture(&[self.cpus[slot]]).unwrap_or(self.architecture(slot));
         let points = if let Some(multi) = &mut self.multiprocess {
             let pid = multi.pid(slot);
             multi.watchpoints.entry(pid).or_default()
@@ -800,6 +827,28 @@ fn hex_bytes(text: &[u8]) -> Result<Vec<u8>, ()> {
 }
 
 fn register(machine: &mut Machine, arch: Architecture, slot: usize, index: u32, value: Option<u128>) -> Result<u128, ()> {
+    if let Some(cpu) = &mut machine.hart_mut(slot).arm64
+        && matches!(arch, Architecture::Arm32 | Architecture::ArmV7Vfp | Architecture::ArmV8R)
+    {
+        // A legacy heterogeneous server advertises one ARM register layout.
+        // Preserve the corresponding low halves of AArch64 core registers.
+        let a64_index = match index {
+            0..=12 => index,
+            13 => 31,
+            14 => 30,
+            15 => 32,
+            25 => 33,
+            42..=57 => index - 8,
+            74 => 66,
+            _ => return Err(()),
+        };
+        let mask = if arch.register_width(index) == 8 { u128::from(u64::MAX) } else { u128::from(u32::MAX) };
+        let old = cpu.debug_register(a64_index, None)?;
+        if let Some(value) = value {
+            cpu.debug_register(a64_index, Some(old & !mask | value & mask))?;
+        }
+        return Ok(old & mask);
+    }
     if arch == Architecture::Arm64 {
         return machine.hart_mut(slot).arm64.as_mut().ok_or(())?.debug_register(index, value);
     }
@@ -874,7 +923,7 @@ fn read_xml_chunk(xml: &str, range: &str) -> Result<String, ()> {
 
 fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
-        let features = "PacketSize=1000;qXfer:features:read+;vContSupported+";
+        let features = "PacketSize=1000;qXfer:features:read+;qXfer:threads:read+;vContSupported+";
         return Ok(if arch == Architecture::Rv32 { format!("{features};ReverseContinue+;ReverseStep+") } else { features.into() });
     }
     if let Some(range) = body.strip_prefix("qXfer:features:read:target.xml:") {
