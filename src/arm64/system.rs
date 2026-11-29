@@ -1,0 +1,267 @@
+pub(super) const REGISTERS: &[(&str, u32)] = &[
+    ("MIDR_EL1", 0xd538_0000),
+    ("MPIDR_EL1", 0xd538_00a0),
+    ("DAIF", 0xd53b_4220),
+    ("NZCV", 0xd53b_4200),
+    ("CurrentEL", 0xd538_4240),
+    ("SPSel", 0xd538_4200),
+    ("SCTLR_EL1", 0xd538_1000),
+    ("SCTLR_EL2", 0xd53c_1000),
+    ("SCTLR_EL3", 0xd53e_1000),
+    ("SCR_EL3", 0xd53e_1100),
+    ("HCR_EL2", 0xd53c_1100),
+    ("VBAR_EL1", 0xd538_c000),
+    ("VBAR_EL2", 0xd53c_c000),
+    ("VBAR_EL3", 0xd53e_c000),
+    ("ELR_EL1", 0xd538_4020),
+    ("ELR_EL2", 0xd53c_4020),
+    ("ELR_EL3", 0xd53e_4020),
+    ("SPSR_EL1", 0xd538_4000),
+    ("SPSR_EL2", 0xd53c_4000),
+    ("SPSR_EL3", 0xd53e_4000),
+    ("SP_EL0", 0xd538_4100),
+    ("SP_EL1", 0xd53c_4100),
+    ("SP_EL2", 0xd53e_4100),
+    ("ESR_EL1", 0xd538_5200),
+    ("ESR_EL2", 0xd53c_5200),
+    ("ESR_EL3", 0xd53e_5200),
+];
+
+#[derive(Clone)]
+pub(super) struct System {
+    midr: u64,
+    mpidr: u64,
+    el2: bool,
+    el3: bool,
+    pstate: u32,
+    sctlr: [u64; 4],
+    scr: u64,
+    hcr: u64,
+    vbar: [u64; 4],
+    elr: [u64; 4],
+    spsr: [u64; 4],
+    esr: [u64; 4],
+    sp: [u64; 4],
+}
+
+impl Default for System {
+    fn default() -> Self {
+        Self {
+            midr: 0x410f_d034,
+            mpidr: 0x8000_0000,
+            el2: true,
+            el3: true,
+            pstate: 0x3cd,
+            sctlr: [0, 0x00c5_0838, 0x30c5_0830, 0x00c5_0838],
+            scr: 0,
+            hcr: 0,
+            vbar: [0; 4],
+            elr: [0; 4],
+            spsr: [0; 4],
+            esr: [0; 4],
+            sp: [0; 4],
+        }
+    }
+}
+
+impl System {
+    pub(super) fn set_identity(&mut self, model: &str, affinity: u32) {
+        self.midr = match model {
+            "cortex-a53" => 0x410f_d034,
+            "cortex-a55" => 0x412f_d050,
+            "cortex-a72" => 0x410f_d083,
+            "cortex-a76" => 0x414f_d0b1,
+            "cortex-a78" => 0x410f_d410,
+            _ => 0,
+        };
+        self.mpidr = 0x8000_0000 | u64::from(affinity);
+    }
+
+    pub(super) fn set_available(&mut self, el2: bool, el3: bool) {
+        self.el2 = el2;
+        self.el3 = el3;
+        let highest = if el3 {
+            3
+        } else if el2 {
+            2
+        } else {
+            1
+        };
+        self.pstate = self.pstate & !15 | (highest << 2) | 1;
+    }
+
+    fn level(&self) -> usize {
+        ((self.pstate >> 2) & 3) as usize
+    }
+
+    pub(super) fn level_name(&self) -> &'static str {
+        [
+            "EL0_UserMode",
+            "EL1_SystemMode",
+            "EL2_HypervisorMode",
+            "EL3_MonitorMode",
+        ][self.level()]
+    }
+
+    pub(super) fn secure(&self) -> bool {
+        self.level() == 3 || self.el3 && self.level() < 2 && self.scr & 1 == 0
+    }
+
+    pub(super) fn stack(&mut self) -> &mut u64 {
+        let bank = if self.pstate & 1 == 0 {
+            0
+        } else {
+            self.level()
+        };
+        &mut self.sp[bank]
+    }
+
+    pub(super) fn get_stack(&self) -> u64 {
+        self.sp[if self.pstate & 1 == 0 {
+            0
+        } else {
+            self.level()
+        }]
+    }
+
+    fn interrupt_target(&self, fiq: bool) -> usize {
+        let source = self.level();
+        if self.el3 && self.scr & (if fiq { 1 << 2 } else { 1 << 1 }) != 0 {
+            3
+        } else if self.el2 && !self.secure() && self.hcr & (if fiq { 1 << 3 } else { 1 << 4 }) != 0
+        {
+            source.max(2)
+        } else {
+            source.max(1)
+        }
+    }
+
+    pub(super) fn allow_interrupt(&self, fiq: bool) -> bool {
+        self.interrupt_target(fiq) > self.level()
+            || self.pstate & (if fiq { 1 << 6 } else { 1 << 7 }) == 0
+    }
+
+    pub(super) fn set_daif_mask(&mut self, bits: u32, set: bool) {
+        if set {
+            self.pstate |= bits << 6;
+        } else {
+            self.pstate &= !(bits << 6);
+        }
+    }
+
+    pub(super) fn select_stack(&mut self, select: bool) {
+        if self.level() != 0 {
+            self.pstate = (self.pstate & !1) | u32::from(select);
+        }
+    }
+
+    pub(super) fn exception(
+        &mut self,
+        instruction: u32,
+        pc: u64,
+        flags: u8,
+        interrupt: Option<bool>,
+    ) -> u64 {
+        let source = self.level();
+        let target = interrupt.map_or_else(|| source.max(1), |fiq| self.interrupt_target(fiq));
+        let offset = if source < target {
+            0x400
+        } else if self.pstate & 1 != 0 {
+            0x200
+        } else {
+            0
+        };
+        self.elr[target] = pc;
+        self.spsr[target] = u64::from(self.pstate | (u32::from(flags) << 28));
+        if interrupt.is_none() {
+            self.esr[target] = (0x15 << 26) | (1 << 25) | u64::from((instruction >> 5) & 0xffff);
+        }
+        self.pstate = 0x3c0 | ((target as u32) << 2) | 1;
+        self.vbar[target]
+            .wrapping_add(offset + interrupt.map_or(0, |fiq| if fiq { 0x100 } else { 0x80 }))
+    }
+
+    pub(super) fn exception_return(&mut self, flags: &mut u8) -> Option<u64> {
+        let level = self.level();
+        let state = self.spsr[level] as u32;
+        let target = ((state >> 2) & 3) as usize;
+        if level == 0
+            || state & 0x12 != 0
+            || target > level
+            || target == 0 && state & 1 != 0
+            || target == 2 && !self.el2
+            || target == 3 && !self.el3
+        {
+            return None;
+        }
+        self.pstate = state & 0x003f_ffff;
+        *flags = (state >> 28) as u8;
+        Some(self.elr[level])
+    }
+
+    pub(super) fn access(
+        &mut self,
+        key: u32,
+        value: Option<u64>,
+        flags: &mut u8,
+    ) -> Option<Result<Option<u64>, &'static str>> {
+        let (register, mask) = match key {
+            0xd538_0000 => return Some(read_only(self.midr, value)),
+            0xd538_00a0 => return Some(read_only(self.mpidr, value)),
+            0xd538_4240 => return Some(read_only((self.level() << 2) as u64, value)),
+            0xd538_4200 => {
+                if let Some(value) = value {
+                    self.select_stack(value & 1 != 0);
+                }
+                return Some(Ok(value.is_none().then_some(u64::from(self.pstate & 1))));
+            }
+            0xd53b_4200 => {
+                if let Some(value) = value {
+                    *flags = ((value >> 28) & 15) as u8;
+                }
+                return Some(Ok(value.is_none().then_some(u64::from(*flags) << 28)));
+            }
+            0xd53b_4220 => {
+                if let Some(value) = value {
+                    self.pstate = self.pstate & !0x3c0 | value as u32 & 0x3c0;
+                }
+                return Some(Ok(value
+                    .is_none()
+                    .then_some(u64::from(self.pstate & 0x3c0))));
+            }
+            0xd53e_1100 => (&mut self.scr, 0x3fff),
+            0xd53c_1100 => (&mut self.hcr, u64::MAX),
+            0xd538_4100 => (&mut self.sp[0], u64::MAX),
+            0xd53c_4100 => (&mut self.sp[1], u64::MAX),
+            0xd53e_4100 => (&mut self.sp[2], u64::MAX),
+            _ => {
+                let level = match key & 0x0006_0000 {
+                    0 => 1,
+                    0x0004_0000 => 2,
+                    0x0006_0000 => 3,
+                    _ => return None,
+                };
+                match key & !0x0006_0000 {
+                    0xd538_1000 => (&mut self.sctlr[level], u64::MAX),
+                    0xd538_c000 => (&mut self.vbar[level], !0x7ff),
+                    0xd538_4020 => (&mut self.elr[level], u64::MAX),
+                    0xd538_4000 => (&mut self.spsr[level], u64::from(u32::MAX)),
+                    0xd538_5200 => (&mut self.esr[level], u64::from(u32::MAX)),
+                    _ => return None,
+                }
+            }
+        };
+        if let Some(value) = value {
+            *register = value & mask;
+        }
+        Some(Ok(value.is_none().then_some(*register)))
+    }
+}
+
+fn read_only(current: u64, value: Option<u64>) -> Result<Option<u64>, &'static str> {
+    if value.is_some() {
+        Err("register is read-only")
+    } else {
+        Ok(Some(current))
+    }
+}

@@ -518,6 +518,8 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    arm_pl031: Vec<crate::arm32::pl031::Pl031>,
+    pub(crate) arm_rtc_epoch: u32,
     cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
     pub(crate) arm_v7_thumb_mpu: Option<(crate::arm32::pmsa_v7::Pmsa, bool, u32)>,
     pub(crate) arm_v7_thumb_fault: Option<(u32, crate::arm32::pmsa::Access, crate::arm32::pmsa::Fault)>,
@@ -3677,6 +3679,7 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
             || self.cadence_i2cs.iter().any(|i2c| overlaps_range(start, end, i2c.base, i2c.aperture))
             || self.zynqmp_dmas.iter().any(|dma| overlaps_range(start, end, dma.base, dma.size()))
             || self.arm_scus.iter().any(|scu| {
@@ -4192,6 +4195,26 @@ impl Bus {
         })
     }
 
+    pub(crate) fn map_pl031(&mut self, rtc: crate::arm32::pl031::Pl031) -> Result<(), String> {
+        self.check_peripheral_range(rtc.base, crate::arm32::pl031::Pl031::SIZE)?;
+        self.arm_pl031.push(rtc);
+        Ok(())
+    }
+
+    fn refresh_pl031_irq(&mut self, index: usize) {
+        let level = self.arm_pl031[index].irq();
+        for route in 0..self.arm_pl031[index].routes.len() {
+            let (slot, pin) = self.arm_pl031[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
+    fn arm_rtc_seconds(&self) -> u32 {
+        self.arm_rtc_epoch.wrapping_add((self.monitor_time_ns(self.uart_clock_step) / 1_000_000_000) as u32)
+    }
+
     pub(crate) fn map_cadence_i2c(&mut self, i2c: crate::arm32::cadence_i2c::CadenceI2c) -> Result<(), String> {
         self.check_peripheral_range(i2c.base, i2c.aperture)?;
         self.cadence_i2cs.push(i2c);
@@ -4251,6 +4274,7 @@ impl Bus {
         self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
             || self.cadence_timers.iter().any(crate::arm32::cadence_ttc::CadenceTtc::active)
             || self.cadence_uarts.iter().any(|uart| uart.registers.tx_pending())
+            || self.arm_pl031.iter().any(crate::arm32::pl031::Pl031::active)
     }
 
     pub(crate) fn assign_uart_gic(&mut self, base: u32, cpu: usize) {
@@ -4258,6 +4282,18 @@ impl Bus {
     }
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
+        if !self.arm_pl031.is_empty() {
+            let seconds = self.arm_rtc_seconds();
+            for index in 0..self.arm_pl031.len() {
+                if self.arm_pl031[index].active() {
+                    let irq = self.arm_pl031[index].irq();
+                    self.arm_pl031[index].advance(seconds);
+                    if irq != self.arm_pl031[index].irq() {
+                        self.refresh_pl031_irq(index);
+                    }
+                }
+            }
+        }
         if self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty() {
             return;
         }
@@ -7803,7 +7839,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_pl031.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot) && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8989,6 +9025,15 @@ impl Bus {
                 return Ok(timer.read(offset));
             }
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_pl031.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let seconds = self.arm_rtc_seconds();
+            let value = self.arm_pl031[index].read(offset, seconds);
+            self.refresh_pl031_irq(index);
+            return Ok(value);
+        }
         if matches!(N, 2 | 4) && address.is_multiple_of(N as u32)
             && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
@@ -10041,6 +10086,15 @@ impl Bus {
                 timer.write(offset, value);
                 return Ok(());
             }
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_pl031.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let seconds = self.arm_rtc_seconds();
+            self.arm_pl031[index].write(offset, value, seconds);
+            self.refresh_pl031_irq(index);
+            return Ok(());
         }
         if matches!(width, 2 | 4) && address.is_multiple_of(width as u32)
             && let Some((index, offset)) = self.cadence_i2cs.iter().enumerate()

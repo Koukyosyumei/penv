@@ -791,8 +791,7 @@ impl Machine {
         let hart = self.named_hart(cpu)?;
         let slot = hart.slot;
         if let Some(cpu) = &mut hart.arm64 {
-            return cpu.timer.as_mut().and_then(|timer| timer.access_named(register, now, value))
-                .ok_or_else(|| format!("unknown AArch64 system register {register:?}"));
+            return cpu.monitor_system_register(register, now, value);
         }
         let processor = hart.arm32.as_mut().ok_or("system register requires an AArch32 CPU")?;
         let canonical = register.to_ascii_lowercase();
@@ -824,8 +823,28 @@ impl Machine {
         processor.monitor_system_register(register, value)
     }
 
+    pub(crate) fn monitor_aarch64_system_registers(&mut self, cpu: &str) -> Result<Vec<(&'static str, u64)>, String> {
+        let cpu = self.named_hart(cpu)?.arm64.as_mut().ok_or("AArch64 system register inventory requires ARMv8-A")?;
+        Ok(cpu.monitor_system_registers())
+    }
+
+    pub(crate) fn monitor_aarch64_available_levels(&mut self, cpu: &str, el2: bool, el3: bool) -> Result<(), String> {
+        if self.elapsed_steps() != 0 {
+            return Err("Available Exception Levels can only be set before starting the simulation.".into());
+        }
+        let cpu = self.named_hart(cpu)?.arm64.as_mut().ok_or("available exception level configuration requires ARMv8-A")?;
+        cpu.set_available_levels(el2, el3);
+        Ok(())
+    }
+
     pub(crate) fn monitor_arm_exception_state(&mut self, cpu: &str, security: bool, level: Option<&str>) -> Result<Option<&'static str>, String> {
         let hart = self.named_hart(cpu)?;
+        if let Some(cpu) = &hart.arm64 {
+            if level.is_some() {
+                return Err("change AArch64 exception levels with an exception return".into());
+            }
+            return Ok(Some(if security { cpu.security_state() } else { cpu.exception_level() }));
+        }
         let cpu = hart.arm32.as_mut().filter(|cpu| cpu.is_v8r())
             .ok_or("exception state requires a Cortex-R52 CPU")?;
         if let Some(level) = level {

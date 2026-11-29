@@ -52,6 +52,10 @@ impl RtcClock {
         Ok(())
     }
 
+    pub(crate) fn unix_origin(&self) -> u32 {
+        self.origin as u32
+    }
+
     pub fn date_time(&self, steps: u64) -> String {
         let seconds = self.origin + (steps / CORTEX_M_STEP_HZ) as i64;
         let (year, month, day) = civil_date(seconds.div_euclid(86_400));

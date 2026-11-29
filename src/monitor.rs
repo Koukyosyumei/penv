@@ -1148,6 +1148,8 @@ enum Action {
     OpcodeCatalogNames,
     EnableOpcodeCatalog(String, PathBuf, crate::rv64::opcode_catalog::Selection),
     ArmSystemRegister(String, String, Option<u64>),
+    Aarch64SystemRegisters(String),
+    Aarch64AvailableLevels(String, bool, bool),
     ArmExceptionState(String, bool, Option<String>),
     ExecutionMode(String, Option<bool>),
     AddCpuHook(String, Option<u32>, CpuHook),
@@ -1855,7 +1857,11 @@ fn run_commands<'a>(
             }),
             Action::RecordTo(path) => machine.record_to(path).map(|()| None),
             Action::PlayFrom(path) => machine.play_from(path).map(|()| None),
-            Action::RtcMode(mode) => machine.rtc_clock.set_mode(*mode).map(|()| None),
+            Action::RtcMode(mode) => {
+                machine.rtc_clock.set_mode(*mode)?;
+                machine.bus.arm_rtc_epoch = machine.rtc_clock.unix_origin();
+                Ok(None)
+            }
             Action::RtcDateTime => {
                 let value = machine.rtc_clock.date_time(machine.elapsed_steps());
                 writeln!(output.output, "{value}")
@@ -2491,6 +2497,14 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
+            Action::Aarch64SystemRegisters(cpu) => {
+                for (name, value) in machine.monitor_aarch64_system_registers(cpu)? {
+                    writeln!(output.reply(), "{name} 0x{value:X}").map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            }
+            Action::Aarch64AvailableLevels(cpu, el2, el3) =>
+                machine.monitor_aarch64_available_levels(cpu, *el2, *el3).map(|()| None),
             Action::ArmExceptionState(cpu, security, level) => {
                 if let Some(state) = machine.monitor_arm_exception_state(cpu, *security, level.as_deref())? {
                     writeln!(output.reply(), "{state}").map_err(|error| error.to_string())?;
@@ -7167,6 +7181,17 @@ fn execute(
                 None,
             ))
         }
+        [target, "SetRegisterUlong", register, value] => Some(Action::CpuRegister(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            unquote(resolve(register)?).into(),
+            Some(crate::parse_address64(resolve(value)?)?),
+        )),
+        [target, "GetAllSystemRegisterValues"] =>
+            Some(Action::Aarch64SystemRegisters(resolve(target)?.trim_start_matches("sysbus.").into())),
+        [target, "SetAvailableExceptionLevels", el2, el3] => Some(Action::Aarch64AvailableLevels(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            parse_tester_bool(resolve(el2)?)?, parse_tester_bool(resolve(el3)?)?,
+        )),
         [target, "GetSystemRegisterValue", register] | [target, "SetSystemRegisterValue", register, _] => {
             let value = words.get(3).map(|value| crate::parse_address64(resolve(value)?)).transpose()?;
             Some(Action::ArmSystemRegister(

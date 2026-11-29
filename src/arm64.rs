@@ -1,18 +1,59 @@
 //! Integer execution in the A64 instruction set.
 use crate::{bus::Bus, machine::Step};
 
+mod system;
 pub(crate) mod timer;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Cpu {
     pub pc: u64,
     x: [u64; 31],
-    sp: u64,
+    system: system::System,
     nzcv: u8,
     pub(crate) timer: Option<timer::Timer>,
 }
 
+impl Default for Cpu {
+    fn default() -> Self {
+        Self { pc: 0, x: [0; 31], system: system::System::default(), nzcv: 4, timer: None }
+    }
+}
+
 impl Cpu {
+    pub(crate) fn set_platform_identity(&mut self, model: &str, affinity: u32) {
+        self.system.set_identity(model, affinity);
+    }
+
+    pub(crate) fn set_available_levels(&mut self, el2: bool, el3: bool) {
+        self.system.set_available(el2, el3);
+    }
+
+    pub(crate) fn security_state(&self) -> &'static str {
+        if self.system.secure() { "Secure" } else { "NonSecure" }
+    }
+
+    pub(crate) fn exception_level(&self) -> &'static str {
+        self.system.level_name()
+    }
+
+    pub(crate) fn monitor_system_register(
+        &mut self, register: &str, now: u128, value: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        if let Some(&(_, key)) = system::REGISTERS.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+            && let Some(reply) = self.system.access(key, value, &mut self.nzcv)
+        {
+            return reply.map_err(|_| format!("Writing the {register} register isn't supported"));
+        }
+        self.timer.as_mut().and_then(|timer| timer.access_named(register, now, value))
+            .ok_or_else(|| format!("unknown AArch64 system register {register:?}"))
+    }
+
+    pub(crate) fn monitor_system_registers(&mut self) -> Vec<(&'static str, u64)> {
+        system::REGISTERS.iter().filter_map(|&(name, key)| {
+            self.system.access(key, None, &mut self.nzcv)?.ok().flatten().map(|value| (name, value))
+        }).collect()
+    }
+
     pub(crate) fn monitor_register(
         &mut self,
         name: &str,
@@ -20,8 +61,8 @@ impl Cpu {
     ) -> Result<Option<u64>, String> {
         let (register, wide) = match name {
             "pc" | "32" => (&mut self.pc, true),
-            "sp" | "31" => (&mut self.sp, true),
-            "wsp" => (&mut self.sp, false),
+            "sp" | "31" => (self.system.stack(), true),
+            "wsp" => (self.system.stack(), false),
             name if let Ok(index) = name.parse::<usize>() => (
                 self.x
                     .get_mut(index)
@@ -68,7 +109,7 @@ impl Cpu {
 
     fn read(&self, register: u32, sp: bool) -> u64 {
         if register == 31 {
-            return if sp { self.sp } else { 0 };
+            return if sp { self.system.get_stack() } else { 0 };
         }
         self.x[register as usize]
     }
@@ -78,7 +119,7 @@ impl Cpu {
         if register < 31 {
             self.x[register as usize] = value;
         } else if sp {
-            self.sp = value;
+            *self.system.stack() = value;
         }
     }
 
@@ -96,6 +137,17 @@ impl Cpu {
                 gic.set_private(local, pin, asserted);
             }
         }
+        if let Some((gic, local)) = bus.arm_gic_for_cpu_mut(slot) {
+            gic.set_cpu_security(local, self.system.secure());
+            let (irq, fiq) = gic.cpu_inputs(local);
+            if let Some(fiq) = [true, false].into_iter().find(|&is_fiq| {
+                (if is_fiq { fiq } else { irq }) && self.system.allow_interrupt(is_fiq)
+            }) {
+                self.pc = self.system.exception(0, self.pc, self.nzcv, Some(fiq));
+                gic.set_cpu_security(local, self.system.secure());
+                return Ok(Step::Trap);
+            }
+        }
         let instruction = self.fetch(bus, slot)?;
         let rd = instruction & 31;
         let rn = (instruction >> 5) & 31;
@@ -107,15 +159,34 @@ impl Cpu {
             word if word & 0xffff_f0ff == 0xd503_305f => {
                 bus.take_reservation64(slot); // CLREX
             }
+            0xd69f_03e0 => {
+                next = self.system.exception_return(&mut self.nzcv).ok_or_else(|| self.unsupported(instruction))?;
+                if let Some((gic, local)) = bus.arm_gic_for_cpu_mut(slot) {
+                    gic.set_cpu_security(local, self.system.secure());
+                }
+            }
+            word if word & 0xffe0_001f == 0xd400_0001 => {
+                next = self.system.exception(word, next, self.nzcv, None);
+            }
+            word if matches!(word & 0xffff_f0ff, 0xd503_40df | 0xd503_40ff) => {
+                self.system.set_daif_mask((word >> 8) & 15, word & 0x20 == 0);
+            }
+            word if word & 0xffff_feff == 0xd500_40bf => {
+                self.system.select_stack(word & 0x100 != 0);
+            }
             word if word & 0xffd0_0000 == 0xd510_0000 => {
                 let read = word & (1 << 21) != 0;
                 let input = (!read).then(|| self.read(rd, false));
-                let Some(reply) =
+                let key = (word | (1 << 21)) & !31;
+                let reply = if let Some(reply) = self.system.access(key, input, &mut self.nzcv) {
+                    reply.map_err(|_| self.unsupported(word))?
+                } else {
                     self.timer.as_mut().zip(timer_now).and_then(|(timer, now)| {
-                        timer.access((word | (1 << 21)) & !31, now, input)
-                    })
-                else {
-                    return Err(self.unsupported(word));
+                        timer.access(key, now, input)
+                    }).or_else(|| {
+                        bus.arm_gic_for_cpu_mut(slot)
+                            .and_then(|(gic, local)| gic.access_aarch64(local, key, input))
+                    }).ok_or_else(|| self.unsupported(word))?
                 };
                 if let Some(value) = reply {
                     self.write(rd, value, true, false);

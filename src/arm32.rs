@@ -2,6 +2,7 @@
 pub(crate) mod pmsa;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
+pub(crate) mod pl031;
 pub(crate) mod cadence_ttc;
 pub(crate) mod cadence_i2c;
 pub(crate) mod scu;

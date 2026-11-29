@@ -142,7 +142,9 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         cpu.configure_reset_vector(0);
         cpu.initialize_reset_pc();
         if entry.model == "CPU.ARMv8A" {
-            cpu.arm64 = Some(Box::default());
+            let mut arm64 = Box::<crate::arm64::Cpu>::default();
+            arm64.set_platform_identity(&processor.model, affinity);
+            cpu.arm64 = Some(arm64);
         } else {
             cpu.arm32 = Some(Box::new(processor));
         }
@@ -238,6 +240,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
+            "Timers.PL031" => map_pl031(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
@@ -339,27 +342,38 @@ pub(crate) fn cadence_i2c_echo_registration(registration: &str, body_empty: bool
 
 fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
     let (base, aperture) = super::sysbus_range(entry, 0x40)?;
+    let routes = arm_irq_routes(entry, controllers)?;
+    bus.map_cadence_i2c(crate::arm32::cadence_i2c::CadenceI2c::new(
+        entry.name.clone(), base, aperture, routes,
+    )).map_err(|error| entry.error(&error))
+}
+
+fn arm_irq_routes(entry: &Entry, controllers: &[Option<&str>]) -> Result<Vec<(usize, usize)>, String> {
     let mut routes = Vec::new();
     for (_, wire) in &entry.body {
-        let (source, targets) = wire.split_once("->").ok_or_else(|| entry.error("unsupported Cadence I2C property"))?;
+        let (source, targets) = wire.split_once("->").ok_or_else(|| entry.error("unsupported peripheral property"))?;
         if !matches!(source.trim(), "" | "IRQ") {
-            return Err(entry.error("unknown Cadence I2C output"));
+            return Err(entry.error("unknown peripheral output"));
         }
         for target in targets.split('|') {
             let (name, pin) = target.trim().split_once('@')
-                .ok_or_else(|| entry.error("expected Cadence I2C interrupt pin"))?;
+                .ok_or_else(|| entry.error("expected peripheral interrupt pin"))?;
             let slot = controllers.iter().position(|&controller| controller == Some(name.trim()))
-                .ok_or_else(|| entry.error("unknown Cadence I2C interrupt controller"))?;
+                .ok_or_else(|| entry.error("unknown peripheral interrupt controller"))?;
             let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
             if pin >= 988 || routes.contains(&(slot, pin as usize)) {
-                return Err(entry.error("invalid Cadence I2C interrupt pin"));
+                return Err(entry.error("invalid peripheral interrupt pin"));
             }
             routes.push((slot, pin as usize));
         }
     }
-    bus.map_cadence_i2c(crate::arm32::cadence_i2c::CadenceI2c::new(
-        entry.name.clone(), base, aperture, routes,
-    )).map_err(|error| entry.error(&error))
+    Ok(routes)
+}
+
+fn map_pl031(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let routes = arm_irq_routes(entry, controllers)?;
+    bus.map_pl031(crate::arm32::pl031::Pl031::new(entry.address()?, routes))
+        .map_err(|error| entry.error(&error))
 }
 
 fn map_zynqmp_dma(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
@@ -570,6 +584,7 @@ fn map_timer(
 
 fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<usize>) -> Result<(), String> {
     let mut version = Version::V3;
+    let mut security_extensions = false;
     let mut shared = 960;
     let properties: Vec<_> = entry
         .body
@@ -600,6 +615,7 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
                 shared = number(value).map_err(|error| entry.error(&error))? as usize
             }
             ("supportsTwoSecurityStates", "false") => {}
+            ("supportsTwoSecurityStates", "true") => security_extensions = true,
             _ => return Err(entry.error("unsupported ARM GIC configuration")),
         }
     }
@@ -679,7 +695,10 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
         }
     }
     let local_affinities: Vec<_> = slots.iter().map(|&slot| affinities[slot]).collect();
-    let gic = Gic::new(version, shared, &local_affinities).map_err(|error| entry.error(&error))?;
+    let mut gic = Gic::new(version, shared, &local_affinities).map_err(|error| entry.error(&error))?;
+    if security_extensions {
+        gic.enable_security_extensions();
+    }
     machine
         .bus
         .map_arm_gic_for_cpus(gic, windows, slots)

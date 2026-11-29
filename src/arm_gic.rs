@@ -34,6 +34,7 @@ impl Window {
 #[derive(Clone, Copy)]
 struct Interrupt {
     group: usize,
+    secure_group_one: bool,
     priority: u8,
     targets: u8,
     route: u64,
@@ -48,6 +49,7 @@ impl Default for Interrupt {
     fn default() -> Self {
         Self {
             group: 0,
+            secure_group_one: false,
             priority: 0,
             targets: 1,
             route: 0,
@@ -86,6 +88,7 @@ impl Interrupt {
         }
         Ok(Self {
             group: group as usize,
+            secure_group_one: false,
             priority: u8::try_from(priority).map_err(io::Error::other)?,
             targets: u8::try_from(targets).map_err(io::Error::other)?,
             route,
@@ -105,6 +108,8 @@ impl Interrupt {
 #[derive(Clone)]
 struct CpuInterface {
     affinity: u32,
+    secure: bool,
+    fiq_enabled: bool,
     private: [Interrupt; PRIVATE_INTERRUPTS],
     enabled_groups: u8,
     split_eoi: bool,
@@ -127,6 +132,8 @@ impl CpuInterface {
         }
         Self {
             affinity,
+            secure: true,
+            fiq_enabled: false,
             private,
             enabled_groups: 0,
             split_eoi: false,
@@ -167,6 +174,7 @@ impl CpuInterface {
 pub(crate) struct Gic {
     version: Version,
     distributor: u32,
+    security_extensions: bool,
     shared: Vec<Interrupt>,
     shared_candidates: BTreeSet<usize>,
     cpus: Vec<CpuInterface>,
@@ -184,10 +192,37 @@ impl Gic {
         Ok(Self {
             version,
             distributor: 0,
+            security_extensions: false,
             shared: vec![Interrupt::default(); shared_count],
             shared_candidates: BTreeSet::new(),
             cpus: affinities.iter().copied().map(CpuInterface::new).collect(),
         })
+    }
+
+    pub(crate) fn enable_security_extensions(&mut self) {
+        self.security_extensions = true;
+    }
+
+    pub(crate) fn supports_snapshot(&self) -> bool {
+        !self.security_extensions
+    }
+
+    fn security_enabled(&self) -> bool {
+        self.security_extensions && self.distributor & 0x40 == 0
+    }
+
+    pub(crate) fn set_cpu_security(&mut self, cpu: usize, secure: bool) {
+        if self.security_extensions && let Some(interface) = self.cpus.get_mut(cpu) {
+            interface.secure = secure;
+        }
+    }
+
+    fn secure_access(&self, cpu: usize) -> bool {
+        !self.security_enabled() || self.cpus.get(cpu).is_none_or(|interface| interface.secure)
+    }
+
+    fn group_one(&self, cpu: usize) -> usize {
+        if self.version == Version::V3 && self.security_enabled() && self.secure_access(cpu) { 2 } else { 1 }
     }
 
     fn interrupt(&self, cpu: usize, id: usize) -> Option<&Interrupt> {
@@ -236,7 +271,8 @@ impl Gic {
     }
 
     fn routed(&self, cpu: usize, interrupt: &Interrupt) -> bool {
-        if self.version == Version::V3 && self.distributor & 0x10 != 0 {
+        let affinity_routing = if self.security_enabled() && interrupt.group == 1 { 0x20 } else { 0x10 };
+        if self.version == Version::V3 && self.distributor & affinity_routing != 0 {
             !self.cpus[cpu].processor_sleep
                 && (interrupt.route & (1 << 31) != 0
                     || (interrupt.route & 0x00ff_ffff) as u32
@@ -258,14 +294,15 @@ impl Gic {
             .last()
             .map_or(0x100, |(_, priority)| u16::from(*priority));
         let eligible = |interrupt: &Interrupt| {
-            let group_bit = 1 << interrupt.group;
-            let preemption_shift = interface.binary_point[interrupt.group].saturating_add(1);
+            let group_number = if self.security_enabled() && interrupt.group == 0 && interrupt.secure_group_one { 2 } else { interrupt.group };
+            let group_bit = 1 << group_number;
+            let preemption_shift = interface.binary_point[group_number.min(1)].saturating_add(1);
             interrupt.enabled
                 && interrupt.pending()
                 && !interrupt.active
                 && interface.enabled_groups & group_bit != 0
                 && self.distributor & u32::from(group_bit) != 0
-                && group.is_none_or(|group| group == interrupt.group)
+                && group.is_none_or(|group| group == group_number)
                 && interrupt.priority < interface.priority_mask
                 && (u16::from(interrupt.priority) >> preemption_shift)
                     < (running >> preemption_shift)
@@ -285,6 +322,16 @@ impl Gic {
     }
 
     pub(crate) fn cpu_inputs(&self, cpu: usize) -> (bool, bool) {
+        if self.security_enabled() {
+            let group0 = self.highest_pending(cpu, Some(0)) != SPURIOUS_INTERRUPT;
+            let nonsecure = self.highest_pending(cpu, Some(1)) != SPURIOUS_INTERRUPT;
+            if self.version == Version::V2 {
+                let fiq_enabled = self.cpus.get(cpu).is_some_and(|interface| interface.fiq_enabled);
+                return (nonsecure || group0 && !fiq_enabled, group0 && fiq_enabled);
+            }
+            let secure = self.highest_pending(cpu, Some(2)) != SPURIOUS_INTERRUPT;
+            return if self.secure_access(cpu) { (secure, group0 || nonsecure) } else { (nonsecure, group0 || secure) };
+        }
         match self.version {
             Version::V2 => (self.highest_pending(cpu, None) != SPURIOUS_INTERRUPT, false),
             Version::V3 => (
@@ -443,6 +490,9 @@ impl Gic {
         if self.version != Version::V3 {
             return None;
         }
+        let group_one = self.group_one(cpu);
+        let secure = self.secure_access(cpu);
+        let two_security_states = self.security_enabled();
         let interface = self.cpus.get_mut(cpu)?;
         let reply = match (register, value) {
             (0x0004_0006, None) => u32::from(interface.priority_mask), // ICC_PMR
@@ -452,8 +502,10 @@ impl Gic {
                     None
                 });
             }
+            (0x000c_0008 | 0x000c_0048 | 0x000c_0068, _) if !secure =>
+                return Some(value.is_none().then_some(0)),
             (0x000c_0008 | 0x000c_000c, None) => {
-                let group = usize::from(register & 4 != 0);
+                let group = if register & 4 != 0 { group_one } else { 0 };
                 u32::from(self.acknowledge(cpu, Some(group))) // ICC_IAR0/1
             }
             (0x000c_0028 | 0x000c_002c, Some(value)) => {
@@ -461,17 +513,17 @@ impl Gic {
                 return Some(None);
             }
             (0x000c_0048 | 0x000c_004c, None) => {
-                let group = usize::from(register & 4 != 0);
+                let group = if register & 4 != 0 { group_one } else { 0 };
                 u32::from(self.highest_pending(cpu, Some(group))) // ICC_HPPIR0/1
             }
             (0x000c_0068 | 0x000c_006c, value) => {
                 // ICC_BPR0/1
-                let group = usize::from(register & 4 != 0);
+                let group = if register & 4 != 0 { group_one } else { 0 };
                 if let Some(value) = value {
-                    interface.binary_point[group] = value as u8 & 7;
+                    interface.binary_point[group.min(1)] = value as u8 & 7;
                     return Some(None);
                 }
-                u32::from(interface.binary_point[group])
+                u32::from(interface.binary_point[group.min(1)])
             }
             (0x000c_006b, None) => interface
                 .active
@@ -479,7 +531,10 @@ impl Gic {
                 .map_or(0xff, |(_, priority)| u32::from(*priority)), // ICC_RPR
             (0x000c_00cc | 0x000c_00ec, value) => {
                 // ICC_IGRPEN0/1
-                let group = u32::from(register & 0x20 != 0);
+                let group = if register & 0x20 != 0 { group_one } else { 0 };
+                if group == 0 && !secure {
+                    return Some(value.is_none().then_some(0));
+                }
                 if let Some(value) = value {
                     interface.enabled_groups =
                         (interface.enabled_groups & !(1 << group)) | (((value & 1) as u8) << group);
@@ -499,6 +554,17 @@ impl Gic {
                 return Some(None);
             }
             (0x000c_00ac, value) => return Some(value.is_none().then_some(7)), // ICC_SRE
+            (0x00cc_008c, value) if two_security_states => {
+                if let Some(value) = value { interface.split_eoi = value & (1 << 2) != 0; }
+                return Some(value.is_none().then_some(0x400 | (u32::from(interface.split_eoi) << 2)));
+            }
+            (0x00cc_00ec, value) if two_security_states => {
+                if let Some(value) = value {
+                    interface.enabled_groups = (interface.enabled_groups & 1) | ((value as u8 & 3) << 1);
+                }
+                return Some(value.is_none().then_some(u32::from(interface.enabled_groups >> 1)));
+            }
+            (0x00cc_00ac, value) => return Some(value.is_none().then_some(15)),
             (0x008c_0008 | 0x008c_0009, value) => {
                 let register = &mut interface.virtual_active_priorities[(register & 1) as usize];
                 if let Some(value) = value {
@@ -539,17 +605,41 @@ impl Gic {
         Some(Some(reply))
     }
 
+    pub(crate) fn access_aarch64(&mut self, cpu: usize, key: u32, value: Option<u64>) -> Option<Option<u64>> {
+        if key == 0xd538_4600 {
+            return self.access_aarch32(cpu, 0x0004_0006, value.map(|value| value as u32))
+                .map(|value| value.map(u64::from));
+        }
+        if key & 0xffff_ff1f == 0xd538_cb00 && (5..=7).contains(&((key >> 5) & 7)) {
+            return self.send_aarch32_sgi(cpu, ((key >> 5) & 7) - 5, value?).then_some(None);
+        }
+        if key & 0xfff9_f000 != 0xd538_c000 {
+            return None;
+        }
+        let operation = match (key >> 17) & 3 { 0 => 0, 2 => 4, 3 => 6, _ => return None };
+        let register = (operation << 21) | 0x000c_0000 | (key & 0xe0) | ((key >> 8) & 15);
+        self.access_aarch32(cpu, register, value.map(|value| value as u32))
+            .map(|value| value.map(u64::from))
+    }
+
     pub(crate) fn send_aarch32_sgi(&mut self, source: usize, operation: u32, value: u64) -> bool {
         if self.version != Version::V3 || operation > 2 || source >= self.cpus.len() {
             return false;
         }
-        let group = usize::from(operation != 2);
+        let group = match operation {
+            0 => self.group_one(source),
+            1 if self.group_one(source) == 2 => 1,
+            1 if self.security_enabled() => 2,
+            1 => 1,
+            _ => 0,
+        };
         let id = ((value >> 24) & 15) as usize;
         let broadcast = value & (1 << 40) != 0;
         let affinity_prefix = (((value >> 48) & 255) << 24)
             | (((value >> 32) & 255) << 16)
             | (((value >> 16) & 255) << 8);
         let range = ((value >> 44) & 15) as u32;
+        let security_enabled = self.security_enabled();
         for (slot, target) in self.cpus.iter_mut().enumerate() {
             let affinity = target.affinity;
             let target_index = affinity & 255;
@@ -560,7 +650,9 @@ impl Gic {
                     && target_index / 16 == range
                     && value & (1 << (target_index % 16)) != 0
             };
-            if routed && target.private[id].group == group {
+            let interrupt = &target.private[id];
+            let target_group = if security_enabled && interrupt.group == 0 && interrupt.secure_group_one { 2 } else { interrupt.group };
+            if routed && target_group == group {
                 target.private[id].pending = true;
             }
         }
@@ -647,27 +739,29 @@ impl Gic {
     }
 
     pub(crate) fn read_window(&mut self, cpu: usize, kind: WindowKind, offset: u32) -> u32 {
+        let secure = self.secure_access(cpu);
         match kind {
             WindowKind::Distributor => self.read_distributor(cpu, offset),
             WindowKind::CpuInterface => self.read_cpu_interface(cpu, offset),
-            WindowKind::Redistributor(target) => self.read_redistributor(target, offset),
+            WindowKind::Redistributor(target) => self.read_redistributor(target, offset, secure),
         }
     }
 
     pub(crate) fn write_window(&mut self, cpu: usize, kind: WindowKind, offset: u32, value: u32) {
+        let secure = self.secure_access(cpu);
         match kind {
             WindowKind::Distributor => self.write_distributor(cpu, offset, value),
             WindowKind::CpuInterface => self.write_cpu_interface(cpu, offset, value),
-            WindowKind::Redistributor(target) => self.write_redistributor(target, offset, value),
+            WindowKind::Redistributor(target) => self.write_redistributor(target, offset, value, secure),
         }
     }
 
-    fn read_bank(&self, cpu: usize, word: usize, read: impl Fn(Interrupt) -> bool) -> u32 {
+    fn read_bank(&self, cpu: usize, word: usize, secure: bool, read: impl Fn(Interrupt) -> bool) -> u32 {
         (0..32).fold(0, |result, bit| {
             result
                 | (u32::from(
                     self.interrupt(cpu, word * 32 + bit)
-                        .is_some_and(|irq| read(*irq)),
+                        .is_some_and(|irq| (secure || irq.group == 1) && read(*irq)),
                 ) << bit)
         })
     }
@@ -677,26 +771,31 @@ impl Gic {
         cpu: usize,
         word: usize,
         bits: u32,
+        secure: bool,
         mut write: impl FnMut(&mut Interrupt, bool),
     ) {
         for bit in 0..32 {
-            if let Some(interrupt) = self.interrupt_mut(cpu, word * 32 + bit) {
+            if let Some(interrupt) = self.interrupt_mut(cpu, word * 32 + bit)
+                && (secure || interrupt.group == 1)
+            {
                 write(interrupt, bits & (1 << bit) != 0);
             }
         }
     }
 
-    fn read_register(&self, cpu: usize, offset: u32) -> Option<u32> {
+    fn read_register(&self, cpu: usize, offset: u32, secure: bool) -> Option<u32> {
         let word = ((offset & 0x7f) / 4) as usize;
         Some(match offset {
-            0x080..=0x0fc => self.read_bank(cpu, word, |irq| irq.group != 0),
-            0x100..=0x1fc => self.read_bank(cpu, word, |irq| irq.enabled),
-            0x200..=0x2fc => self.read_bank(cpu, word, Interrupt::pending),
-            0x300..=0x3fc => self.read_bank(cpu, word, |irq| irq.active),
+            0x080..=0x0fc if secure => self.read_bank(cpu, word, secure, |irq| irq.group != 0),
+            0xd00..=0xd7c if secure && self.security_enabled() && self.version == Version::V3 =>
+                self.read_bank(cpu, word, secure, |irq| irq.secure_group_one),
+            0x100..=0x1fc => self.read_bank(cpu, word, secure, |irq| irq.enabled),
+            0x200..=0x2fc => self.read_bank(cpu, word, secure, Interrupt::pending),
+            0x300..=0x3fc => self.read_bank(cpu, word, secure, |irq| irq.active),
             0x400..=0x7fc | 0x800..=0xbfc => {
                 let first = (offset & 0x3ff) as usize;
                 (0..4).fold(0, |result, byte| {
-                    let value = self.interrupt(cpu, first + byte).map_or(0, |irq| {
+                    let value = self.interrupt(cpu, first + byte).filter(|irq| secure || irq.group == 1).map_or(0, |irq| {
                         if offset < 0x800 {
                             irq.priority
                         } else if first + byte < 32 {
@@ -713,7 +812,7 @@ impl Gic {
                 (0..16).fold(0, |result, field| {
                     let edge = self
                         .interrupt(cpu, first + field)
-                        .is_some_and(|irq| irq.edge);
+                        .is_some_and(|irq| (secure || irq.group == 1) && irq.edge);
                     result | (u32::from(edge) << (2 * field + 1))
                 })
             }
@@ -721,22 +820,27 @@ impl Gic {
         })
     }
 
-    fn write_register(&mut self, cpu: usize, offset: u32, value: u32) -> bool {
+    fn write_register(&mut self, cpu: usize, offset: u32, value: u32, secure: bool) -> bool {
         let word = ((offset & 0x7f) / 4) as usize;
         match offset {
-            0x080..=0x0fc => {
-                self.write_bank(cpu, word, value, |irq, set| irq.group = usize::from(set))
+            0x080..=0x0fc if secure => {
+                self.write_bank(cpu, word, value, secure, |irq, set| irq.group = usize::from(set))
             }
-            0x100..=0x17c => self.write_bank(cpu, word, value, |irq, set| irq.enabled |= set),
-            0x180..=0x1fc => self.write_bank(cpu, word, value, |irq, set| irq.enabled &= !set),
-            0x200..=0x27c => self.write_bank(cpu, word, value, |irq, set| irq.pending |= set),
-            0x280..=0x2fc => self.write_bank(cpu, word, value, |irq, set| irq.pending &= !set),
-            0x300..=0x37c => self.write_bank(cpu, word, value, |irq, set| irq.active |= set),
-            0x380..=0x3fc => self.write_bank(cpu, word, value, |irq, set| irq.active &= !set),
+            0xd00..=0xd7c if secure && self.security_enabled() && self.version == Version::V3 => {
+                self.write_bank(cpu, word, value, secure, |irq, set| irq.secure_group_one = set)
+            }
+            0x100..=0x17c => self.write_bank(cpu, word, value, secure, |irq, set| irq.enabled |= set),
+            0x180..=0x1fc => self.write_bank(cpu, word, value, secure, |irq, set| irq.enabled &= !set),
+            0x200..=0x27c => self.write_bank(cpu, word, value, secure, |irq, set| irq.pending |= set),
+            0x280..=0x2fc => self.write_bank(cpu, word, value, secure, |irq, set| irq.pending &= !set),
+            0x300..=0x37c => self.write_bank(cpu, word, value, secure, |irq, set| irq.active |= set),
+            0x380..=0x3fc => self.write_bank(cpu, word, value, secure, |irq, set| irq.active &= !set),
             0x400..=0x7fc | 0x800..=0xbfc => {
                 let first = (offset & 0x3ff) as usize;
                 for byte in 0..4 {
-                    if let Some(irq) = self.interrupt_mut(cpu, first + byte) {
+                    if let Some(irq) = self.interrupt_mut(cpu, first + byte)
+                        && (secure || irq.group == 1)
+                    {
                         let value = (value >> (8 * byte)) as u8;
                         if offset < 0x800 {
                             irq.priority = value;
@@ -751,6 +855,7 @@ impl Gic {
                 for field in 0..16 {
                     if first + field >= 16
                         && let Some(irq) = self.interrupt_mut(cpu, first + field)
+                        && (secure || irq.group == 1)
                     {
                         irq.edge = value & (1 << (2 * field + 1)) != 0;
                     }
@@ -772,11 +877,15 @@ impl Gic {
     }
 
     pub(crate) fn read_distributor(&self, cpu: usize, offset: u32) -> u32 {
+        let secure = self.secure_access(cpu);
         match offset {
-            0 => self.distributor | if self.version == Version::V3 { 1 << 6 } else { 0 },
+            0 if !secure => (self.distributor >> 1 & 1)
+                | if self.version == Version::V3 { self.distributor >> 1 & 0x10 } else { 0 },
+            0 => self.distributor | if self.version == Version::V3 && !self.security_enabled() { 1 << 6 } else { 0 },
             4 => {
                 (self.shared.len() / 32) as u32
                     | ((self.cpus.len() - 1) as u32) << 5
+                    | (u32::from(self.security_enabled()) << 10)
                     | 9 << 19
                     | 31 << 27
             }
@@ -785,17 +894,26 @@ impl Gic {
             0xffe8 if self.version == Version::V3 => 0x30,
             0x6100..=0x7fdc if self.version == Version::V3 => {
                 let route = (offset - 0x6100) as usize / 8;
-                self.shared.get(route).map_or(0, |interrupt| {
+                self.shared.get(route).filter(|interrupt| secure || interrupt.group == 1).map_or(0, |interrupt| {
                     (interrupt.route >> ((offset & 4) * 8)) as u32
                 })
             }
-            _ => self.read_register(cpu, offset).unwrap_or(0),
+            _ => self.read_register(cpu, offset, secure).unwrap_or(0),
         }
     }
 
     pub(crate) fn write_distributor(&mut self, cpu: usize, offset: u32, value: u32) {
+        let secure = self.secure_access(cpu);
         match offset {
-            0 => self.distributor = value & if self.version == Version::V3 { 0x13 } else { 3 },
+            0 if !secure => {
+                let mask = if self.version == Version::V3 { 0x22 } else { 2 };
+                self.distributor = self.distributor & !mask | ((value << 1) & mask);
+            }
+            0 => {
+                let v3 = self.version == Version::V3;
+                let mask = if v3 && self.security_enabled() { 0x77 } else if v3 { 0x13 } else { 3 };
+                self.distributor = value & mask | (self.distributor & 0x40);
+            }
             0xf00 if self.version == Version::V2 => {
                 let id = (value & 15) as usize;
                 let filter = (value >> 24) & 3;
@@ -812,14 +930,16 @@ impl Gic {
             }
             0x6100..=0x7fdc if self.version == Version::V3 => {
                 let route = (offset - 0x6100) as usize / 8;
-                if let Some(interrupt) = self.shared.get_mut(route) {
+                if let Some(interrupt) = self.shared.get_mut(route)
+                    && (secure || interrupt.group == 1)
+                {
                     let shift = (offset & 4) * 8;
                     interrupt.route = (interrupt.route & !(u64::from(u32::MAX) << shift))
                         | (u64::from(value) << shift);
                 }
             }
             _ => {
-                self.write_register(cpu, offset, value);
+                self.write_register(cpu, offset, value, secure);
             }
         }
     }
@@ -828,16 +948,18 @@ impl Gic {
         let Some(interface) = self.cpus.get(cpu) else {
             return 0;
         };
+        let secure = self.secure_access(cpu);
         match offset {
-            0 => u32::from(interface.enabled_groups),
+            0 if !secure => u32::from(interface.enabled_groups >> 1 & 1),
+            0 => u32::from(interface.enabled_groups) | (u32::from(interface.fiq_enabled) << 3),
             4 => u32::from(interface.priority_mask),
             8 => u32::from(interface.binary_point[0]),
-            0x0c => u32::from(self.acknowledge(cpu, None)),
+            0x0c => u32::from(self.acknowledge(cpu, (!secure).then_some(1))),
             0x14 => interface
                 .active
                 .last()
                 .map_or(0xff, |(_, priority)| u32::from(*priority)),
-            0x18 => u32::from(self.highest_pending(cpu, None)),
+            0x18 => u32::from(self.highest_pending(cpu, (!secure).then_some(1))),
             0x1c => u32::from(interface.binary_point[1]),
             0x20 => u32::from(self.acknowledge(cpu, Some(1))),
             0x28 => u32::from(self.highest_pending(cpu, Some(1))),
@@ -846,8 +968,20 @@ impl Gic {
     }
 
     pub(crate) fn write_cpu_interface(&mut self, cpu: usize, offset: u32, value: u32) {
+        let secure = self.secure_access(cpu);
+        let two_security_states = self.security_enabled();
         match offset {
-            0 => self.set_cpu_groups(cpu, value as u8),
+            0 if !secure => {
+                if let Some(interface) = self.cpus.get_mut(cpu) {
+                    interface.enabled_groups = interface.enabled_groups & !2 | (((value & 1) as u8) << 1);
+                }
+            }
+            0 => {
+                self.set_cpu_groups(cpu, value as u8);
+                if let Some(interface) = self.cpus.get_mut(cpu) {
+                    interface.fiq_enabled = two_security_states && value & 8 != 0;
+                }
+            }
             4 => self.set_priority_mask(cpu, value as u8),
             8 | 0x1c if cpu < self.cpus.len() => {
                 self.cpus[cpu].binary_point[usize::from(offset != 8)] = value as u8 & 7
@@ -857,7 +991,7 @@ impl Gic {
         }
     }
 
-    pub(crate) fn read_redistributor(&self, cpu: usize, offset: u32) -> u32 {
+    fn read_redistributor(&self, cpu: usize, offset: u32, secure: bool) -> u32 {
         let Some(interface) = self.cpus.get(cpu) else {
             return 0;
         };
@@ -882,12 +1016,13 @@ impl Gic {
             | 0x1_0380
             | 0x1_0400..=0x1_041c
             | 0x1_0c00
-            | 0x1_0c04 => self.read_register(cpu, offset - 0x1_0000).unwrap_or(0),
+            | 0x1_0c04
+            | 0x1_0d00 => self.read_register(cpu, offset - 0x1_0000, secure).unwrap_or(0),
             _ => 0,
         }
     }
 
-    pub(crate) fn write_redistributor(&mut self, cpu: usize, offset: u32, value: u32) {
+    fn write_redistributor(&mut self, cpu: usize, offset: u32, value: u32, secure: bool) {
         match offset {
             0x14 if cpu < self.cpus.len() => self.cpus[cpu].processor_sleep = value & 2 != 0,
             0x1_0080
@@ -899,8 +1034,9 @@ impl Gic {
             | 0x1_0380
             | 0x1_0400..=0x1_041c
             | 0x1_0c00
-            | 0x1_0c04 => {
-                self.write_register(cpu, offset - 0x1_0000, value);
+            | 0x1_0c04
+            | 0x1_0d00 => {
+                self.write_register(cpu, offset - 0x1_0000, value, secure);
             }
             _ => {}
         }
@@ -912,10 +1048,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arm_gic_security_routes_three_groups_and_masks_nonsecure_registers() {
+        let mut gic = Gic::new(Version::V3, 32, &[0]).unwrap();
+        gic.enable_security_extensions();
+        gic.write_distributor(0, 0, 7);
+        gic.write_distributor(0, 0x84, 1 << 1);
+        gic.write_distributor(0, 0xd04, 1 << 2);
+        gic.write_distributor(0, 0x104, 7);
+        gic.set_priority_mask(0, 0xff);
+        assert_eq!(gic.access_aarch64(0, 0xd538_c8c0, Some(1)), Some(None));
+        assert_eq!(gic.access_aarch64(0, 0xd53e_cce0, Some(3)), Some(None));
+
+        gic.set_shared(1, true);
+        assert_eq!(gic.cpu_inputs(0), (false, true));
+        gic.set_shared(2, true);
+        assert_eq!(gic.cpu_inputs(0), (true, true));
+
+        gic.set_cpu_security(0, false);
+        assert_eq!(gic.read_distributor(0, 0x104), 1 << 1);
+        gic.write_distributor(0, 0x184, 7);
+        gic.set_cpu_security(0, true);
+        assert_eq!(gic.read_distributor(0, 0x104), 5);
+        assert_eq!(gic.highest_pending(0, Some(2)), 34);
+        assert_eq!(gic.highest_pending(0, Some(1)), SPURIOUS_INTERRUPT);
+    }
+
+    #[test]
     fn arm_gic_v3_sgi_targets_affinity_and_excludes_broadcast_source() {
         let mut gic = Gic::new(Version::V3, 32, &[0, 1, 0x101]).unwrap();
         for slot in 0..3 {
-            gic.write_redistributor(slot, 0x1_0080, 1 << 4);
+            gic.write_redistributor(slot, 0x1_0080, 1 << 4, true);
             gic.set_cpu_groups(slot, 2);
             gic.set_priority_mask(slot, 0xff);
         }
@@ -983,8 +1145,8 @@ mod tests {
     fn split_end_of_interrupt_keeps_the_source_active_until_deactivation() {
         let mut gic = Gic::new(Version::V3, 32, &[0]).unwrap();
         gic.write_distributor(0, 0, 2);
-        gic.write_redistributor(0, 0x1_0080, 1 << 27);
-        gic.write_redistributor(0, 0x1_0100, 1 << 27);
+        gic.write_redistributor(0, 0x1_0080, 1 << 27, true);
+        gic.write_redistributor(0, 0x1_0100, 1 << 27, true);
         gic.set_cpu_groups(0, 2);
         gic.set_priority_mask(0, 0xff);
         gic.set_private(0, 27, true);
@@ -1000,12 +1162,12 @@ mod tests {
     fn redistributor_private_interrupts_stay_in_their_cpu_bank() {
         let mut gic = Gic::new(Version::V3, 64, &[0, 1]).unwrap();
         gic.write_distributor(0, 0, 3);
-        gic.write_redistributor(1, 0x1_0080, 1 << 27);
-        gic.write_redistributor(1, 0x1_0100, 1 << 27);
+        gic.write_redistributor(1, 0x1_0080, 1 << 27, true);
+        gic.write_redistributor(1, 0x1_0100, 1 << 27, true);
         gic.set_priority_mask(1, 0x80);
         gic.set_cpu_groups(1, 3);
         gic.set_private(1, 27, true);
-        assert_eq!(gic.read_redistributor(0, 0x1_0100), 0xffff);
+        assert_eq!(gic.read_redistributor(0, 0x1_0100, true), 0xffff);
         assert_eq!(gic.acknowledge(1, Some(0)), 1023);
         assert_eq!(gic.acknowledge(1, Some(1)), 27);
         gic.end_interrupt(1, 27);
