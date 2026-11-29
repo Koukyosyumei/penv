@@ -1683,6 +1683,31 @@ impl Thumb {
         (&self.fp, self.fpscr)
     }
 
+    pub(crate) fn debug_vfp_register(&mut self, index: u32, value: Option<u64>) -> Option<Option<u64>> {
+        match index {
+            42..=57 => {
+                let word = (index as usize - 42) * 2;
+                if let Some(value) = value {
+                    self.fp[word] = value as u32;
+                    self.fp[word + 1] = (value >> 32) as u32;
+                    Some(None)
+                } else {
+                    Some(Some(u64::from(self.fp[word]) | (u64::from(self.fp[word + 1]) << 32)))
+                }
+            }
+            74 | 75..=106 => {
+                let register = if index == 74 { &mut self.fpscr } else { &mut self.fp[(index - 75) as usize] };
+                if let Some(value) = value {
+                    *register = u32::try_from(value).ok()?;
+                    Some(None)
+                } else {
+                    Some(Some(u64::from(*register)))
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn vfp_words_mut(&mut self) -> &mut [u32; 32] {
         &mut self.fp
     }

@@ -1608,11 +1608,15 @@ impl Machine {
     pub(crate) fn gdb_architecture(&self, slots: &[usize]) -> Option<crate::gdb_remote::Architecture> {
         use crate::gdb_remote::Architecture;
         let architecture = |hart: &Hart| {
-            if hart.name.is_none() || hart.arm64.is_some() || hart.thumb.is_some() || hart.csr.embedded_base {
+            if hart.name.is_none() || hart.arm64.is_some() || hart.csr.embedded_base {
                 return None;
+            }
+            if let Some(thumb) = &hart.thumb {
+                return Some(if thumb.thumb2 && !thumb.cortex_m3 { Architecture::CortexMVfp } else { Architecture::CortexM });
             }
             Some(match &hart.arm32 {
                 Some(cpu) if cpu.is_v8r() => Architecture::ArmV8R,
+                Some(cpu) if matches!(cpu.model.as_str(), "cortex-r5f" | "cortex-r8") => Architecture::ArmV7Vfp,
                 Some(_) => Architecture::Arm32,
                 None if hart.rv64.is_some() => Architecture::Rv64,
                 None => Architecture::Rv32,
@@ -2770,6 +2774,16 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn monitor_step_debug_cortex_m(&mut self, count: u64, output: &mut impl Write) -> Result<(Stop, u64), String> {
+        self.prepare_monitor_cortex_run()?;
+        let was_paused = std::mem::replace(&mut self.primary.monitor_paused, false);
+        self.resume_cpu();
+        let result = self.run_selected(count, Some(0), output, |_, _| false);
+        self.pause_cpu();
+        self.primary.monitor_paused = was_paused;
+        result
+    }
+
     // Monitor steps count completed instructions. A precise fault redirects the
     // CPU without completing the access, so stepping continues in the handler.
     pub fn monitor_step_cortex_m(
@@ -3874,11 +3888,24 @@ impl Hart {
         Ok(())
     }
 
+    pub(crate) fn debug_vfp_register(&mut self, index: u32, value: Option<u64>) -> Option<Option<u64>> {
+        if let Some(cpu) = &mut self.arm32 {
+            cpu.debug_vfp_register(index, value)
+        } else {
+            self.thumb.as_mut()?.debug_vfp_register(index, value)
+        }
+    }
+
     pub fn monitor_integer_register(
         &mut self,
         index: u32,
         value: Option<u32>,
     ) -> Result<Option<u32>, String> {
+        if matches!(index, 74..=106) && self.arm32.as_ref().is_some_and(|cpu| !cpu.is_v8r())
+            && let Some(value) = self.debug_vfp_register(index, value.map(u64::from))
+        {
+            return Ok(value.map(|value| value as u32));
+        }
         if let Some(cpu) = &mut self.arm32 {
             let index = if cpu.is_v8r() {
                 match index {

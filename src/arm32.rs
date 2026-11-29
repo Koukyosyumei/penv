@@ -919,6 +919,10 @@ impl Cpu {
             .ok_or_else(|| format!("unknown AArch32 system register {name:?}"))
     }
 
+    pub(crate) fn debug_vfp_register(&mut self, index: u32, value: Option<u64>) -> Option<Option<u64>> {
+        self.thumb.debug_vfp_register(index, value)
+    }
+
     pub(crate) fn monitor_exception_vector(&mut self, cpu: &str, value: Option<u32>) -> Option<u32> {
         let Some(value) = value else {
             return Some(self.vbar);

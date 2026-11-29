@@ -58,19 +58,34 @@ pub(crate) enum Architecture {
     Rv32,
     Rv64,
     Arm32,
+    ArmV7Vfp,
     ArmV8R,
+    CortexM,
+    CortexMVfp,
 }
 
 impl Architecture {
     fn registers(self) -> &'static [&'static str] {
         match self {
             Self::Rv32 | Self::Rv64 => &RV32_REGISTER_NAMES,
-            Self::Arm32 | Self::ArmV8R => &ARM_REGISTER_NAMES,
+            _ => &ARM_REGISTER_NAMES,
         }
     }
 
     fn register_number(self, index: usize) -> u32 {
-        if matches!(self, Self::Arm32 | Self::ArmV8R) && index == 16 { 25 } else { index as u32 }
+        if !matches!(self, Self::Rv32 | Self::Rv64) && index == 16 { 25 } else { index as u32 }
+    }
+
+    fn is_cortex_m(self) -> bool {
+        matches!(self, Self::CortexM | Self::CortexMVfp)
+    }
+
+    fn has_vfp(self) -> bool {
+        matches!(self, Self::ArmV7Vfp | Self::CortexMVfp)
+    }
+
+    fn vfp_registers(self) -> impl Iterator<Item = u32> {
+        (42..58).chain(std::iter::once(74)).filter(move |_| self.has_vfp())
     }
 
     fn system_registers(self) -> &'static [(&'static str, usize, bool)] {
@@ -92,12 +107,13 @@ impl Architecture {
     fn register_numbers(self) -> impl Iterator<Item = u32> {
         (0..self.registers().len()).map(move |index| self.register_number(index))
             .chain((0..self.system_registers().len()).map(|index| 26 + index as u32))
+            .chain(self.vfp_registers())
     }
 
     fn register_width(self, index: u32) -> usize {
         if self == Self::ArmV8R && index >= 26 {
             self.system_registers().get((index - 26) as usize).map_or(0, |description| description.1)
-        } else if self == Self::Rv64 {
+        } else if self.has_vfp() && (42..58).contains(&index) || self == Self::Rv64 {
             8
         } else {
             4
@@ -108,7 +124,8 @@ impl Architecture {
         match self {
             Self::Rv32 => ("riscv:rv32", "org.gnu.gdb.riscv.cpu"),
             Self::Rv64 => ("riscv:rv64", "org.gnu.gdb.riscv.cpu"),
-            Self::Arm32 | Self::ArmV8R => ("arm", "org.gnu.gdb.arm.core"),
+            Self::CortexM | Self::CortexMVfp => ("arm", "org.gnu.gdb.arm.m-profile"),
+            _ => ("arm", "org.gnu.gdb.arm.core"),
         }
     }
 }
@@ -229,6 +246,14 @@ impl Client {
     }
 
     fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if let Some(encoded) = body.strip_prefix("qRcmd,")
+            && hex_bytes(encoded.as_bytes())? == b"start"
+        {
+            if self.architecture.is_cortex_m() {
+                machine.prepare_monitor_cortex_run().map_err(|_| ())?;
+            }
+            return Ok(Some("OK".into()));
+        }
         if body == "vCont?" {
             return Ok(Some("vCont;c;C;s;S".into()));
         }
@@ -402,7 +427,11 @@ impl Client {
             return (Err(format!("invalid GDB CPU slot {slot}")), None);
         };
         machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
-        let result = machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink());
+        let result = if self.architecture.is_cortex_m() {
+            machine.monitor_step_debug_cortex_m(steps, &mut io::sink())
+        } else {
+            machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink())
+        };
         self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
         (result, machine.bus.gdb_watch_hit.take())
     }
@@ -465,6 +494,15 @@ fn register(machine: &mut Machine, arch: Architecture, slot: usize, index: u32, 
         return machine.monitor_arm_system_register(&cpu, register, value)
             .map(|value| value.unwrap_or(0)).map_err(|_| ());
     }
+    if arch.has_vfp() && arch.vfp_registers().any(|number| number == index) {
+        return machine.hart_mut(slot).debug_vfp_register(index, value)
+            .map(|value| value.unwrap_or(0)).ok_or(());
+    }
+    if arch.is_cortex_m() && index == 25 {
+        let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
+        return machine.monitor_named_register(&cpu, "xpsr", value)
+            .map(|value| value.unwrap_or(0)).map_err(|_| ());
+    }
     let value = value.map(u32::try_from).transpose().map_err(|_| ())?;
     if (arch == Architecture::Rv32 && index == 32) || (arch != Architecture::Rv32 && index == 15) {
         let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
@@ -473,7 +511,7 @@ fn register(machine: &mut Machine, arch: Architecture, slot: usize, index: u32, 
     match arch {
         Architecture::Rv32 if index == 0 => return Ok(0),
         Architecture::Rv32 if index >= 32 => return Err(()),
-        Architecture::Arm32 | Architecture::ArmV8R if index > 14 && index != 25 => return Err(()),
+        _ if arch != Architecture::Rv32 && index > 14 && index != 25 => return Err(()),
         _ => {}
     }
     machine.hart_mut(slot).monitor_integer_register(index, value)
@@ -501,6 +539,7 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
         let mut xml = format!("<?xml version=\"1.0\"?><target><architecture>{architecture}</architecture><feature name=\"{feature}\">");
         for (index, name) in arch.registers().iter().enumerate() {
             let number = arch.register_number(index);
+            let name = if arch.is_cortex_m() && number == 25 { "xpsr" } else { name };
             write!(xml, "<reg name=\"{name}\" bitsize=\"{}\" regnum=\"{number}\"/>", arch.register_width(number) * 8).map_err(|_| ())?;
         }
         xml.push_str("</feature>");
@@ -509,6 +548,19 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
             for (index, (name, width, _)) in arch.system_registers().iter().enumerate() {
                 write!(xml, "<reg name=\"{name}\" bitsize=\"{}\" regnum=\"{}\"/>", width * 8, 26 + index)
                     .map_err(|_| ())?;
+            }
+            xml.push_str("</feature>");
+        }
+        if arch.has_vfp() {
+            xml.push_str("<feature name=\"org.gnu.gdb.arm.vfp\">");
+            for number in arch.vfp_registers() {
+                if number == 74 {
+                    xml.push_str("<reg name=\"fpscr\" bitsize=\"32\" regnum=\"74\" type=\"int\" group=\"float\"/>");
+                } else {
+                    let name = number - 42;
+                    write!(xml, "<reg name=\"d{name}\" bitsize=\"64\" regnum=\"{number}\" type=\"ieee_double\" group=\"float\"/>")
+                        .map_err(|_| ())?;
+                }
             }
             xml.push_str("</feature>");
         }
