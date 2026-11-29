@@ -221,7 +221,8 @@ pub(super) fn construct(
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
 
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" | "CPU.CortexM" | "IRQControllers.NVIC" => {}
-            "CPU.Cluster" | "Sensors.ADXL345" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
+            "CPU.Cluster" | "Sensors.ADXL345" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208"
+            | "Sensors.ICP_101xx" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
                 if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
@@ -711,6 +712,12 @@ pub(super) fn construct(
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
         ).map_err(|error| entry.error(&error))?;
         machine.bus.attach_cadence_max30208(controller, address, 0)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.model == "Sensors.ICP_101xx") {
+        let (controller, address) = cadence_i2c_device_registration(
+            entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
+        )?;
+        machine.bus.attach_cadence_icp101xx(controller, address, entry.name.clone())?;
     }
     for entry in entries.iter().filter(|entry| entry.model == "Network.EthernetPhysicalLayer") {
         attach_gem_phy(entry, &mut machine.bus)?;

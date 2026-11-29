@@ -1,4 +1,4 @@
-use super::max30208::Max30208;
+use super::{icp101xx::Icp101xx, max30208::Max30208};
 use std::collections::{BTreeMap, VecDeque};
 
 const FIFO_CAPACITY: usize = 16;
@@ -48,6 +48,17 @@ impl CadenceI2c {
 
     pub(crate) fn attach_max30208(&mut self, address: u16, temperature: i32) -> Result<(), String> {
         self.attach(address, Device::Temperature(Max30208::new(temperature)))
+    }
+
+    pub(crate) fn attach_icp101xx(&mut self, address: u16, name: String) -> Result<(), String> {
+        self.attach(address, Device::Pressure(Icp101xx::new(name)))
+    }
+
+    pub(crate) fn find_icp101xx(&mut self, name: &str) -> Option<&mut Icp101xx> {
+        self.devices.values_mut().find_map(|device| match device {
+            Device::Pressure(sensor) if sensor.name == name => Some(sensor),
+            _ => None,
+        })
     }
 
     fn attach(&mut self, address: u16, device: Device) -> Result<(), String> {
@@ -209,6 +220,7 @@ impl CadenceI2c {
 enum Device {
     Echo(EchoDevice),
     Temperature(Max30208),
+    Pressure(Icp101xx),
 }
 
 impl Device {
@@ -216,6 +228,7 @@ impl Device {
         match self {
             Self::Echo(device) => device.read(),
             Self::Temperature(device) => device.read(now),
+            Self::Pressure(device) => device.read(now),
         }
     }
 
@@ -223,6 +236,7 @@ impl Device {
         match self {
             Self::Echo(device) => device.write(bytes),
             Self::Temperature(device) => device.write(bytes, now),
+            Self::Pressure(device) => device.write(bytes),
         }
     }
 
@@ -230,6 +244,7 @@ impl Device {
         match self {
             Self::Echo(device) => device.finish(),
             Self::Temperature(device) => device.finish(),
+            Self::Pressure(device) => device.finish(),
         }
     }
 }
@@ -314,6 +329,10 @@ impl crate::snapshot::DeviceState for Device {
                 1u8.save_state(output)?;
                 device.save_state(output)
             }
+            Self::Pressure(device) => {
+                2u8.save_state(output)?;
+                device.save_state(output)
+            }
         }
     }
 
@@ -321,6 +340,7 @@ impl crate::snapshot::DeviceState for Device {
         match u8::load_state(input)? {
             0 => EchoDevice::load_state(input).map(Self::Echo),
             1 => Max30208::load_state(input).map(Self::Temperature),
+            2 => Icp101xx::load_state(input).map(Self::Pressure),
             _ => Err(crate::snapshot::invalid("invalid snapshot I2C device")),
         }
     }

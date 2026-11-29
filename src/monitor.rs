@@ -1039,6 +1039,7 @@ enum Action {
     GpioWire(String, u8, String, u8),
     CadenceI2cEcho(String, u16),
     CadenceI2cMax30208(String, u16),
+    CadenceI2cIcp101xx(String, u16, String),
     CreateVirtualConsole(String),
     LoadSeggerRtt,
     SetupSeggerRtt(String, [bool; 5]),
@@ -2515,6 +2516,8 @@ fn run_commands<'a>(
                 .ok_or_else(|| format!("unknown ADXL345 sensor {target:?}")),
             Action::CadenceI2cMax30208(controller, address) =>
                 machine.bus.attach_cadence_max30208(controller, *address, 0).map(|()| None),
+            Action::CadenceI2cIcp101xx(controller, address, name) =>
+                machine.bus.attach_cadence_icp101xx(controller, *address, name.clone()).map(|()| None),
             Action::CadenceI2cEcho(controller, address) =>
                 machine.bus.attach_cadence_i2c_echo(controller, *address).map(|()| None),
             Action::GpioOverlay(links) => machine.bus.connect_stm32_gpios(
@@ -5928,14 +5931,14 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
         )?;
         return Ok(Action::RzgAdxl345(controller.into(), entry.name.clone(), address));
     }
-    if let [entry] = entries.as_slice() && matches!(entry.model.as_str(), "Mocks.EchoI2CDevice" | "Sensors.MAX30208") {
+    if let [entry] = entries.as_slice() && matches!(entry.model.as_str(), "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Sensors.ICP_101xx") {
         let (controller, address) = crate::platform::cadence_i2c_device_registration(
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
         )?;
-        return Ok(if entry.model == "Mocks.EchoI2CDevice" {
-            Action::CadenceI2cEcho(controller.into(), address)
-        } else {
-            Action::CadenceI2cMax30208(controller.into(), address)
+        return Ok(match entry.model.as_str() {
+            "Mocks.EchoI2CDevice" => Action::CadenceI2cEcho(controller.into(), address),
+            "Sensors.ICP_101xx" => Action::CadenceI2cIcp101xx(controller.into(), address, entry.name.clone()),
+            _ => Action::CadenceI2cMax30208(controller.into(), address),
         });
     }
     if let [entry] = entries.as_slice()
@@ -7374,7 +7377,7 @@ fn execute(
             Some(Action::Stm32SupplyVoltage(resolve(target)?.into(), voltage))
         }
         [target, property @ ("Temperature" | "Humidity" | "Pressure" | "SerialNumber"
-            | "UncompensatedPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
+            | "UncompensatedPressure" | "DefaultPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
             | "DefaultAngularRateX" | "DefaultAngularRateY" | "DefaultAngularRateZ"
             | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"), value]
             if target.trim_start_matches("sysbus.").contains('.') =>

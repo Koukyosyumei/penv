@@ -2834,6 +2834,9 @@ impl Bus {
         path: &std::path::Path,
         temperature: bool,
     ) -> Result<(), String> {
+        if let Some(sensor) = self.cadence_icp101xx(name) {
+            return sensor.feed(path, temperature);
+        }
         let now = self.h7_sensor_time_us();
         if temperature
             && let Some(sensor) = self
@@ -5385,6 +5388,18 @@ impl Bus {
             .attach_max30208(address, temperature)
     }
 
+    pub(crate) fn attach_cadence_icp101xx(&mut self, controller: &str, address: u16, name: String) -> Result<(), String> {
+        let controller = controller.strip_prefix("sysbus.").unwrap_or(controller);
+        self.cadence_i2cs.iter_mut().find(|device| device.name == controller)
+            .ok_or_else(|| format!("unknown Cadence I2C controller {controller:?}"))?
+            .attach_icp101xx(address, name)
+    }
+
+    fn cadence_icp101xx(&mut self, path: &str) -> Option<&mut crate::arm32::icp101xx::Icp101xx> {
+        let (controller, name) = path.trim_start_matches("sysbus.").split_once('.')?;
+        self.cadence_i2cs.iter_mut().find(|device| device.name == controller)?.find_icp101xx(name)
+    }
+
     fn refresh_cadence_i2c_irq(&mut self, index: usize) {
         let level = self.cadence_i2cs[index].irq();
         for route in 0..self.cadence_i2cs[index].routes.len() {
@@ -7604,6 +7619,9 @@ impl Bus {
     }
 
     pub(crate) fn set_i2c_sensor_property(&mut self, target: &str, property: &str, value: &str) -> Result<(), String> {
+        if let Some(sensor) = self.cadence_icp101xx(target) {
+            return sensor.set_property(property, value);
+        }
         if let Some(axis) = crate::lsm6dso::input_axis(property)
             && let Ok(sensor) = self.find_imu(target)
         {

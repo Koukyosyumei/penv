@@ -54,6 +54,7 @@ pub(crate) mod pl330;
 pub(crate) mod ehci;
 pub(crate) mod emulator_controller;
 pub(crate) mod isp1761;
+pub(crate) mod icp101xx;
 pub(crate) mod global_timer;
 pub(crate) mod xilinx_qspi;
 pub(crate) mod xilinx_xadc;

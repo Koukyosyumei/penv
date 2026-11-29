@@ -175,6 +175,9 @@ class Endpoint:
         pin = re.search(r"-s_(\d+)-([0-9a-f]{40})$", filename)
         if pin:
             size, digest, hash_data = int(pin[1]), pin[2], hashlib.sha1
+        elif (url == f"https://dl.antmicro.com/projects/renode/{filename}"
+              and (legacy_pin := re.fullmatch(r"[\w.-]+--([0-9a-f]{40})", filename))):
+            size, digest, hash_data = None, legacy_pin[1], hashlib.sha1
         elif url == SVD_ASSET_ROOT + filename and filename in SVD_PINS:
             size, digest = SVD_PINS[filename]
             hash_data = hashlib.sha256
@@ -183,10 +186,10 @@ class Endpoint:
         asset = self.assets / filename
         if not asset.exists():
             with urllib.request.urlopen(url, timeout=30) as response:
-                data = response.read(size + 1)
+                data = response.read((size if size is not None else 256 * 1024 * 1024) + 1)
         else:
             data = asset.read_bytes()
-        if len(data) != size or hash_data(data).hexdigest() != digest:
+        if (size is not None and len(data) != size) or hash_data(data).hexdigest() != digest:
             raise ValueError(f"upstream asset integrity check failed: {url}")
         if not asset.exists():
             with tempfile.NamedTemporaryFile(dir=self.assets, delete=False) as staged:
