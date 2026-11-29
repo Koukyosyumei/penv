@@ -217,10 +217,27 @@ pub fn load_script_binary(
 
 pub fn load(
     machine: &mut Machine,
+    file: File,
+    raw: bool,
+    script_virtual_addresses: Option<bool>,
+    renode_elf_load: bool,
+) -> Result<(), String> {
+    load_impl(machine, file, raw, script_virtual_addresses, renode_elf_load, None)
+}
+
+pub(crate) fn load_scoped_arm32(
+    machine: &mut Machine, file: File, virtual_addresses: bool, slot: usize,
+) -> Result<(), String> {
+    load_impl(machine, file, false, Some(virtual_addresses), false, Some(slot))
+}
+
+fn load_impl(
+    machine: &mut Machine,
     mut file: File,
     raw: bool,
     script_virtual_addresses: Option<bool>,
     renode_elf_load: bool,
+    slot: Option<usize>,
 ) -> Result<(), String> {
     if raw && renode_elf_load {
         return Err("--renode-elf-load requires an RV64 ELF".into());
@@ -229,13 +246,16 @@ pub fn load(
     if raw {
         return load_binary(machine, file, u64::from(machine.raw_load_address()));
     }
-    let cortex_m = machine.is_cortex_m();
-    let aarch32 = machine.primary.arm32.is_some();
+    let cortex_m = slot.is_none() && machine.is_cortex_m();
+    let aarch32 = slot.is_some() || machine.primary.arm32.is_some();
     let length = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = [0; 52];
     file.read_exact(&mut header)
         .map_err(|e| format!("ELF header: {e}"))?;
     if header[..7] == *b"\x7fELF\x02\x01\x01" {
+        if slot.is_some() {
+            return Err("scoped AArch32 image requires ELF32".into());
+        }
         return crate::image64::load(machine, file, length, renode_elf_load, script_virtual_addresses);
     }
     if renode_elf_load {
@@ -340,9 +360,12 @@ pub fn load(
         if zero_end > 1 << 32 {
             return Err(format!("ELF segment {index} exceeds the address space"));
         }
-        for span in machine.bus.image_ram_spans(start, zero_end)? {
-            let destination = machine.bus.memory64(span.start, (span.end - span.start) as usize)
-                .expect("validated RAM span");
+        for span in machine.bus.image_ram_spans(start, zero_end, slot)? {
+            let width = (span.end - span.start) as usize;
+            let destination = match slot {
+                Some(slot) => machine.bus.cpu_memory64(slot, span.start, width),
+                None => machine.bus.memory64(span.start, width),
+            }.expect("validated RAM span");
             let initialized_end = span.end.min(zero_start);
             if span.start < initialized_end {
                 read_at(&mut file, offset + span.start - start,
@@ -385,7 +408,11 @@ pub fn load(
     if let Some(symbols) = machine.function_symbols.as_mut() {
         load_code_symbols(&mut file, &header, length, symbols)?;
     }
-    machine.set_elf32_entry(entry);
+    if let Some(slot) = slot {
+        machine.set_scoped_arm32_elf_entry(slot, entry)?;
+    } else {
+        machine.set_elf32_entry(entry);
+    }
     Ok(())
 }
 

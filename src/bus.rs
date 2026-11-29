@@ -7760,18 +7760,18 @@ impl Bus {
     }
 
     pub(crate) fn image_ram_spans(
-        &self, mut position: u64, end: u64,
+        &self, mut position: u64, end: u64, slot: Option<usize>,
     ) -> Result<Vec<std::ops::Range<u64>>, String> {
         let mut spans = Vec::new();
         while position < end {
             let mut low = 1;
             let mut high = (end - position) as usize;
-            if self.ram_location(position, low, None).is_none() {
+            if self.ram_location(position, low, slot).is_none() {
                 return Err(format!("unmapped RAM access at {position:#010x}"));
             }
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
-                if self.ram_location(position, mid, None).is_some() {
+                if self.ram_location(position, mid, slot).is_some() {
                     low = mid;
                 } else {
                     high = mid - 1;

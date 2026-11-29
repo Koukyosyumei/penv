@@ -1086,7 +1086,7 @@ enum Action {
     BusRedirect(u64, u64, u64),
     ContextBusScalar(BusScalar, String),
     LoadScopedHex(Asset, String, PathBuf),
-    LoadMonitorElf(Asset, bool, PathBuf),
+    LoadMonitorElf(Asset, bool, PathBuf, Option<String>),
     LoadMonitorBinary(Asset, u64, PathBuf),
     LoadMonitorSymbols(Asset, PathBuf, Option<String>),
     ClearMonitorSymbols(Option<String>),
@@ -1426,7 +1426,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                 Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
-                    | Action::LoadScopedHex(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
@@ -1541,7 +1541,7 @@ fn run_commands<'a>(
                 // Resolve inputs before a script can create or modify a machine.
                 for command in &state.boot.runtime {
                     match &command.action {
-                        Action::LoadMonitorElf(asset, _, root)
+                        Action::LoadMonitorElf(asset, _, root, _)
                         | Action::LoadMonitorBinary(asset, _, root)
                         | Action::LoadMonitorSymbols(asset, root, _)
                         | Action::LoadScopedHex(asset, _, root)
@@ -1596,9 +1596,9 @@ fn run_commands<'a>(
                 apply_machine_selection(&mut session.machine_cleared, *cleared, session.machine.as_deref(), &mut session.variables);
                 Ok(None)
             }
-            Action::LoadMonitorElf(asset, virtual_addresses, root) => {
+            Action::LoadMonitorElf(asset, virtual_addresses, root, cpu) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
-                load_monitor_elf(machine, path, *virtual_addresses).map(|()| None)
+                load_monitor_elf(machine, path, *virtual_addresses, cpu.as_deref()).map(|()| None)
             }
             Action::LoadMonitorSymbols(asset, root, context) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
@@ -3225,18 +3225,25 @@ fn live_load_elf(
         let ["sysbus", "LoadELF", value, options @ ..] = words.as_slice() else {
             return Err("expected sysbus LoadELF @file [useVirtualAddress]".into());
         };
-        let virtual_addresses = load_elf_address_mode(options)?;
+        let (virtual_addresses, cpu) = monitor_elf_options(options, &session.variables)?;
         let value = resolve(&session.variables, value)?;
         let name = monitor_path_token(value).ok_or("expected @firmware-path")?;
         let origin = monitor_origin(&session.variables).join("<monitor>");
         let asset = Asset::new(name, &origin);
         let path = asset.input_path(root, assets)?;
-        load_monitor_elf(machine, path, virtual_addresses)
+        load_monitor_elf(machine, path, virtual_addresses, cpu.as_deref())
     })())
 }
 
-fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: bool) -> Result<(), String> {
+fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: bool, cpu: Option<&str>) -> Result<(), String> {
     let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(cpu) = cpu {
+        let (slot, name) = machine.scoped_arm32_elf_cpu(cpu)?;
+        crate::image::load_scoped_arm32(machine, file, virtual_addresses, slot)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        machine.monitor_scoped_symbols.entry(name).or_default().push(path);
+        return Ok(());
+    }
     crate::image::load(machine, file, false, Some(virtual_addresses), false)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if machine.is_cortex_m() && machine.monitor_firmware.is_none() && machine.elapsed_steps() == 0 {
@@ -6157,12 +6164,13 @@ fn execute(
             ))
         }
         ["sysbus", "LoadELF", value, options @ ..]
-            if boot.started || boot.has_platform() && !boot.runtime.is_empty()
-                && boot.runtime.iter().any(|entry| matches!(entry.action,
-                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..))) =>
+            if boot.started || boot.has_platform() && (options.iter().any(|option| option.starts_with("cpu="))
+                || boot.runtime.iter().any(|entry| matches!(entry.action,
+                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)))) =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
-            Some(Action::LoadMonitorElf(Asset::new(file, script), load_elf_address_mode(options)?, root.to_owned()))
+            let (virtual_addresses, cpu) = monitor_elf_options(options, variables)?;
+            Some(Action::LoadMonitorElf(Asset::new(file, script), virtual_addresses, root.to_owned(), cpu))
         }
         ["sysbus", "LoadSymbolsFrom", value, context @ ..] if boot.started && context.len() <= 1 => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @symbol-path")?;
@@ -8191,6 +8199,24 @@ fn platform_file_missing(path: &Path) -> bool {
         Ok(metadata) => metadata.is_dir(),
         Err(error) => error.kind() == io::ErrorKind::NotFound,
     }
+}
+
+fn monitor_elf_options(
+    options: &[&str], variables: &HashMap<String, String>,
+) -> Result<(bool, Option<String>), String> {
+    let mut address_mode = Vec::new();
+    let mut cpu = None;
+    for option in options {
+        if let Some(target) = option.strip_prefix("cpu=") {
+            let target = unquote(resolve(variables, target)?);
+            if target.is_empty() || cpu.replace(target.to_owned()).is_some() {
+                return Err("expected one LoadELF CPU target".into());
+            }
+        } else {
+            address_mode.push(resolve(variables, option)?);
+        }
+    }
+    Ok((load_elf_address_mode(&address_mode)?, cpu))
 }
 
 fn load_elf_address_mode(options: &[&str]) -> Result<bool, String> {

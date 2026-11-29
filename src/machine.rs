@@ -1538,6 +1538,22 @@ impl Machine {
         self.halted = 0;
     }
 
+    pub(crate) fn scoped_arm32_elf_cpu(&mut self, cpu: &str) -> Result<(usize, String), String> {
+        let hart = self.named_hart(cpu)?;
+        if hart.arm32.is_none() {
+            return Err(format!("scoped LoadELF currently requires an AArch32 target, got {cpu:?}"));
+        }
+        Ok((hart.slot, hart.name.clone().ok_or("scoped ELF target has no CPU name")?))
+    }
+
+    pub(crate) fn set_scoped_arm32_elf_entry(&mut self, slot: usize, entry: u32) -> Result<(), String> {
+        let hart = self.hart_mut(slot);
+        hart.pc = hart.arm32.as_mut().ok_or("scoped ELF target is not AArch32")?.image_entry(entry);
+        hart.pc_written = true;
+        self.halted &= !(1 << slot);
+        Ok(())
+    }
+
     pub(crate) fn has_aarch64_cpu(&self) -> bool {
         std::iter::once(&self.primary).chain(&self.secondary).any(|hart| hart.arm64.is_some())
     }
