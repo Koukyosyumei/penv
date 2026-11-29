@@ -1909,6 +1909,7 @@ impl Machine {
             || crate::snapshot::arm32_version(&header).is_some()
             || crate::snapshot::rv64_version(&header).is_some()
             || &header == crate::snapshot::CORTEX_MAGIC
+            || &header == crate::snapshot::ARM64_MAGIC
         {
             Ok(())
         } else {
@@ -2315,7 +2316,7 @@ impl Machine {
 
     fn write_arm64_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
         use crate::snapshot::{ARM64_MAGIC, write_text, write_words};
-        let platform = self.arm64_snapshot_platform()?;
+        let platform = self.arm64_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         let mut write = || -> std::io::Result<()> {
             output.write_all(ARM64_MAGIC)?;
             write_text(output, &platform.to_string_lossy())?;
@@ -2335,7 +2336,7 @@ impl Machine {
 
     fn read_arm64_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
         use crate::snapshot::{invalid, read_bool, read_text, read_words};
-        let platform = self.arm64_snapshot_platform()?.to_owned();
+        let platform = self.arm64_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         let mut read = || -> std::io::Result<()> {
             if std::path::Path::new(&read_text(input)?) != platform
                 || read_text(input)? != self.primary.name.as_deref().unwrap_or_default()
