@@ -237,6 +237,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "GPIOPort.XilinxGPIOPS" => map_xilinx_gpio(entry, &cpu_controllers, &mut machine.bus)?,
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
@@ -384,9 +385,34 @@ fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     )).map_err(|error| entry.error(&error))
 }
 
+fn map_xilinx_gpio(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    use crate::arm32::xilinx_gpio::XilinxGpio;
+    let (base, aperture) = super::sysbus_range(entry, XilinxGpio::SIZE)?;
+    if aperture != XilinxGpio::SIZE {
+        return Err(entry.error("invalid Xilinx GPIO aperture"));
+    }
+    let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+    let properties = keys_in(entry, &properties, &["isZynqMP"])?;
+    let zynqmp = match properties.as_slice() {
+        [("isZynqMP", "true")] => true,
+        [("isZynqMP", "false")] => false,
+        _ => return Err(entry.error("expected isZynqMP: true or false")),
+    };
+    let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
+    let routes = arm_irq_routes_from(entry, controllers, wires)?;
+    bus.map_xilinx_gpio(XilinxGpio::new(entry.name.clone(), base, routes, zynqmp))
+        .map_err(|error| entry.error(&error))
+}
+
 fn arm_irq_routes(entry: &Entry, controllers: &[Option<&str>]) -> Result<Vec<(usize, usize)>, String> {
+    arm_irq_routes_from(entry, controllers, entry.body.iter().map(|(_, wire)| wire.as_str()))
+}
+
+fn arm_irq_routes_from<'a>(
+    entry: &Entry, controllers: &[Option<&str>], wires: impl Iterator<Item = &'a str>,
+) -> Result<Vec<(usize, usize)>, String> {
     let mut routes = Vec::new();
-    for (_, wire) in &entry.body {
+    for wire in wires {
         let (source, targets) = wire.split_once("->").ok_or_else(|| entry.error("unsupported peripheral property"))?;
         if !matches!(source.trim(), "" | "IRQ") {
             return Err(entry.error("unknown peripheral output"));

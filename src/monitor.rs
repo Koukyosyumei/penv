@@ -2256,7 +2256,9 @@ fn run_commands<'a>(
                 }
             }
             Action::ClicGpio(name, id, asserted) => {
-                if let Some(result) = machine.drive_arm_cpu_interrupt(name, *id, *asserted) {
+                if let Some(result) = machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted) {
+                    result.map(|()| None)
+                } else if let Some(result) = machine.drive_arm_cpu_interrupt(name, *id, *asserted) {
                     result.map(|()| None)
                 } else {
                     machine.bus.clic.as_mut().filter(|clic| clic.name == *name)

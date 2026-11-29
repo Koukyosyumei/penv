@@ -550,6 +550,7 @@ pub struct Bus {
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
     pub(crate) arm_rtc_epoch: u32,
     arm_gems: Vec<crate::rv64_gem::Gem>,
+    xilinx_gpios: Vec<crate::arm32::xilinx_gpio::XilinxGpio>,
     cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
     pub(crate) arm_v7_thumb_mpu: Option<(crate::arm32::pmsa_v7::Pmsa, bool, u32)>,
     pub(crate) arm_v7_thumb_fault: Option<(u32, crate::arm32::pmsa::Access, crate::arm32::pmsa::Fault)>,
@@ -3718,6 +3719,9 @@ impl Bus {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
+            || self.xilinx_gpios.iter().any(|gpio| {
+                overlaps_range(start, end, gpio.base, crate::arm32::xilinx_gpio::XilinxGpio::SIZE)
+            })
             || self.arm_gems.iter().any(|gem| {
                 gem.windows.iter().any(|&base| overlaps_range(start, end, base, crate::rv64_gem::Gem::SIZE as u32))
             })
@@ -4277,6 +4281,30 @@ impl Bus {
 
     fn arm_rtc_seconds(&self) -> u32 {
         self.arm_rtc_epoch.wrapping_add((self.monitor_time_ns(self.uart_clock_step) / 1_000_000_000) as u32)
+    }
+
+    pub(crate) fn map_xilinx_gpio(&mut self, gpio: crate::arm32::xilinx_gpio::XilinxGpio) -> Result<(), String> {
+        self.check_peripheral_range(gpio.base, crate::arm32::xilinx_gpio::XilinxGpio::SIZE)?;
+        self.xilinx_gpios.push(gpio);
+        Ok(())
+    }
+
+    pub(crate) fn drive_xilinx_gpio(&mut self, name: &str, pin: usize, high: bool) -> Option<Result<(), String>> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let index = self.xilinx_gpios.iter().position(|gpio| gpio.name == name)?;
+        let result = self.xilinx_gpios[index].drive(pin, high);
+        self.refresh_xilinx_gpio_irq(index);
+        Some(result)
+    }
+
+    fn refresh_xilinx_gpio_irq(&mut self, index: usize) {
+        let level = self.xilinx_gpios[index].irq();
+        for route in 0..self.xilinx_gpios[index].routes.len() {
+            let (slot, pin) = self.xilinx_gpios[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
     }
 
     pub(crate) fn map_arm_gem(&mut self, name: String, base: u32, routes: Vec<(usize, usize)>) -> Result<(), String> {
@@ -8060,7 +8088,7 @@ impl Bus {
     fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
-            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty()
+            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9296,6 +9324,12 @@ impl Bus {
             self.refresh_pl031_irq(index);
             return Ok(value);
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((gpio, offset)) = self.xilinx_gpios.iter()
+                .find_map(|gpio| gpio.offset(address).map(|offset| (gpio, offset)))
+        {
+            return Ok(gpio.read(offset));
+        }
         if N == 4 && let Some((index, value)) = self.arm_gems.iter_mut().enumerate()
             .find_map(|(index, gem)| gem.read_clear_irq(address, N).map(|value| (index, value)))
         {
@@ -10362,6 +10396,14 @@ impl Bus {
             let seconds = self.arm_rtc_seconds();
             self.arm_pl031[index].write(offset, value, seconds);
             self.refresh_pl031_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.xilinx_gpios.iter().enumerate()
+                .find_map(|(index, gpio)| gpio.offset(address).map(|offset| (index, offset)))
+        {
+            self.xilinx_gpios[index].write(offset, value);
+            self.refresh_xilinx_gpio_irq(index);
             return Ok(());
         }
         if width == 4 && let Some(index) = self.arm_gems.iter().position(|gem| gem.offset(address, width).is_some()) {

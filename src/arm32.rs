@@ -7,6 +7,7 @@ pub(crate) mod cadence_ttc;
 pub(crate) mod cadence_i2c;
 pub(crate) mod scu;
 pub(crate) mod zynqmp_dma;
+pub(crate) mod xilinx_gpio;
 mod snapshot;
 
 use std::io::Write;
