@@ -3,11 +3,13 @@ pub(crate) mod pmsa;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
 pub(crate) mod pl031;
+pub(crate) mod pmu;
 pub(crate) mod cadence_ttc;
 pub(crate) mod cadence_i2c;
 pub(crate) mod scu;
 pub(crate) mod zynqmp_dma;
 pub(crate) mod zynqmp_ipi;
+pub(crate) mod zynqmp_rtc;
 pub(crate) mod xilinx_gpio;
 mod snapshot;
 
@@ -580,6 +582,7 @@ pub(crate) struct Cpu {
     vfp_high_words: [u32; 32],
     affinity: u32,
     gic_system_registers: bool,
+    pub(crate) pmu: Option<pmu::Pmu>,
     elr_hyp: u32,
     pmsa_v7: Option<pmsa_v7::Pmsa>,
     pmsa: Option<[pmsa::Pmsa; 2]>,
@@ -638,6 +641,7 @@ impl Cpu {
             vfp_high_words: [0; 32],
             affinity: 0,
             gic_system_registers: false,
+            pmu: None,
             elr_hyp: 0,
             pmsa_v7: None,
             pmsa: matches!(profile, Profile::RealTimeV8)
@@ -858,6 +862,12 @@ impl Cpu {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| "system register value exceeds 32 bits")?;
+        if let Some(pmu) = &mut self.pmu
+            && let Some(key) = pmu::Pmu::register(&canonical)
+            && let Some(reply) = pmu.access(key, value)
+        {
+            return Ok(reply.map(u64::from));
+        }
         if let Some((bank, register)) = pmsa::Register::named(&canonical)
             && let Some(pmsa) = self.pmsa.as_mut()
         {
@@ -973,6 +983,9 @@ impl Cpu {
     }
 
     fn access_cp15(&mut self, key: u32, value: Option<u32>) -> Option<Option<u32>> {
+        if let Some(pmu) = &mut self.pmu && let Some(reply) = pmu.access(key, value) {
+            return Some(reply);
+        }
         if let Some((bank, register)) = pmsa::Register::decode(key)
             && let Some(pmsa) = self.pmsa.as_mut()
         {
@@ -1866,7 +1879,8 @@ impl Cpu {
         let user_thread_id_access = key == 0x000d_0040
             || key == 0x000d_0060 && !write;
         let permitted = rd != 15
-            && (self.cpsr & 31 != 0x10 || user_thread_id_access)
+            && (self.cpsr & 31 != 0x10 || user_thread_id_access
+                || self.pmu.as_ref().is_some_and(|pmu| pmu.permits_user(key)))
             && (key & (1 << 23) == 0 || self.cpsr & 31 == 0x1a);
         if permitted
             && let Some(reply) = self
@@ -1938,6 +1952,25 @@ impl Cpu {
         bus: &mut Bus,
         slot: usize,
         output: &mut impl Write,
+    ) -> Result<Step, String> {
+        let privileged = self.cpsr & 31 != 0x10;
+        let result = self.step_guest(pc, registers, bus, slot, output);
+        if let Some(pmu) = &mut self.pmu {
+            if matches!(result, Ok(Step::Retired | Step::RetiredAndPaused)) {
+                pmu.retire(privileged);
+            }
+            for &(slot, pin) in &pmu.routes {
+                if let Some((gic, _)) = bus.arm_gic_for_cpu_mut(slot) {
+                    gic.set_shared(pin, pmu.irq());
+                }
+            }
+        }
+        result
+    }
+
+    fn step_guest(
+        &mut self, pc: &mut u32, registers: &mut [u32; 32],
+        bus: &mut Bus, slot: usize, output: &mut impl Write,
     ) -> Result<Step, String> {
         bus.refresh_arm_gic_inputs();
         let timer_now = self

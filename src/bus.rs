@@ -551,6 +551,7 @@ pub struct Bus {
     pub(crate) arm_rtc_epoch: u32,
     arm_gems: Vec<crate::rv64_gem::Gem>,
     pub(crate) zynq_power_actions: VecDeque<crate::arm32::zynqmp_ipi::PowerAction>,
+    zynq_rtcs: Vec<crate::arm32::zynqmp_rtc::Rtc>,
     zynq_ipis: Vec<crate::arm32::zynqmp_ipi::Ipi>,
     xilinx_gpios: Vec<crate::arm32::xilinx_gpio::XilinxGpio>,
     cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
@@ -3721,6 +3722,9 @@ impl Bus {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
+            || self.zynq_rtcs.iter().any(|rtc| {
+                overlaps_range(start, end, rtc.base, crate::arm32::zynqmp_rtc::Rtc::SIZE)
+            })
             || self.zynq_ipis.iter().any(|ipi| {
                 overlaps_range(start, end, ipi.base, crate::arm32::zynqmp_ipi::Ipi::SIZE)
             })
@@ -4288,6 +4292,31 @@ impl Bus {
         self.arm_rtc_epoch.wrapping_add((self.monitor_time_ns(self.uart_clock_step) / 1_000_000_000) as u32)
     }
 
+    pub(crate) fn map_zynq_rtc(&mut self, mut rtc: crate::arm32::zynqmp_rtc::Rtc) -> Result<(), String> {
+        self.check_peripheral_range(rtc.base, crate::arm32::zynqmp_rtc::Rtc::SIZE)?;
+        rtc.set_epoch(self.arm_rtc_epoch, self.monitor_time_ns(self.uart_clock_step));
+        self.zynq_rtcs.push(rtc);
+        Ok(())
+    }
+
+    pub(crate) fn set_arm_rtc_epoch(&mut self, epoch: u32) {
+        self.arm_rtc_epoch = epoch;
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for rtc in &mut self.zynq_rtcs {
+            rtc.set_epoch(epoch, now);
+        }
+    }
+
+    fn refresh_zynq_rtc_irq(&mut self, index: usize) {
+        for route in 0..self.zynq_rtcs[index].routes.len() {
+            let (output, slot, pin) = self.zynq_rtcs[index].routes[route];
+            let asserted = self.zynq_rtcs[index].irq(output);
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, asserted);
+            }
+        }
+    }
+
     pub(crate) fn map_zynq_ipi(&mut self, ipi: crate::arm32::zynqmp_ipi::Ipi) -> Result<(), String> {
         self.check_peripheral_range(ipi.base, crate::arm32::zynqmp_ipi::Ipi::SIZE)?;
         self.zynq_ipis.push(ipi);
@@ -4426,6 +4455,7 @@ impl Bus {
             || self.cadence_timers.iter().any(crate::arm32::cadence_ttc::CadenceTtc::active)
             || self.cadence_uarts.iter().any(|uart| uart.registers.tx_pending())
             || self.arm_pl031.iter().any(crate::arm32::pl031::Pl031::active)
+            || self.zynq_rtcs.iter().any(crate::arm32::zynqmp_rtc::Rtc::active)
     }
 
     pub(crate) fn assign_uart_gic(&mut self, base: u32, cpu: usize) {
@@ -4433,7 +4463,14 @@ impl Bus {
     }
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
-        if !self.arm_pl031.is_empty() {
+        if self.zynq_rtcs.iter().any(crate::arm32::zynqmp_rtc::Rtc::active) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.zynq_rtcs.len() {
+                self.zynq_rtcs[index].advance(now);
+                self.refresh_zynq_rtc_irq(index);
+            }
+        }
+        if self.arm_pl031.iter().any(crate::arm32::pl031::Pl031::active) {
             let seconds = self.arm_rtc_seconds();
             for index in 0..self.arm_pl031.len() {
                 if self.arm_pl031[index].active() {
@@ -8099,7 +8136,7 @@ impl Bus {
     fn supports_arm_snapshot_state(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
-            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty()
+            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
 
@@ -9336,6 +9373,15 @@ impl Bus {
             return Ok(value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.zynq_rtcs.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let value = self.zynq_rtcs[index].read(offset, now);
+            self.refresh_zynq_rtc_irq(index);
+            return Ok(value);
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((ipi, offset)) = self.zynq_ipis.iter()
                 .find_map(|ipi| ipi.offset(address).map(|offset| (ipi, offset)))
         {
@@ -10413,6 +10459,15 @@ impl Bus {
             let seconds = self.arm_rtc_seconds();
             self.arm_pl031[index].write(offset, value, seconds);
             self.refresh_pl031_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.zynq_rtcs.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.zynq_rtcs[index].write(offset, value, now);
+            self.refresh_zynq_rtc_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

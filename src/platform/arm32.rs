@@ -237,12 +237,25 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "Miscellaneous.ArmPerformanceMonitoringUnit" => {
+                let cpu = entry.registration.as_deref().and_then(|name| cpus.iter().position(|cpu| cpu.name == name))
+                    .ok_or_else(|| entry.error("Arm performance monitor must attach to an AArch32 CPU"))?;
+                let pmu = machine.hart_mut(cpu).arm32.as_mut()
+                    .ok_or_else(|| entry.error("Arm performance monitor requires AArch32"))?;
+                if pmu.pmu.is_some() || pmu.is_v8r() {
+                    return Err(entry.error("unsupported or duplicate Arm performance monitor"));
+                }
+                let mut registers = crate::arm32::pmu::Pmu::default();
+                registers.routes = arm_irq_routes(entry, &cpu_controllers)?;
+                pmu.pmu = Some(registers);
+            }
             "Miscellaneous.ZynqMP_IPI" => map_zynq_ipi(entry, entries, &cpus, &cpu_controllers, &mut machine.bus)?,
             "GPIOPort.XilinxGPIOPS" => map_xilinx_gpio(entry, &cpu_controllers, &mut machine.bus)?,
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
+            "Timers.ZynqMP_RTC" => map_zynq_rtc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.PL031" => map_pl031(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
@@ -387,6 +400,38 @@ fn map_cadence_i2c(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     bus.map_cadence_i2c(crate::arm32::cadence_i2c::CadenceI2c::new(
         entry.name.clone(), base, aperture, routes,
     )).map_err(|error| entry.error(&error))
+}
+
+fn map_zynq_rtc(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut routes = Vec::new();
+    let mut frequency = 32767;
+    for (_, line) in &entry.body {
+        if let Some((source, targets)) = line.split_once("->") {
+            let output = match source.trim() {
+                "SecondIRQ" => 0,
+                "AlarmIRQ" => 1,
+                _ => return Err(entry.error("unknown ZynqMP RTC output")),
+            };
+            for target in targets.split('|') {
+                let (name, pin) = target.trim().split_once('@')
+                    .ok_or_else(|| entry.error("expected a ZynqMP RTC GIC input"))?;
+                let slot = controllers.iter().position(|controller| *controller == Some(name.trim()))
+                    .ok_or_else(|| entry.error("unknown ZynqMP RTC interrupt controller"))?;
+                let pin = number(pin.trim()).ok().filter(|&pin| pin < 988)
+                    .ok_or_else(|| entry.error("invalid ZynqMP RTC interrupt input"))?;
+                routes.push((output, slot, pin as usize));
+            }
+        } else if let Some(value) = line.strip_prefix("frequency:") {
+            frequency = number(value.trim()).map_err(|error| entry.error(&error))?;
+        } else {
+            return Err(entry.error("unsupported ZynqMP RTC property"));
+        }
+    }
+    if frequency == 0 {
+        return Err(entry.error("ZynqMP RTC frequency must be positive"));
+    }
+    bus.map_zynq_rtc(crate::arm32::zynqmp_rtc::Rtc::new(entry.address()?, u64::from(frequency), routes))
+        .map_err(|error| entry.error(&error))
 }
 
 fn map_zynq_ipi(

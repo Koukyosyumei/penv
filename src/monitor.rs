@@ -1869,7 +1869,7 @@ fn run_commands<'a>(
             Action::PlayFrom(path) => machine.play_from(path).map(|()| None),
             Action::RtcMode(mode) => {
                 machine.rtc_clock.set_mode(*mode)?;
-                machine.bus.arm_rtc_epoch = machine.rtc_clock.unix_origin();
+                machine.bus.set_arm_rtc_epoch(machine.rtc_clock.unix_origin());
                 Ok(None)
             }
             Action::RtcDateTime => {
