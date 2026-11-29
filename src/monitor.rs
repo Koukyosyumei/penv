@@ -2118,13 +2118,14 @@ fn run_commands<'a>(
                 })
             }
             Action::StartGdbServer(port) => {
-                if !machine.has_single_rv32_debug_cpu() || !session.named_machines.detached.is_empty() {
-                    return Err("unsupported GDB target: requires a single RV32 CPU".into());
-                }
+                let Some(architecture) = machine.gdb_architecture()
+                    .filter(|_| session.named_machines.detached.is_empty()) else {
+                    return Err("unsupported GDB target: requires a single RV32 or AArch32 CPU".into());
+                };
                 if session.gdb_server.is_some() {
                     return Err("GDB server is already running".into());
                 }
-                session.gdb_server = Some(crate::gdb_remote::Server::bind(*port)
+                session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture)
                     .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
                 Ok(None)
             }

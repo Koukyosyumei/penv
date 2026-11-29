@@ -174,7 +174,7 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
             if case["skipped"]:
                 records[test.name] = dict(status="skipped", category="skip", reason="upstream host skip tag")
             elif (path in HOST_SUITES or path.startswith(("tests/external-control/",
-                    "tests/native-interface/", "tests/unit-tests/gdb/"))):
+                    "tests/native-interface/"))):
                 reason = "requires host process, debugger or native integration"
             elif ("profiling" in test.tags or provider.timeout_expected_tag in test.tags):
                 reason = "requires Renode-specific lifecycle"

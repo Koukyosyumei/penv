@@ -7,6 +7,7 @@ use crate::machine::Machine;
 pub(crate) struct Server {
     listener: TcpListener,
     client: Option<Client>,
+    architecture: Architecture,
 }
 
 struct Client {
@@ -15,23 +16,59 @@ struct Client {
     output: Vec<u8>,
     running: bool,
     breakpoints: std::collections::BTreeSet<u32>,
+    architecture: Architecture,
 }
 
 const MAX_PACKET: usize = 4096;
-const REGISTER_NAMES: [&str; 33] = [
+const RV32_REGISTER_NAMES: [&str; 33] = [
     "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
     "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
     "t3", "t4", "t5", "t6", "pc",
 ];
 
+const ARM_REGISTER_NAMES: [&str; 17] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
+    "r12", "sp", "lr", "pc", "cpsr",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Architecture {
+    Rv32,
+    Arm32,
+}
+
+impl Architecture {
+    fn registers(self) -> &'static [&'static str] {
+        match self {
+            Self::Rv32 => &RV32_REGISTER_NAMES,
+            Self::Arm32 => &ARM_REGISTER_NAMES,
+        }
+    }
+
+    fn register_number(self, index: usize) -> u32 {
+        if self == Self::Arm32 && index == 16 { 25 } else { index as u32 }
+    }
+
+    fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rv32 => ("riscv:rv32", "org.gnu.gdb.riscv.cpu"),
+            Self::Arm32 => ("arm", "org.gnu.gdb.arm.core"),
+        }
+    }
+}
+
 impl Server {
-    pub(crate) fn bind(port: u16) -> io::Result<Self> {
+    pub(crate) fn bind(port: u16, architecture: Architecture) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None })
+        Ok(Self { listener, client: None, architecture })
     }
 
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
+        if machine.gdb_architecture() != Some(self.architecture) {
+            self.client = None;
+            return;
+        }
         if self.client.is_none() && let Ok((stream, _)) = self.listener.accept() {
             if stream.set_nonblocking(true).is_err() {
                 return;
@@ -39,7 +76,7 @@ impl Server {
             machine.set_monitor_active(false);
             self.client = Some(Client {
                 stream, input: Vec::new(), output: Vec::new(), running: false,
-                breakpoints: std::collections::BTreeSet::new(),
+                breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
         if self.client.as_mut().is_some_and(|client| client.poll(machine).is_err()) {
@@ -128,7 +165,7 @@ impl Client {
             }
             return Ok(Some("OK".into()));
         }
-        command(machine, body).map(Some)
+        command(machine, self.architecture, body).map(Some)
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<&'static str> {
@@ -170,22 +207,22 @@ fn hex_bytes(text: &[u8]) -> Result<Vec<u8>, ()> {
     text.chunks_exact(2).map(|byte| hex_number(byte).map(|n| n as u8)).collect()
 }
 
-fn register(machine: &mut Machine, index: u32, value: Option<u32>) -> Result<u32, ()> {
-    if index == 32 {
+fn register(machine: &mut Machine, arch: Architecture, index: u32, value: Option<u32>) -> Result<u32, ()> {
+    if (arch == Architecture::Rv32 && index == 32) || (arch == Architecture::Arm32 && index == 15) {
         let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
         return machine.monitor_pc(&cpu, value).map(|value| value.unwrap_or(0)).map_err(|_| ());
     }
-    if index >= 32 {
-        return Err(());
-    }
-    if index == 0 {
-        return Ok(0);
+    match arch {
+        Architecture::Rv32 if index == 0 => return Ok(0),
+        Architecture::Rv32 if index >= 32 => return Err(()),
+        Architecture::Arm32 if index > 14 && index != 25 => return Err(()),
+        _ => {}
     }
     machine.primary.monitor_integer_register(index, value)
         .map(|value| value.unwrap_or(0)).map_err(|_| ())
 }
 
-fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
+fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
         return Ok("PacketSize=1000;qXfer:features:read+".into());
     }
@@ -193,9 +230,11 @@ fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
         let (offset, count) = range.split_once(',').ok_or(())?;
         let offset = hex_number(offset.as_bytes())? as usize;
         let count = (hex_number(count.as_bytes())? as usize).min(MAX_PACKET - 1);
-        let mut xml = String::from("<?xml version=\"1.0\"?><target><architecture>riscv:rv32</architecture><feature name=\"org.gnu.gdb.riscv.cpu\">");
-        for name in REGISTER_NAMES {
-            write!(xml, "<reg name=\"{name}\" bitsize=\"32\"/>").map_err(|_| ())?;
+        let (architecture, feature) = arch.description();
+        let mut xml = format!("<?xml version=\"1.0\"?><target><architecture>{architecture}</architecture><feature name=\"{feature}\">");
+        for (index, name) in arch.registers().iter().enumerate() {
+            let number = arch.register_number(index);
+            write!(xml, "<reg name=\"{name}\" bitsize=\"32\" regnum=\"{number}\"/>").map_err(|_| ())?;
         }
         xml.push_str("</feature></target>");
         let end = offset.saturating_add(count).min(xml.len());
@@ -214,8 +253,8 @@ fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
         "Hc-1" | "Hc0" | "Hc1" | "Hg0" | "Hg1" | "T1" | "D" => return Ok("OK".into()),
         "g" => {
             let mut output = String::new();
-            for index in 0..33 {
-                for byte in register(machine, index, None)?.to_le_bytes() {
+            for index in 0..arch.registers().len() {
+                for byte in register(machine, arch, arch.register_number(index), None)?.to_le_bytes() {
                     write!(output, "{byte:02x}").map_err(|_| ())?;
                 }
             }
@@ -227,15 +266,15 @@ fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
     match verb {
         "p" => {
             let index = hex_number(arguments.as_bytes())?;
-            Ok(register(machine, index, None)?.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
+            Ok(register(machine, arch, index, None)?.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
         }
         "G" => {
             let bytes = hex_bytes(arguments.as_bytes())?;
-            if bytes.len() != 33 * 4 {
+            if bytes.len() != arch.registers().len() * 4 {
                 return Err(());
             }
             for (index, value) in bytes.chunks_exact(4).enumerate() {
-                register(machine, index as u32, Some(u32::from_le_bytes(value.try_into().unwrap())))?;
+                register(machine, arch, arch.register_number(index), Some(u32::from_le_bytes(value.try_into().unwrap())))?;
             }
             Ok("OK".into())
         }
@@ -243,7 +282,7 @@ fn command(machine: &mut Machine, body: &str) -> Result<String, ()> {
             let (index, value) = arguments.split_once('=').ok_or(())?;
             let index = hex_number(index.as_bytes())?;
             let value = u32::from_le_bytes(hex_bytes(value.as_bytes())?.try_into().map_err(|_| ())?);
-            register(machine, index, Some(value))?;
+            register(machine, arch, index, Some(value))?;
             Ok("OK".into())
         }
         "m" | "M" => {

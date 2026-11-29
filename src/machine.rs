@@ -1565,10 +1565,15 @@ impl Machine {
         }
     }
 
-    pub(crate) fn has_single_rv32_debug_cpu(&self) -> bool {
-        !self.cpu_less && self.secondary.is_empty() && self.primary.name.is_some()
-            && self.primary.rv64.is_none() && self.primary.arm32.is_none() && self.primary.arm64.is_none()
-            && self.primary.thumb.is_none() && !self.primary.csr.embedded_base
+    pub(crate) fn gdb_architecture(&self) -> Option<crate::gdb_remote::Architecture> {
+        use crate::gdb_remote::Architecture;
+        if self.cpu_less || !self.secondary.is_empty() || self.primary.name.is_none()
+            || self.primary.rv64.is_some() || self.primary.arm64.is_some()
+            || self.primary.thumb.is_some() || self.primary.csr.embedded_base
+        {
+            return None;
+        }
+        Some(if self.primary.arm32.is_some() { Architecture::Arm32 } else { Architecture::Rv32 })
     }
 
     pub fn is_cortex_m(&self) -> bool {
