@@ -2049,9 +2049,9 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         for (path, address, fdt_bootargs) in &binaries {
-            let result = if let Some((args, append)) = fdt_bootargs {
+            let result = if let Some((args, append, disabled_nodes)) = fdt_bootargs {
                 fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                    let updated = fdt::with_bootargs(&bytes, args, *append).map_err(str::to_owned)?;
+                    let updated = fdt::with_bootargs(&bytes, args, *append, disabled_nodes).map_err(str::to_owned)?;
                     let memory = machine.bus.memory64(*address, updated.len())
                         .ok_or_else(|| format!("unmapped RAM access at {address:#x}"))?;
                     memory.copy_from_slice(&updated);

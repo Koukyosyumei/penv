@@ -31,6 +31,7 @@ pub(crate) fn with_bootargs(
     blob: &[u8],
     args: &str,
     append: bool,
+    disabled_nodes: &str,
 ) -> Result<Vec<u8>, &'static str> {
     if word(blob, 0)? != 0xd00d_feed || word(blob, 20)? != 17 {
         return Err("LoadFdt with boot arguments requires a v17 flattened device tree");
@@ -57,6 +58,14 @@ pub(crate) fn with_bootargs(
     let mut chosen_insert = None;
     let mut in_chosen = false;
     let mut root_end = None;
+    let mut disabled = Vec::new();
+    for name in disabled_nodes.split_whitespace().map(str::as_bytes) {
+        if !disabled.iter().any(|(previous, _)| *previous == name) {
+            disabled.push((name, None));
+        }
+    }
+    let mut disabled_stack: Vec<Option<usize>> = Vec::new();
+    let mut edits = Vec::new();
     let mut property: Option<(Range<usize>, &[u8], u32)> = None;
     loop {
         let start = pos;
@@ -70,6 +79,13 @@ pub(crate) fn with_bootargs(
                     chosen_insert = Some(pos);
                     in_chosen = true;
                 }
+                let disabled_index = disabled
+                    .iter()
+                    .position(|(node, range)| depth > 0 && *node == name && range.is_none());
+                if let Some(index) = disabled_index {
+                    disabled[index].1 = Some(pos..pos);
+                }
+                disabled_stack.push(disabled_index);
                 depth += 1;
             }
             2 => {
@@ -80,6 +96,7 @@ pub(crate) fn with_bootargs(
                     root_end = Some(start);
                 }
                 depth = depth.checked_sub(1).ok_or(INVALID)?;
+                disabled_stack.pop();
             }
             3 => {
                 let size = word(structure, pos)?;
@@ -87,11 +104,13 @@ pub(crate) fn with_bootargs(
                 pos += 8;
                 let value = block(structure, u32::try_from(pos).map_err(|_| INVALID)?, size)?;
                 pos = (pos + value.len()).next_multiple_of(4);
-                if in_chosen
-                    && depth == 2
-                    && property.is_none()
-                    && c_string(strings.get(name_offset as usize..).ok_or(INVALID)?)? == b"bootargs"
+                let name = c_string(strings.get(name_offset as usize..).ok_or(INVALID)?)?;
+                if name == b"status"
+                    && let Some(Some(index)) = disabled_stack.last()
                 {
+                    disabled[*index].1 = Some(start..pos);
+                }
+                if in_chosen && depth == 2 && property.is_none() && name == b"bootargs" {
                     property = Some((start..pos, value, name_offset));
                 }
             }
@@ -137,10 +156,30 @@ pub(crate) fn with_bootargs(
         put_word(&mut updated, 2);
     }
 
+    edits.push((range, updated));
+    if !disabled.is_empty() {
+        let name_offset = u32::try_from(strings.len()).map_err(|_| INVALID)?;
+        strings.extend_from_slice(b"status\0");
+        let mut status = Vec::new();
+        put_word(&mut status, 3);
+        put_word(&mut status, 9);
+        put_word(&mut status, name_offset);
+        status.extend_from_slice(b"disabled\0");
+        status.resize(status.len().next_multiple_of(4), 0);
+        for (_, range) in disabled {
+            let range = range.ok_or("FDT node requested for disabling was not found")?;
+            edits.push((range, status.clone()));
+        }
+    }
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
     let mut result = blob[..structure_offset as usize].to_vec();
-    result.extend_from_slice(structure.get(..range.start).ok_or(INVALID)?);
-    result.extend_from_slice(&updated);
-    result.extend_from_slice(structure.get(range.end..).ok_or(INVALID)?);
+    let mut copied = 0;
+    for (range, replacement) in edits {
+        result.extend_from_slice(structure.get(copied..range.start).ok_or(INVALID)?);
+        result.extend_from_slice(&replacement);
+        copied = range.end;
+    }
+    result.extend_from_slice(structure.get(copied..).ok_or(INVALID)?);
     let strings_offset = u32::try_from(result.len()).map_err(|_| INVALID)?;
     result.extend_from_slice(&strings);
     for (offset, value) in [

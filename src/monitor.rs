@@ -1090,7 +1090,7 @@ enum Action {
     ContextBusScalar(BusScalar, String),
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf, Option<String>),
-    LoadMonitorBinary(Asset, u64, PathBuf),
+    LoadMonitorBinary(Asset, u64, PathBuf, Option<String>),
     ZeroMemoryRange(u64, u64),
     LoadMonitorSymbols(Asset, PathBuf, Option<String>),
     ClearMonitorSymbols(Option<String>),
@@ -1562,7 +1562,7 @@ fn run_commands<'a>(
                 for command in &state.boot.runtime {
                     match &command.action {
                         Action::LoadMonitorElf(asset, _, root, _)
-                        | Action::LoadMonitorBinary(asset, _, root)
+                        | Action::LoadMonitorBinary(asset, _, root, _)
                         | Action::LoadMonitorSymbols(asset, root, _)
                         | Action::LoadScopedHex(asset, _, root)
                         | Action::CameraImageSource(_, asset, root) => {
@@ -1650,18 +1650,22 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::LoadMonitorBinary(asset, address, root) => {
+            Action::LoadMonitorBinary(asset, address, root, context) => {
+                let slot = context.as_deref().map(|cpu| machine.bus.scoped_cpu_index(cpu)).transpose()?;
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
-                if let Some((args, append)) = &asset.fdt_bootargs {
+                if let Some((args, append, disabled_nodes)) = &asset.fdt_bootargs {
                     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                    let updated = crate::fdt::with_bootargs(&bytes, args, *append).map_err(str::to_owned)?;
-                    let memory = machine.bus.memory64(*address, updated.len())
+                    let updated = crate::fdt::with_bootargs(&bytes, args, *append, disabled_nodes).map_err(str::to_owned)?;
+                    let memory = match slot {
+                        Some(slot) => machine.bus.cpu_memory64(slot, *address, updated.len()),
+                        None => machine.bus.memory64(*address, updated.len()),
+                    }
                         .ok_or_else(|| format!("unmapped RAM access at {address:#x}"))?;
                     memory.copy_from_slice(&updated);
                     Ok(None)
                 } else {
                     let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                    crate::image::load_binary(machine, file, *address).map(|()| None)
+                    crate::image::load_binary_in_context(machine, file, *address, slot).map(|()| None)
                 }
             }
             Action::ZeroMemoryRange(address, length) => {
@@ -4425,7 +4429,7 @@ impl Boot {
 #[derive(Debug)]
 #[derive(Clone)]
 pub struct Asset {
-    pub fdt_bootargs: Option<(String, bool)>,
+    pub fdt_bootargs: Option<(String, bool, String)>,
     value: String,
     script: PathBuf,
 }
@@ -6449,7 +6453,7 @@ fn execute(
             let (virtual_addresses, cpu) = monitor_elf_options(options, variables)?;
             Some(Action::LoadMonitorElf(Asset::new(file, script), virtual_addresses, root.to_owned(), cpu))
         }
-        ["sysbus", "LoadSymbolsFrom", value, context @ ..] if boot.started && context.len() <= 1 => {
+        ["sysbus", "LoadSymbolsFrom", value, context @ ..] if (boot.started || has_ordered_image_load(boot)) && context.len() <= 1 => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @symbol-path")?;
             Some(Action::LoadMonitorSymbols(
                 Asset::new(file, script), root.to_owned(),
@@ -6462,21 +6466,38 @@ fn execute(
             ))
         }
         ["sysbus", "LoadFdt", value, address, args, options @ ..]
-            if options.len() <= 2 && (boot.started || has_ordered_image_load(boot)) => {
+            if options.len() <= 3 && (boot.started || has_ordered_image_load(boot)
+                || options.iter().any(|option| option.starts_with("context="))) => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let mut asset = Asset::new(file, script);
             let args = monitor_string(resolve(args)?).ok_or("expected quoted FDT boot arguments")?;
-            let append = options.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
-            if let Some(nodes) = options.get(1) && !unquote(resolve(nodes)?).is_empty() {
-                return Err("unsupported nonempty FDT disabled node list".into());
+            let (context, positional) = match options.split_last() {
+                Some((last, rest)) if last.starts_with("context=") => {
+                    (Some(symbol_context(resolve(last)?)?), rest)
+                }
+                _ => (None, options),
+            };
+            let append = positional.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            if positional.len() > 2 {
+                return Err("too many LoadFdt arguments".into());
             }
-            asset.fdt_bootargs = Some((args, append));
-            Some(Action::LoadMonitorBinary(asset, crate::parse_address64(resolve(address)?)?, root.to_owned()))
+            let disabled = positional.get(1).map(|nodes| resolve(nodes).map(unquote))
+                .transpose()?.unwrap_or_default();
+            asset.fdt_bootargs = Some((args, append, disabled.into()));
+            Some(Action::LoadMonitorBinary(asset, crate::parse_address64(resolve(address)?)?, root.to_owned(), context))
+        }
+        ["sysbus", "LoadBinary", value, address, cpu] if cpu.starts_with("cpu=") => {
+            let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
+            let context = resolve(cpu)?.strip_prefix("cpu=").ok_or("expected cpu=NAME")?;
+            Some(Action::LoadMonitorBinary(
+                Asset::new(file, script), crate::parse_address64(resolve(address)?)?, root.to_owned(),
+                Some(unquote(context).into()),
+            ))
         }
         ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.started || has_ordered_image_load(boot) => {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             Some(Action::LoadMonitorBinary(
-                Asset::new(file, script), crate::parse_address64(resolve(address)?)?, root.to_owned(),
+                Asset::new(file, script), crate::parse_address64(resolve(address)?)?, root.to_owned(), None,
             ))
         }
         ["sysbus", "ZeroRange", address, length] => Some(Action::ZeroMemoryRange(
@@ -7829,14 +7850,16 @@ fn execute(
                 crate::parse_address(resolve(value)?)?,
             ));
         }
-        ["sysbus", "LoadFdt", value, address, args, append @ ..]
-            if boot.has_platform() && append.len() <= 1 =>
+        ["sysbus", "LoadFdt", value, address, args, options @ ..]
+            if boot.has_platform() && options.len() <= 2 =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let mut asset = Asset::new(file, script);
             let args = monitor_string(resolve(args)?).ok_or("expected quoted FDT boot arguments")?;
-            let append = append.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
-            asset.fdt_bootargs = Some((args, append));
+            let append = options.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            let disabled = options.get(1).map(|nodes| resolve(nodes).map(unquote))
+                .transpose()?.unwrap_or_default();
+            asset.fdt_bootargs = Some((args, append, disabled.into()));
             boot.binaries.push((asset, crate::parse_address64(resolve(address)?)?));
         }
         ["sysbus", "LoadBinary" | "LoadFdt", value, address] if boot.has_platform() => {
