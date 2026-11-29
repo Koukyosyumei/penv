@@ -149,7 +149,7 @@ pub(super) fn construct(
                 Profile::RealTime
             }
             ("CPU.ARMv8R", "cortex-r52") if controller.is_some() => Profile::RealTimeV8,
-            ("CPU.ARMv8A", "cortex-a53" | "cortex-a55" | "cortex-a72" | "cortex-a78" | "cortex-a76") => {
+            ("CPU.ARMv8A", "cortex-a53" | "cortex-a55" | "cortex-a72" | "cortex-a75" | "cortex-a76" | "cortex-a78") => {
                 Profile::Application
             }
             _ => return Err(entry.error("unsupported AArch32 CPU type")),
@@ -1346,7 +1346,7 @@ fn arm_bus_scope(machine: &Machine, scope: &str, cluster: bool) -> Result<u64, S
 fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<usize>) -> Result<(), String> {
     let mut version = Version::V3;
     let (mut product, mut architecture, mut revision, mut implementer) = (0, 3, 0, 0x43b);
-    let mut security_extensions = false;
+    let mut security_extensions = true;
     let mut shared = 960;
     let properties: Vec<_> = entry
         .body
@@ -1380,7 +1380,7 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
             ("sharedPeripheralCount", value) => {
                 shared = number(value).map_err(|error| entry.error(&error))? as usize
             }
-            ("supportsTwoSecurityStates", "false") => {}
+            ("supportsTwoSecurityStates", "false") => security_extensions = false,
             ("supportsTwoSecurityStates", "true") => security_extensions = true,
             ("CPUInterfaceProductIdentifier", value) => product = number(value)?,
             ("CPUInterfaceRevision", value) => revision = number(value)?,

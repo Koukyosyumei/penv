@@ -64,6 +64,7 @@ impl Cpu {
             0xd03 => "cortex-a53",
             0xd05 => "cortex-a55",
             0xd08 => "cortex-a72",
+            0xd0a => "cortex-a75",
             0xd0b => "cortex-a76",
             0xd41 => "cortex-a78",
             _ => "aarch64",

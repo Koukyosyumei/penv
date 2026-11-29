@@ -14,6 +14,10 @@ impl SnoopControlUnit {
         Self { base, cpus, smp_mask, control: 0, unlocked: 0xf }
     }
 
+    pub(crate) fn owns_cpu(&self, slot: usize) -> bool {
+        self.cpus.contains(&slot)
+    }
+
     pub(crate) fn offset(&self, address: u32) -> Option<u32> {
         let offset = address.checked_sub(self.base)?;
         (offset < Self::SIZE).then_some(offset)

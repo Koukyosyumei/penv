@@ -314,8 +314,9 @@ impl System {
             "cortex-a53" => 0x410f_d034,
             "cortex-a55" => 0x412f_d050,
             "cortex-a72" => 0x410f_d083,
+            "cortex-a75" => 0x413f_d0a1,
             "cortex-a76" => 0x414f_d0b1,
-            "cortex-a78" => 0x410f_d410,
+            "cortex-a78" => 0x411f_d412,
             _ => 0,
         };
         self.mpidr = 0x8000_0000 | u64::from(affinity);

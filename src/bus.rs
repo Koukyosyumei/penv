@@ -581,6 +581,8 @@ pub struct Bus {
     zynq_ipis: Vec<crate::arm32::zynqmp_ipi::Ipi>,
     xilinx_gpios: Vec<crate::arm32::xilinx_gpio::XilinxGpio>,
     cadence_i2cs: Vec<crate::arm32::cadence_i2c::CadenceI2c>,
+    pub(crate) arm_vmsa_thumb: Option<(usize, crate::arm32::vmsa::Configuration)>,
+    pub(crate) arm_vmsa_fault: Option<(u32, crate::arm32::pmsa::Access, crate::arm32::vmsa::Fault)>,
     pub(crate) arm_v7_thumb_mpu: Option<(crate::arm32::pmsa_v7::Pmsa, bool, u32)>,
     pub(crate) arm_v7_thumb_fault: Option<(u32, crate::arm32::pmsa::Access, crate::arm32::pmsa::Fault)>,
     zynqmp_dmas: Vec<crate::arm32::zynqmp_dma::ZynqmpDma>,
@@ -4920,6 +4922,10 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn arm_scu_base(&self, slot: usize) -> Option<u32> {
+        self.arm_scus.iter().find(|scu| scu.owns_cpu(slot)).map(|scu| scu.base)
+    }
+
     pub(crate) fn map_arm_scu(&mut self, scu: crate::arm32::scu::SnoopControlUnit) -> Result<(), String> {
         self.check_peripheral_range(scu.base, crate::arm32::scu::SnoopControlUnit::SIZE)?;
         self.arm_scus.push(scu);
@@ -5380,8 +5386,8 @@ impl Bus {
         previous
     }
 
-    fn nvic_visible(&self) -> bool {
-        self.nvic_mapped && match (self.active_scoped_nvic, self.guest_access) {
+    fn nvic_scope_visible(&self) -> bool {
+        match (self.active_scoped_nvic, self.guest_access) {
             (Some(owner), Some((guest, _))) => guest == owner,
             _ => true,
         }
@@ -9172,6 +9178,12 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn redirect_image_entry(&self, address: u64) -> u64 {
+        self.redirects.iter().find_map(|(source, target)| {
+            source.contains(&address).then(|| target + (address - source.start))
+        }).unwrap_or(address)
+    }
+
     fn redirect_address(&self, mut address: u64, width: usize) -> Option<u64> {
         if self.redirects.is_empty() {
             return Some(address);
@@ -9678,6 +9690,22 @@ impl Bus {
         Ok(false)
     }
 
+    pub(crate) fn arm_vmsa_address(
+        &mut self, slot: usize, config: &crate::arm32::vmsa::Configuration, address: u32,
+        access: crate::arm32::pmsa::Access,
+    ) -> Result<u64, String> {
+        config.translate(self, slot, address, access).map_err(|fault| {
+            self.arm_vmsa_fault = Some((address, access, fault));
+            format!("AArch32 translation fault at {address:#010x}")
+        })
+    }
+
+    fn translate_arm_thumb(&mut self, address: u32, access: crate::arm32::pmsa::Access) -> Result<u32, String> {
+        let Some((slot, config)) = self.arm_vmsa_thumb else { return Ok(address) };
+        let physical = self.arm_vmsa_address(slot, &config, address, access)?;
+        u32::try_from(physical).map_err(|_| format!("unmapped AArch32 physical address {physical:#x}"))
+    }
+
     pub(crate) fn check_arm_v7_thumb_mpu(&mut self, address: u32, width: usize, access: crate::arm32::pmsa::Access) -> Result<(), String> {
         if let Some((mpu, user, control)) = &self.arm_v7_thumb_mpu
             && let Err(reason) = mpu.check(address, width, access, *user, *control)
@@ -9692,6 +9720,7 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, 2, crate::arm32::pmsa::Access::Fetch)?;
         self.check_thumb_bus_context(address, 2)?;
         self.check_thumb_instruction_access(address, 2, false, true)?;
+        let address = self.translate_arm_thumb(address, crate::arm32::pmsa::Access::Fetch)?;
         let value = if let Some(hart) = self.guest_access.map(|(hart, _)| hart).or(self.active_scoped_nvic) {
             self.read_cpu_ram::<2>(hart, address)
         } else {
@@ -9704,6 +9733,7 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, N, crate::arm32::pmsa::Access::Read)?;
         self.check_thumb_bus_context(address, N)?;
         self.check_thumb_instruction_access(address, N, false, false)?;
+        let address = self.translate_arm_thumb(address, crate::arm32::pmsa::Access::Read)?;
         if let Some(slot) = self.active_scoped_nvic
             && let Some(data) = self.scoped_cpu_ram64(slot, u64::from(address), N)
         {
@@ -9751,6 +9781,7 @@ impl Bus {
         self.check_arm_v7_thumb_mpu(address, width, crate::arm32::pmsa::Access::Write)?;
         self.check_thumb_bus_context(address, width)?;
         self.check_thumb_instruction_access(address, width, true, false)?;
+        let address = self.translate_arm_thumb(address, crate::arm32::pmsa::Access::Write)?;
         let allow_unaligned = self.nvic.as_ref().is_some_and(Nvic::allows_unaligned_data);
         if let Some(slot) = self.active_scoped_nvic
             && let Some(bytes) = self.scoped_cpu_memory64(slot, u64::from(address), width)
@@ -10351,13 +10382,13 @@ impl Bus {
         {
             return Ok(value);
         }
-        if N == 4 && self.nvic_visible()
+        if N == 4 && self.nvic_scope_visible()
             && let Some(timer) = self.systick.as_mut()
             && let Some(value) = timer.read(address)
         {
             return Ok(value);
         }
-        if self.nvic_visible() && address as usize & (N - 1) == 0
+        if self.nvic_mapped && self.nvic_scope_visible() && address as usize & (N - 1) == 0
             && let Some(value) = self.nvic.as_ref().and_then(|nvic| nvic.read(address, N))
         {
             return Ok(value);
@@ -11758,7 +11789,7 @@ impl Bus {
             soc.write(address, value);
             return Ok(());
         }
-        if width == 4 && self.nvic_visible()
+        if width == 4 && self.nvic_scope_visible()
             && let Some(timer) = self.systick.as_mut()
         {
             let before = timer.pending_exceptions();
@@ -11778,7 +11809,7 @@ impl Bus {
                 return Ok(());
             }
         }
-        if self.nvic_visible() && address == VTOR && width == 4 {
+        if self.nvic_mapped && self.nvic_scope_visible() && address == VTOR && width == 4 {
             let base = value & !0x7f;
             let mapped = self.read_ram::<4>(base).is_ok();
             if let Some(nvic) = self.nvic.as_mut() {
@@ -11788,7 +11819,7 @@ impl Bus {
                 return Ok(());
             }
         }
-        if self.nvic_visible() && self.nvic.as_mut().is_some_and(|nvic| nvic.write(address, width, value))
+        if self.nvic_mapped && self.nvic_scope_visible() && self.nvic.as_mut().is_some_and(|nvic| nvic.write(address, width, value))
         {
             return Ok(());
         }
@@ -13573,6 +13604,9 @@ mod memory_segment_cases {
         assert!(bus.add_redirect(0x3004, 0x2000, 4).is_err());
         assert!(bus.add_redirect(0x7000, 0x1000, 0).is_err());
 
+        assert_eq!(bus.redirect_image_entry(0x1004), 0x1004);
+        assert_eq!(bus.redirect_image_entry(0x3005), 0x1005);
+        assert_eq!(bus.redirect_image_entry(0x5004), 0x3004);
         bus.write(0x5004, 4, 0x1234_5678, &mut std::io::sink()).unwrap();
         assert_eq!(bus.read::<4>(0x1004).unwrap(), 0x1234_5678);
         bus.memory64(0x3005, 1).unwrap()[0] = 0xa5;

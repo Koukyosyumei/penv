@@ -1664,17 +1664,20 @@ impl Machine {
     }
 
     pub(crate) fn set_elf32_entry(&mut self, entry: u32) {
+        let redirected = u32::try_from(self.bus.redirect_image_entry(u64::from(entry)))
+            .unwrap_or(entry);
         for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
             if hart.rv64.is_none() {
                 let name = hart.name.as_deref().unwrap_or("cpu");
                 crate::monitor_log::record(1, &format!("{name}: Setting PC value to 0x{entry:X}."));
-                hart.pc = hart.arm32.as_mut().map_or(entry, |cpu| cpu.image_entry(entry));
+                hart.pc = hart.arm32.as_mut().map_or(redirected, |cpu| cpu.image_entry(redirected));
                 hart.pc_written = true;
             }
         }
     }
 
     pub fn set_rv64_entry(&mut self, entry: u64) {
+        let entry = self.bus.redirect_image_entry(entry);
         for (index, hart) in std::iter::once(&mut self.primary).chain(&mut self.secondary).enumerate() {
             if let Some(cpu) = hart.rv64.as_mut() {
                 cpu.set_image_entry(entry);
@@ -1703,6 +1706,7 @@ impl Machine {
     }
 
     pub(crate) fn set_scoped_aarch64_elf_entry(&mut self, slot: usize, entry: u64) -> Result<(), String> {
+        let entry = self.bus.redirect_image_entry(entry);
         let hart = self.hart_mut(slot);
         hart.arm64.as_mut().ok_or("scoped ELF target is not AArch64")?.pc = entry;
         hart.pc_written = true;
@@ -1712,8 +1716,10 @@ impl Machine {
     }
 
     pub(crate) fn set_scoped_arm32_elf_entry(&mut self, slot: usize, entry: u32) -> Result<(), String> {
+        let redirected = u32::try_from(self.bus.redirect_image_entry(u64::from(entry)))
+            .unwrap_or(entry);
         let hart = self.hart_mut(slot);
-        hart.pc = hart.arm32.as_mut().ok_or("scoped ELF target is not AArch32")?.image_entry(entry);
+        hart.pc = hart.arm32.as_mut().ok_or("scoped ELF target is not AArch32")?.image_entry(redirected);
         hart.pc_written = true;
         self.halted &= !(1 << slot);
         Ok(())
@@ -1724,6 +1730,7 @@ impl Machine {
     }
 
     pub(crate) fn set_aarch64_entry(&mut self, entry: u64) {
+        let entry = self.bus.redirect_image_entry(entry);
         for (slot, hart) in std::iter::once(&mut self.primary).chain(&mut self.secondary).enumerate() {
             if let Some(cpu) = &mut hart.arm64 {
                 cpu.pc = entry;
@@ -1962,7 +1969,7 @@ impl Machine {
         Ok((0..self.hart_count()).collect())
     }
 
-    pub(crate) fn monitor_riscv_translate(
+    pub(crate) fn monitor_translate_address(
         &mut self, cpu: &str, address: u64, write: bool, execute: bool,
     ) -> Result<Option<u64>, String> {
         let slot = self.named_hart(cpu)?.slot;
@@ -1970,6 +1977,13 @@ impl Machine {
         let access = if execute { crate::pmp::EXECUTE } else if write { crate::pmp::WRITE } else { crate::pmp::READ };
         if let Some(rv64) = &hart.rv64 {
             return rv64.translate_debug_address(&mut self.bus, address, access).map(Some);
+        }
+        if let Some(cpu) = &hart.arm32 {
+            let address = u32::try_from(address).map_err(|_| "ARM address exceeds 32 bits")?;
+            let access = if execute { crate::arm32::pmsa::Access::Fetch }
+                else if write { crate::arm32::pmsa::Access::Write }
+                else { crate::arm32::pmsa::Access::Read };
+            return Ok(cpu.debug_address(&self.bus, slot, address, access));
         }
         if hart.arm64.is_none() && hart.arm32.is_none() && hart.thumb.is_none() {
             let address = u32::try_from(address).map_err(|_| "RV32 address exceeds 32 bits")?;
@@ -2006,7 +2020,10 @@ impl Machine {
                 cpu.debug_address(&self.bus, slot, va, write.is_some()).ok_or(())?
             } else if let Some(cpu) = &hart.rv64 {
                 cpu.translate_debug_address(&mut self.bus, va, access).map_err(|_| ())?
-            } else if hart.arm32.is_none() && hart.thumb.is_none() {
+            } else if let Some(cpu) = &hart.arm32 {
+                let access = if write.is_some() { crate::arm32::pmsa::Access::Write } else { crate::arm32::pmsa::Access::Read };
+                cpu.debug_address(&self.bus, slot, u32::try_from(va).map_err(|_| ())?, access).ok_or(())?
+            } else if hart.thumb.is_none() {
                 let va = u32::try_from(va).map_err(|_| ())?;
                 u64::from(hart.translate(&mut self.bus, va, 1, access).map_err(|_| ())?)
             } else {
@@ -2249,8 +2266,14 @@ impl Machine {
                 return Err("no CPU state is available for machine reset".into());
             }
             for cpu in &initial {
-                let name = cpu.name.as_deref().ok_or("machine reset requires named CPUs")?;
-                self.monitor_reset_cpu(name, &initial)?;
+                if cpu.thumb.is_some() {
+                    let hart = if cpu.slot == 0 { &mut self.primary } else { &mut self.secondary[cpu.slot - 1] };
+                    hart.monitor_paused = false;
+                    hart.reset_cortex_m(&mut self.bus)?;
+                } else {
+                    let name = cpu.name.as_deref().ok_or("machine reset requires named CPUs")?;
+                    self.monitor_reset_cpu(name, &initial)?;
+                }
                 self.bus.clear_reservation(cpu.slot);
                 self.bus.take_reservation64(cpu.slot);
             }
@@ -2268,8 +2291,12 @@ impl Machine {
             return Err("machine Reset requires a Cortex-M CPU".into());
         }
         self.bus.reset_cortex_m_machine_devices();
-        self.primary.monitor_paused = false;
-        self.primary.reset_cortex_m(&mut self.bus)?;
+        for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
+            if hart.thumb.is_some() {
+                hart.monitor_paused = false;
+                hart.reset_cortex_m(&mut self.bus)?;
+            }
+        }
         Ok(())
     }
 

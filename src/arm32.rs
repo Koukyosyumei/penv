@@ -20,6 +20,7 @@ pub(crate) mod rzg_timer;
 pub(crate) mod spi_nor;
 pub(crate) mod sysctl;
 pub(crate) mod versatile_irq;
+pub(crate) mod vmsa;
 pub(crate) mod smc91x;
 pub(crate) mod pmu;
 pub(crate) mod max30208;
@@ -619,11 +620,13 @@ pub(crate) struct Cpu {
     translation_tables: [u64; 2],
     physical_address_register: u64,
     translation_control: u32,
+    domain_access_control: u32,
     auxiliary_attributes: [u32; 2],
     context_id: u32,
     fault_address: [u32; 4],
     hpfar: u32,
     debug_status: u32,
+    debug_os_lock: bool,
     jazelle_control: [u32; 2],
     cache_size_selection: u32,
     performance_monitor_control: u32,
@@ -685,11 +688,13 @@ impl Cpu {
             translation_tables: [0; 2],
             physical_address_register: 0,
             translation_control: 0,
+            domain_access_control: 0,
             auxiliary_attributes: [0; 2],
             context_id: 0,
             fault_address: [0; 4],
             hpfar: 0,
              debug_status: 0,
+            debug_os_lock: false,
             jazelle_control: [0; 2],
             cache_size_selection: 0,
             performance_monitor_control: 0,
@@ -933,10 +938,11 @@ impl Cpu {
             "drbar" => 0x0006_0001,
             "drsr" => 0x0006_0041,
             "dracr" => 0x0006_0081,
-            "ttbr0_32" => 0x0002_0000,
-            "ttbr1_32" => 0x0002_0020,
+            "ttbr0" | "ttbr0_32" => 0x0002_0000,
+            "ttbr1" | "ttbr1_32" => 0x0002_0020,
             "par_32" => 0x0007_0004,
             "ttbcr" => 0x0002_0040,
+            "dacr" => 0x0003_0000,
             "amair0" => 0x000a_0003,
             "amair1" => 0x000a_0023,
             "contextidr" => 0x000d_0020,
@@ -1029,13 +1035,14 @@ impl Cpu {
             return Some(reply);
         }
         let v8r = self.is_v8r();
+        let application = matches!(self.profile, Profile::Application);
         if v8r && key == 0x0007_0008 {
             // The R-profile MPU uses identity translation. Renode reports
             // the translated page in PAR for ATS1CPR.
             self.physical_address_register = u64::from(value? & !0xfff);
             return Some(None);
         }
-        if v8r
+        if (v8r || application)
             && let Some(register) = match key {
                 0x0002_0000 => Some(&mut self.translation_tables[0]),
                 0x0002_0020 => Some(&mut self.translation_tables[1]),
@@ -1048,6 +1055,10 @@ impl Cpu {
                 return Some(None);
             }
             return Some(Some(*register as u32));
+        }
+        if application && value.is_some() && key & 0x00ff_0000 == 0x0008_0000 {
+            // The short-descriptor walker reads page tables directly.
+            return Some(None);
         }
         if value.is_some()
             && matches!(
@@ -1062,11 +1073,56 @@ impl Cpu {
                     | 0x0007_00c5
                     | 0x0007_00aa
                     | 0x0007_008a
+                    | 0x0007_00b1
                     | 0x0007_00ba
+                    | 0x0007_0046
+                    | 0x0007_004a
+                    | 0x0007_004e
+                    | 0x0007_0095
+                    | 0x0007_00b5
+                    | 0x0007_009a
             )
         {
             // The interpreter reads and writes coherent backing memory directly.
             return Some(None);
+        }
+        if application && value.is_none() {
+            let midr = match self.model.as_str() {
+                "arm926ej-s" => 0x4106_9265,
+                "cortex-a7" => 0x410f_c075,
+                "cortex-a9" => 0x413f_c090,
+                "cortex-a15" => 0x412f_c0f1,
+                _ => 0x410f_c090,
+            };
+            let output = match key {
+                0x0000_0000 => Some(midr),
+                0x0000_0020 => Some(if self.model == "arm926ej-s" { 0x01dd_20d2 } else { 0x8444_c004 }),
+                0x0000_00a0 => Some(0x8000_0000 | self.affinity),
+                0x0000_00c0 | 0x0000_0061 => Some(0),
+                0x0000_0001 => Some(0x0000_1231),
+                0x0000_0021 => Some(0x0000_0011),
+                0x0000_0041 => Some(0x0001_0400),
+                0x0000_0081 => Some(0x0010_0103),
+                0x0000_00a1 => Some(0x2000_0000),
+                0x0000_00c1 => Some(0x0123_0000),
+                0x0000_00e1 => Some(0x0010_2111),
+                0x0000_0002 => Some(0x0010_1111),
+                0x0000_0022 => Some(0x1311_2111),
+                0x0000_0042 => Some(0x2123_2041),
+                0x0000_0062 => Some(0x1111_2131),
+                0x0000_0082 => Some(0x0001_1142),
+                0x0000_00a2 => Some(0),
+                0x0020_0000 => Some(match self.cache_size_selection {
+                    0 => 0x701f_e019, // 32 KiB 4-way L1 data cache, 32-byte lines.
+                    1 => 0x201f_e019, // 32 KiB 4-way L1 instruction cache.
+                    _ => 0,
+                }),
+                0x0020_0020 => Some(0x0900_0003),
+                _ => None,
+            };
+            if let Some(output) = output {
+                return Some(Some(output));
+            }
         }
         if v8r {
             let read_only = match key {
@@ -1101,7 +1157,7 @@ impl Cpu {
         }
         let has_mpu = v8r || self.pmsa_v7.is_some();
         let (register, mask) = match key {
-            0x0001_0020 if v8r => (&mut self.actlr, u32::MAX),
+            0x0001_0020 if v8r || application => (&mut self.actlr, u32::MAX),
             0x0001_0000 => (&mut self.sctlr, u32::MAX),
             0x000c_0000 => (&mut self.vbar, !31),
             0x000d_0040 => (&mut self.thread_ids[0], u32::MAX),
@@ -1111,7 +1167,7 @@ impl Cpu {
             0x0001_0040 => (&mut self.cpacr, 0xf0_0000),
             0x0080_0000 if v8r => (&mut self.vpidr, u32::MAX),
             0x0080_00a0 if v8r => (&mut self.vmpidr, u32::MAX),
-            0x0040_0000 if v8r => (&mut self.cache_size_selection, 0xf),
+            0x0040_0000 if v8r || application => (&mut self.cache_size_selection, 0xf),
             0x0009_000c if v8r => (&mut self.performance_monitor_control, u32::MAX),
             0x000e_0001 if v8r => (&mut self.kernel_counter_control, 0x3ff),
             0x0082_0000 if v8r => (&mut self.vsctlr, u32::MAX),
@@ -1125,17 +1181,20 @@ impl Cpu {
             0x0081_0061 if v8r => (&mut self.hstr, u32::MAX),
             // R52 uses the MPU for address checks. Xen still saves and
             // restores these CP15 registers through its shared AArch32 path.
-            0x0002_0040 if v8r => (&mut self.translation_control, u32::MAX),
-            0x000a_0003 if v8r => (&mut self.auxiliary_attributes[0], u32::MAX),
-            0x000a_0023 if v8r => (&mut self.auxiliary_attributes[1], u32::MAX),
-            0x000d_0020 if v8r => (&mut self.context_id, u32::MAX),
-            0x0005_0001 if v8r => (&mut self.auxiliary_fault_status[0], u32::MAX),
-            0x0005_0021 if v8r => (&mut self.auxiliary_fault_status[1], u32::MAX),
-            0x0005_0000 if has_mpu => (&mut self.fault_status[0], u32::MAX),
-            0x0005_0020 if has_mpu => (&mut self.fault_status[1], u32::MAX),
+            0x0002_0040 if v8r || application => (&mut self.translation_control, u32::MAX),
+            0x0003_0000 if application => (&mut self.domain_access_control, u32::MAX),
+            0x000a_0002 if application => (&mut self.auxiliary_attributes[0], u32::MAX),
+            0x000a_0022 if application => (&mut self.auxiliary_attributes[1], u32::MAX),
+            0x000a_0003 if v8r || application => (&mut self.auxiliary_attributes[0], u32::MAX),
+            0x000a_0023 if v8r || application => (&mut self.auxiliary_attributes[1], u32::MAX),
+            0x000d_0020 if v8r || application => (&mut self.context_id, u32::MAX),
+            0x0005_0001 if v8r || application => (&mut self.auxiliary_fault_status[0], u32::MAX),
+            0x0005_0021 if v8r || application => (&mut self.auxiliary_fault_status[1], u32::MAX),
+            0x0005_0000 if has_mpu || application => (&mut self.fault_status[0], u32::MAX),
+            0x0005_0020 if has_mpu || application => (&mut self.fault_status[1], u32::MAX),
             0x0085_0002 if v8r => (&mut self.fault_status[2], u32::MAX),
-            0x0006_0000 if has_mpu => (&mut self.fault_address[0], u32::MAX),
-            0x0006_0040 if has_mpu => (&mut self.fault_address[1], u32::MAX),
+            0x0006_0000 if has_mpu || application => (&mut self.fault_address[0], u32::MAX),
+            0x0006_0040 if has_mpu || application => (&mut self.fault_address[1], u32::MAX),
             0x0086_0000 if v8r => (&mut self.fault_address[2], u32::MAX),
             0x0086_0040 if v8r => (&mut self.fault_address[3], u32::MAX),
             0x0086_0080 if v8r => (&mut self.hpfar, u32::MAX),
@@ -1668,6 +1727,48 @@ impl Cpu {
         }
     }
 
+    fn vmsa_configuration(&self) -> Option<vmsa::Configuration> {
+        (matches!(self.profile, Profile::Application) && self.sctlr & 1 != 0).then_some(vmsa::Configuration {
+            tables: self.translation_tables,
+            ttbcr: self.translation_control,
+            sctlr: self.sctlr,
+            dacr: self.domain_access_control,
+            user: self.cpsr & 31 == 0x10,
+            legacy: self.model == "arm926ej-s",
+        })
+    }
+
+    pub(crate) fn debug_address(&self, bus: &Bus, slot: usize, address: u32, access: pmsa::Access) -> Option<u64> {
+        self.vmsa_configuration().map_or(Some(u64::from(address)), |config| config.translate(bus, slot, address, access).ok())
+    }
+
+    fn guest_address(
+        &self, bus: &mut Bus, slot: usize, address: u32, access: pmsa::Access,
+    ) -> Result<u64, String> {
+        let Some(config) = self.vmsa_configuration() else { return Ok(u64::from(address)) };
+        bus.arm_vmsa_address(slot, &config, address, access)
+    }
+
+    fn fetch(&self, bus: &mut Bus, slot: usize, address: u32, width: usize) -> Result<u32, String> {
+        let physical = self.guest_address(bus, slot, address, pmsa::Access::Fetch)?;
+        Self::load_physical(bus, slot, physical, width)
+    }
+
+    fn load_physical(bus: &mut Bus, slot: usize, physical: u64, width: usize) -> Result<u32, String> {
+        if let Some(bytes) = bus.cpu_ram64(slot, physical, width) {
+            let mut word = [0; 4];
+            word[..width].copy_from_slice(bytes);
+            return Ok(u32::from_le_bytes(word));
+        }
+        let address = u32::try_from(physical).map_err(|_| format!("unmapped AArch32 physical address {physical:#x}"))?;
+        match width {
+            1 => bus.read::<1>(address),
+            2 => bus.read::<2>(address),
+            _ => bus.read::<4>(address),
+        }
+        .map_err(|error| error.to_string())
+    }
+
     fn load(&self, bus: &mut Bus, slot: usize, address: u32, width: usize) -> Result<u32, String> {
         let result = self.load_guest(bus, slot, address, width);
         if result.is_ok() {
@@ -1686,17 +1787,8 @@ impl Cpu {
             );
             return Ok(0);
         }
-        if let Some(bytes) = bus.cpu_ram64(slot, u64::from(address), width) {
-            let mut word = [0; 4];
-            word[..width].copy_from_slice(bytes);
-            return Ok(u32::from_le_bytes(word));
-        }
-        match width {
-            1 => bus.read::<1>(address),
-            2 => bus.read::<2>(address),
-            _ => bus.read::<4>(address),
-        }
-        .map_err(|error| error.to_string())
+        let physical = self.guest_address(bus, slot, address, pmsa::Access::Read)?;
+        Self::load_physical(bus, slot, physical, width)
     }
 
     fn store(
@@ -1733,11 +1825,13 @@ impl Cpu {
             );
             return Ok(());
         }
-        if let Some(bytes) = bus.cpu_memory64(slot, u64::from(address), width) {
+        let physical = self.guest_address(bus, slot, address, pmsa::Access::Write)?;
+        if let Some(bytes) = bus.cpu_memory64(slot, physical, width) {
             bytes.copy_from_slice(&value.to_le_bytes()[..width]);
-            bus.observe_memory_store(u64::from(address), width, u64::from(value));
+            bus.observe_memory_store(physical, width, u64::from(value));
             return Ok(());
         }
+        let address = u32::try_from(physical).map_err(|_| format!("unmapped AArch32 physical address {physical:#x}"))?;
         bus.write(address, width, value, output)
             .map_err(|error| error.to_string())
     }
@@ -1905,6 +1999,23 @@ impl Cpu {
         next
     }
 
+    fn cp14_transfer(&mut self, instruction: u32, next: u32, registers: &mut [u32; 32]) -> u32 {
+        let index = ((instruction >> 12) & 15) as usize;
+        if self.cpsr & 31 == 0x10 || index == 15 {
+            return self.undefined(next, registers);
+        }
+        let read = instruction & (1 << 20) != 0;
+        match (instruction & 0x00ef_00ef, read) {
+            (0x0000_0000, true) => registers[index] = 0x0005_0000,
+            (0x00c1_0000, false) => self.debug_os_lock = registers[index] == 0xc5ac_ce55,
+            (0x00c1_0020, true) => registers[index] = 8 | (u32::from(self.debug_os_lock) << 1),
+            (0x00c0_0000 | 0x0000_0001, true) => registers[index] = self.debug_status,
+            (0x00c0_0000 | 0x0000_0001, false) => self.debug_status = registers[index],
+            _ => return self.undefined(next, registers),
+        }
+        next
+    }
+
     fn cp15_transfer(
         &mut self, instruction: u32, address: u32, registers: &mut [u32; 32],
         bus: &mut Bus, slot: usize, timer_now: Option<u128>,
@@ -1918,7 +2029,17 @@ impl Cpu {
         let permitted = rd != 15
             && (self.cpsr & 31 != 0x10 || user_thread_id_access
                 || self.pmu.as_ref().is_some_and(|pmu| pmu.permits_user(key)))
-            && (key & (1 << 23) == 0 || self.cpsr & 31 == 0x1a);
+            && (!self.is_v8r() || key & (1 << 23) == 0 || self.cpsr & 31 == 0x1a);
+        if permitted && !write && key == 0x008f_0000 && matches!(self.profile, Profile::Application) {
+            registers[rd] = bus.arm_scu_base(slot).unwrap_or(0);
+            return next;
+        }
+        if permitted && write && key == 0x0007_0080 && matches!(self.profile, Profile::Application) {
+            if !(self.should_enter_debug_mode && self.debugger_attached) {
+                self.sleep = Sleep::Interrupt;
+            }
+            return next;
+        }
         if permitted
             && let Some(reply) = self
                 .access_cp15(key, write.then_some(registers[rd]))
@@ -2001,6 +2122,17 @@ impl Cpu {
             }
         }
         let result = self.step_guest(pc, registers, bus, slot, output);
+        if let Some((fault_address, access, fault)) = bus.arm_vmsa_fault.take() {
+            let fetch = access == pmsa::Access::Fetch;
+            self.fault_status[usize::from(fetch)] = fault.register(access);
+            self.fault_address[usize::from(fetch)] = fault_address;
+            *pc = self.exception(
+                0x17, if fetch { 0xc } else { 0x10 },
+                address.wrapping_add(if fetch { 4 } else { 8 }), registers,
+            );
+            self.block_instructions = 0;
+            return Ok(Step::Trap);
+        }
         let retired = matches!(result, Ok(Step::Retired | Step::RetiredAndPaused));
         self.executed_instructions = self.executed_instructions.wrapping_add(u64::from(retired));
         if let Some(pmu) = &mut self.pmu {
@@ -2098,7 +2230,7 @@ impl Cpu {
                 *pc = vector;
                 return Ok(Step::Trap);
             }
-            let raw = self.load(bus, slot, *pc, 2)?;
+            let raw = self.fetch(bus, slot, *pc, 2)?;
             if raw & 0xffe8 == 0xb660 {
                 if bus.trace_instructions() {
                     bus.trace_instruction(slot, u64::from(*pc), u64::from(raw), 2, true)?;
@@ -2141,7 +2273,7 @@ impl Cpu {
                     *pc = vector;
                     return Ok(Step::Trap);
                 }
-                let low = self.load(bus, slot, pc.wrapping_add(2), 2)?;
+                let low = self.fetch(bus, slot, pc.wrapping_add(2), 2)?;
                 let instruction = (raw << 16) | low;
                 if matches!(raw, 0xf3ef | 0xf3ff) && low & 0xf0ff == 0x8000 {
                     if bus.trace_instructions() {
@@ -2206,7 +2338,9 @@ impl Cpu {
             self.thumb.arm_memory_context = Some((slot, hypervisor, control & 2 == 0));
             let address = *pc;
             bus.arm_v7_thumb_mpu = self.pmsa_v7.take().map(|mpu| (mpu, self.cpsr & 31 == 0x10, self.sctlr));
+            bus.arm_vmsa_thumb = self.vmsa_configuration().map(|config| (slot, config));
             let result = self.thumb.step(pc, registers, bus, output);
+            bus.arm_vmsa_thumb = None;
             self.pmsa_v7 = bus.arm_v7_thumb_mpu.take().map(|(mpu, _, _)| mpu);
             if let Some((target, access, reason)) = bus.arm_v7_thumb_fault.take() {
                 *pc = self.memory_fault(target, access, address, false, reason, registers);
@@ -2227,7 +2361,7 @@ impl Cpu {
             *pc = vector;
             return Ok(Step::Trap);
         }
-        let instruction = self.load(bus, slot, *pc, 4)?;
+        let instruction = self.fetch(bus, slot, *pc, 4)?;
         let address = *pc;
         if bus.trace_instructions() {
             bus.trace_instruction(slot, address.into(), instruction.into(), 4, false)?;
@@ -2644,6 +2778,9 @@ impl Cpu {
                             "unsupported A32 VFP instruction {instruction:#010x} at {address:#010x}"
                         ));
                     }
+                }
+                _ if instruction & 0x0f00_0f10 == 0x0e00_0e10 => {
+                    next = self.cp14_transfer(instruction, next, registers);
                 }
                 _ if instruction & 0x0f00_0f10 == 0x0e00_0f10 => {
                     next = self.cp15_transfer(instruction, address, registers, bus, slot, timer_now);

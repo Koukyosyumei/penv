@@ -50,7 +50,7 @@ impl Cpu {
             }
         }
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size),
-            u64::from(self.should_enter_debug_mode)])?;
+            u64::from(self.should_enter_debug_mode), u64::from(self.domain_access_control), u64::from(self.debug_os_lock)])?;
         Ok(())
     }
 
@@ -145,6 +145,11 @@ impl Cpu {
             [self.max_block_size] = read_u32s(input)?;
             let [debug_mode] = read_words(input)?;
             self.should_enter_debug_mode = read_bool(debug_mode)?;
+        }
+        if version >= 19 {
+            [self.domain_access_control] = read_u32s(input)?;
+            let [lock] = read_words(input)?;
+            self.debug_os_lock = read_bool(lock)?;
         }
         Ok(())
     }

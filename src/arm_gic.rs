@@ -118,6 +118,7 @@ struct CpuInterface {
     virtual_control: u32,
     virtual_list: [u64; 16],
     virtual_active_priorities: [u32; 2],
+    active_priorities: [u32; 3],
     priority_mask: u8,
     binary_point: [u8; 2],
     active: Vec<(u16, u8)>,
@@ -143,6 +144,7 @@ impl CpuInterface {
             virtual_control: 0xff00_0000,
             virtual_list: [0; 16],
             virtual_active_priorities: [0; 2],
+            active_priorities: [0; 3],
             priority_mask: 0,
             binary_point: [0; 2],
             active: Vec::new(),
@@ -155,6 +157,14 @@ impl CpuInterface {
         self.private_candidates &= !mask;
         if irq.enabled && irq.pending() && !irq.active {
             self.private_candidates |= mask;
+        }
+    }
+
+    fn running_priority(&self, version: Version) -> u16 {
+        match version {
+            Version::V2 => self.active.last().map_or(0x100, |(_, priority)| u16::from(*priority)),
+            Version::V3 => ((self.active_priorities[0] | self.active_priorities[1] | self.active_priorities[2])
+                .trailing_zeros() << 3) as u16,
         }
     }
 
@@ -308,10 +318,7 @@ impl Gic {
         if interface.enabled_groups & self.distributor as u8 == 0 || interface.priority_mask == 0 {
             return SPURIOUS_INTERRUPT;
         }
-        let running = interface
-            .active
-            .last()
-            .map_or(0x100, |(_, priority)| u16::from(*priority));
+        let running = interface.running_priority(self.version);
         let eligible = |interrupt: &Interrupt| {
             let group_number = if self.security_enabled() && interrupt.group == 0 && interrupt.secure_group_one { 2 } else { interrupt.group };
             let group_bit = 1 << group_number;
@@ -377,9 +384,14 @@ impl Gic {
         (!fiq, fiq)
     }
 
+    fn interrupt_group(&self, cpu: usize, id: u16) -> Option<usize> {
+        let irq = self.interrupt(cpu, usize::from(id))?;
+        Some(if self.security_enabled() && irq.group == 0 && irq.secure_group_one { 2 } else { irq.group })
+    }
+
     pub(crate) fn acknowledge(&mut self, cpu: usize, group: Option<usize>) -> u16 {
         let id = self.highest_pending(cpu, group);
-        if id != SPURIOUS_INTERRUPT {
+        if let Some(group) = self.interrupt_group(cpu, id) {
             let interrupt = self.interrupt_mut(cpu, usize::from(id)).unwrap();
             interrupt.pending = false;
             interrupt.active = true;
@@ -390,11 +402,13 @@ impl Gic {
                 self.cpus[cpu].update_private_candidate(usize::from(id));
             }
             self.cpus[cpu].active.push((id, priority));
+            self.cpus[cpu].active_priorities[group] |= 1 << (priority >> 3);
         }
         id
     }
 
     pub(crate) fn end_interrupt(&mut self, cpu: usize, id: u16) {
+        let group = self.interrupt_group(cpu, id);
         let Some(interface) = self.cpus.get_mut(cpu) else {
             return;
         };
@@ -403,7 +417,10 @@ impl Gic {
             .last()
             .is_some_and(|(active, _)| *active == id)
         {
-            interface.active.pop();
+            let (_, priority) = interface.active.pop().unwrap();
+            if let Some(group) = group {
+                interface.active_priorities[group] &= !(1 << (priority >> 3));
+            }
             if !interface.split_eoi {
                 self.deactivate(cpu, id);
             }
@@ -558,10 +575,19 @@ impl Gic {
                 }
                 u32::from(interface.binary_point[group.min(1)])
             }
-            (0x000c_006b, None) => interface
-                .active
-                .last()
-                .map_or(0xff, |(_, priority)| u32::from(*priority)), // ICC_RPR
+            (0x000c_006b, None) => u32::from(interface.running_priority(self.version).min(0xff)), // ICC_RPR
+            (0x000c_0088, value) if !secure => return Some(value.is_none().then_some(0)),
+            (0x000c_0088 | 0x000c_0009, value) => {
+                // ICC_AP0R0 and ICC_AP1R0. ICC_CTLR advertises five priority bits.
+                let group = if register == 0x000c_0088 { 0 } else { group_one };
+                if let Some(value) = value {
+                    interface.active_priorities[group] = value;
+                    return Some(None);
+                }
+                interface.active_priorities[group]
+            }
+            (0x000c_00a8 | 0x000c_00c8 | 0x000c_00e8 | 0x000c_0029 | 0x000c_0049 | 0x000c_0069, value) =>
+                return Some(value.is_none().then_some(0)),
             (0x000c_00cc | 0x000c_00ec, value) => {
                 // ICC_IGRPEN0/1
                 let group = if register & 0x20 != 0 { group_one } else { 0 };
@@ -696,7 +722,7 @@ impl Gic {
     pub(crate) fn save_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
         use crate::snapshot::write_words;
         let version = if self.version == Version::V3 { 3 } else { 2 };
-        write_words(output, &[version, self.cpus.len() as u64, self.shared.len() as u64,
+        write_words(output, &[version | 0x100, self.cpus.len() as u64, self.shared.len() as u64,
             u64::from(self.distributor)])?;
         for irq in &self.shared {
             irq.save_snapshot(output)?;
@@ -710,6 +736,7 @@ impl Gic {
             write_words(output, &[u64::from(cpu.split_eoi), u64::from(cpu.virtual_enabled), u64::from(cpu.virtual_control)])?;
             write_words(output, &cpu.virtual_list)?;
             write_words(output, &cpu.virtual_active_priorities.map(u64::from))?;
+            write_words(output, &cpu.active_priorities.map(u64::from))?;
             for &(id, priority) in &cpu.active {
                 write_words(output, &[u64::from(id), u64::from(priority)])?;
             }
@@ -724,7 +751,8 @@ impl Gic {
         use crate::snapshot::{invalid, read_bool, read_words};
         let [version, cpus, shared, distributor] = read_words(input)?;
         let expected_version = if self.version == Version::V3 { 3 } else { 2 };
-        if version != expected_version || cpus != self.cpus.len() as u64 || shared != self.shared.len() as u64 {
+        let has_apr = version & 0x100 != 0;
+        if version & !0x100 != expected_version || cpus != self.cpus.len() as u64 || shared != self.shared.len() as u64 {
             return Err(invalid("snapshot ARM interrupt controller differs from the platform"));
         }
         let distributor = u32::try_from(distributor).map_err(io::Error::other)?;
@@ -757,6 +785,13 @@ impl Gic {
                     u32::try_from(group1).map_err(io::Error::other)?,
                 ];
             }
+            cpu.active_priorities = if has_apr {
+                let registers = read_words::<3>(input)?.map(|value| u32::try_from(value).map_err(io::Error::other));
+                let [group0, group1ns, group1s] = registers;
+                [group0?, group1ns?, group1s?]
+            } else {
+                [0; 3]
+            };
             cpu.active.clear();
             for _ in 0..active {
                 let [id, priority] = read_words(input)?;
@@ -768,6 +803,16 @@ impl Gic {
             for id in 0..PRIVATE_INTERRUPTS {
                 cpu.private[id] = Interrupt::load_snapshot(input)?;
                 cpu.update_private_candidate(id);
+            }
+        }
+        if !has_apr {
+            for cpu in 0..self.cpus.len() {
+                for entry in 0..self.cpus[cpu].active.len() {
+                    let (id, priority) = self.cpus[cpu].active[entry];
+                    if let Some(group) = self.interrupt_group(cpu, id) {
+                        self.cpus[cpu].active_priorities[group] |= 1 << (priority >> 3);
+                    }
+                }
             }
         }
         Ok(())

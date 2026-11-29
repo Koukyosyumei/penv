@@ -1819,7 +1819,7 @@ fn run_commands<'a>(
                 Ok(None)
             }
             Action::CpuTranslateAddress(cpu, address, write, execute) => (|| {
-                if let Some(physical) = machine.monitor_riscv_translate(cpu, u64::from(*address), *write, *execute)? {
+                if let Some(physical) = machine.monitor_translate_address(cpu, u64::from(*address), *write, *execute)? {
                     writeln!(output.reply(), "0x{physical:X}").map_err(|error| error.to_string())?;
                     return Ok(None);
                 }
