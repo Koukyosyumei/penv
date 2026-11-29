@@ -446,7 +446,8 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 if re.match(r"emulation\s+(?:RunFor|RunUntil|RunToNearestSyncPoint)(?:\s|$)", command):
                     return self.operation(command)
                 # Preserve immediate command results and register write rejections.
-                if (re.match(r"[\w.]+\s+(?:AssembleBlock|SetRegister|CreateExecutionTracing(?:Synchronous)?)(?:\s|$)", command)
+                if (re.match(r"machine\s+StartGdbServer(?:\s|$)", command)
+                        or re.match(r"[\w.]+\s+(?:AssembleBlock|SetRegister|CreateExecutionTracing(?:Synchronous)?)(?:\s|$)", command)
                         or re.fullmatch(r"(?:sysbus\.)?cpu[\w]* Reset", command)):
                     return self.operation(command, assertion=" AssembleBlock " in command)
                 # Rust parses and evaluates these read-only startup queries.
