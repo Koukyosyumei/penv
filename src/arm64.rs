@@ -18,6 +18,7 @@ enum Wait {
 pub(crate) struct Cpu {
     pub pc: u64,
     x: [u64; 31],
+    vector: [u128; 32],
     system: system::System,
     nzcv: u8,
     wait: Wait,
@@ -38,6 +39,7 @@ impl Default for Cpu {
         Self {
             pc: 0,
             x: [0; 31],
+            vector: [0; 32],
             system: system::System::default(),
             nzcv: 4,
             wait: Wait::None,
@@ -418,6 +420,12 @@ impl Cpu {
                 };
                 self.write(rd, address, true, false);
             }
+            word if word & 0x3f00_0000 == 0x1c00_0000 && word >> 30 != 3 => {
+                let offset = sign_extend((word >> 5) & 0x7ffff, 19) << 2;
+                let address = self.pc.wrapping_add_signed(offset);
+                let width = 4 << (word >> 30);
+                self.vector_memory(bus, slot, address, width, rd, true)?;
+            }
             word if word & 0x3f00_0000 == 0x1800_0000 => {
                 let kind = word >> 30;
                 if kind != 3 {
@@ -674,12 +682,14 @@ impl Cpu {
                 )?;
                 self.write(rd, old, width == 8, false);
             }
-            word if word & 0x3e00_0000 == 0x2800_0000 && word & (1 << 30) == 0 => {
+            word if word & 0x3a00_0000 == 0x2800_0000
+                && (word & (1 << 26) != 0 || word & (1 << 30) == 0) =>
+            {
                 self.memory_pair(bus, slot, word)?;
             }
-            word if word & 0x3f00_0000 == 0x3900_0000
-                || word & 0x3f20_0000 == 0x3800_0000
-                || word & 0x3f20_0c00 == 0x3820_0800 =>
+            word if word & 0x3b00_0000 == 0x3900_0000
+                || word & 0x3b20_0000 == 0x3800_0000
+                || word & 0x3b20_0c00 == 0x3820_0800 =>
             {
                 self.memory_single(bus, slot, word, output)?;
             }
@@ -764,12 +774,19 @@ impl Cpu {
         word: u32,
         output: &mut impl Write,
     ) -> Result<(), String> {
-        let size = word >> 30;
-        let width = 1usize << size;
+        let vector = word & (1 << 26) != 0;
         let target = word & 31;
         let base = (word >> 5) & 31;
         let original = self.read(base, true);
         let operation = (word >> 22) & 3;
+        let mut size = word >> 30;
+        if vector && operation & 2 != 0 {
+            if size != 0 {
+                return Err(self.unsupported(word));
+            }
+            size = 4;
+        }
+        let width = 1usize << size;
         let (address, writeback) = if word & (1 << 24) != 0 {
             (
                 original.wrapping_add(u64::from((word >> 10) & 0xfff) << size),
@@ -794,7 +811,9 @@ impl Cpu {
                 _ => (updated, None),
             }
         };
-        if operation == 0 {
+        if vector {
+            self.vector_memory(bus, slot, address, width, target, operation & 1 != 0)?;
+        } else if operation == 0 {
             let address = self.physical_range(bus, slot, address, width, mmu::Access::Write)?;
             write_memory(bus, slot, address, width, self.read(target, false), output)?;
         } else if size == 3 && operation == 2 {
@@ -821,9 +840,52 @@ impl Cpu {
         Ok(())
     }
 
+    fn vector_memory(
+        &mut self,
+        bus: &mut Bus,
+        slot: usize,
+        address: u64,
+        width: usize,
+        target: u32,
+        load: bool,
+    ) -> Result<(), String> {
+        let access = if load {
+            mmu::Access::Read
+        } else {
+            mmu::Access::Write
+        };
+        let physical = self.physical_range(bus, slot, address, width, access)?;
+        let register = &mut self.vector[target as usize];
+        if load {
+            let memory = bus
+                .cpu_ram64(slot, physical, width)
+                .ok_or_else(|| format!("unmapped AArch64 vector load at {address:#x}"))?;
+            let mut value = [0; 16];
+            value[..width].copy_from_slice(memory);
+            *register = u128::from_le_bytes(value);
+        } else {
+            let memory = bus
+                .cpu_memory64(slot, physical, width)
+                .ok_or_else(|| format!("unmapped AArch64 vector store at {address:#x}"))?;
+            memory.copy_from_slice(&register.to_le_bytes()[..width]);
+        }
+        Ok(())
+    }
+
     fn memory_pair(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
         let wide = word >> 31 != 0;
-        let width = if wide { 8 } else { 4 };
+        let vector = word & (1 << 26) != 0;
+        let size = word >> 30;
+        if vector && size == 3 {
+            return Err(self.unsupported(word));
+        }
+        let width = if vector {
+            4 << size
+        } else if wide {
+            8
+        } else {
+            4
+        };
         let first = word & 31;
         let base = word >> 5 & 31;
         let second = word >> 10 & 31;
@@ -832,7 +894,24 @@ impl Cpu {
         let original = self.read(base, true);
         let updated = original.wrapping_add_signed(offset);
         let address = if mode == 1 { original } else { updated };
-        if word & (1 << 22) != 0 {
+        let load = word & (1 << 22) != 0;
+        if vector {
+            let access = if load {
+                mmu::Access::Read
+            } else {
+                mmu::Access::Write
+            };
+            self.physical_range(bus, slot, address, width * 2, access)?;
+            self.vector_memory(bus, slot, address, width, first, load)?;
+            self.vector_memory(
+                bus,
+                slot,
+                address.wrapping_add(width as u64),
+                width,
+                second,
+                load,
+            )?;
+        } else if load {
             let address = self.physical_range(bus, slot, address, width * 2, mmu::Access::Read)?;
             let bytes = bus
                 .cpu_ram64(slot, address, width * 2)
@@ -1012,7 +1091,9 @@ fn read_memory(bus: &mut Bus, slot: usize, address: u64, width: usize) -> Result
     }
     let address32 =
         u32::try_from(address).map_err(|_| format!("unmapped AArch64 read at {address:#x}"))?;
-    if width == 8 && let Some(value) = bus.arm_gic_quad_word(address32, None) {
+    if width == 8
+        && let Some(value) = bus.arm_gic_quad_word(address32, None)
+    {
         return Ok(value);
     }
     match width {
