@@ -196,6 +196,9 @@ pub(super) fn construct(
             vectors,
             !matches!(kind.as_str(), "cortex-m0" | "cortex-m0+"),
         );
+        if matches!(kind.as_str(), "cortex-m0" | "cortex-m0+") {
+            hart.enable_renode_thumb2();
+        }
         match kind.as_str() {
             "cortex-m3" => hart.mark_cortex_m3()?,
             "cortex-m33" => hart.mark_cortex_m33(trustzone)?,

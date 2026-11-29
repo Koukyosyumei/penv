@@ -1439,6 +1439,9 @@ pub fn load(path: &Path, root: Option<&Path>, stm32f0_console: bool) -> Result<M
             return Err(uart.error("a semihosting UART requires a handler"));
         }
         machine.primary.configure_cortex_m(vectors, cortex_m4);
+        if !cortex_m4 {
+            machine.primary.enable_renode_thumb2();
+        }
         return Ok(machine);
     }
     if let Some(nvic) = nvic {

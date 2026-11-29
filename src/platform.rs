@@ -2655,6 +2655,10 @@ fn load_platform(
         }
         machine.primary.name = Some(entry.name.clone());
         machine.primary.configure_cortex_m(vectors, cortex_m3 || cortex_m4f);
+        if !cortex_m3 && !cortex_m4f {
+            // Renode's Cortex-M0 models also decode Thumb-2 data-processing instructions.
+            machine.primary.enable_renode_thumb2();
+        }
         if cortex_m3 {
             machine.primary.mark_cortex_m3()?;
             let nvic = machine.bus.nvic.as_mut().unwrap();

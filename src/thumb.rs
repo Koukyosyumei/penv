@@ -67,6 +67,7 @@ enum BranchException {
 pub struct Thumb {
     vectors: Option<u32>,
     pub(crate) thumb2: bool,
+    pub(crate) renode_thumb2: bool,
     pub(crate) cortex_m3: bool,
     pub(crate) cortex_m33: bool,
     pub(crate) armv81m: bool,
@@ -276,6 +277,7 @@ impl Thumb {
             wide_exceptions: self.wide_exceptions,
             vectors: self.vectors,
             thumb2: self.thumb2,
+            renode_thumb2: self.renode_thumb2,
             cortex_m3: self.cortex_m3,
             cortex_m33: self.cortex_m33,
             armv81m: self.armv81m,
@@ -2464,7 +2466,7 @@ impl Thumb {
                     } else {
                         next = architectural_pc;
                     }
-                } else if self.thumb2
+                } else if (self.thumb2 || self.renode_thumb2)
                     && (self.add_sub_wide(inst, low, architectural_pc, r)
                         || self.move_wide(inst, low, r)
                         || self.extract_bits(inst, low, r)

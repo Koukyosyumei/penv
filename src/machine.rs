@@ -4348,6 +4348,10 @@ impl Hart {
         self.thumb = Some(thumb);
     }
 
+    pub(crate) fn enable_renode_thumb2(&mut self) {
+        self.thumb.as_mut().expect("configured Cortex-M").renode_thumb2 = true;
+    }
+
     pub(crate) fn configure_armv81m(&mut self, trustzone: bool) -> Result<(), String> {
         let thumb = self.thumb.as_mut().ok_or("Armv8.1-M requires a Cortex-M CPU")?;
         thumb.enable_armv81m();

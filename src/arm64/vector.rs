@@ -27,7 +27,8 @@ pub(super) fn integer(word: u32, left: u128, right: u128, prior: u128) -> Option
             if word & 0xbf80_fc00 == 0x0f00_8400 {
                 return narrow_shift(word, left, prior);
             }
-            if word & 0x9f80_fc00 == 0x0f00_0400 {
+            let shift_opcode = word & 0x9f80_fc00;
+            if matches!(shift_opcode, 0x0f00_0400 | 0x0f00_5400) {
                 let immediate = (word >> 16) & 127;
                 if immediate < 8 {
                     return None;
@@ -36,12 +37,18 @@ pub(super) fn integer(word: u32, left: u128, right: u128, prior: u128) -> Option
                 if element == 64 && !quad {
                     return None;
                 }
-                let shift = 2 * element - immediate;
+                let left_shift = shift_opcode == 0x0f00_5400;
+                let unsigned = word & (1 << 29) != 0;
+                let shift = if left_shift { immediate - element } else { 2 * element - immediate };
                 let lane_mask = (1u128 << element) - 1;
                 return Some((0..width / element).fold(0, |result, lane| {
                     let offset = lane * element;
                     let input = (left >> offset) & lane_mask;
-                    let value = if word & (1 << 29) != 0 {
+                    let value = if left_shift {
+                        let shifted = (input << shift) & lane_mask;
+                        let insert_mask = if unsigned { (1u128 << shift) - 1 } else { 0 };
+                        shifted | (prior >> offset) & insert_mask
+                    } else if unsigned {
                         input >> shift
                     } else {
                         let signed = ((input << (128 - element)) as i128) >> (128 - element);

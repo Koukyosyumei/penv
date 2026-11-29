@@ -4006,6 +4006,12 @@ pub fn serve(
                     {
                         frame(&mut output, "REJECTED", error.as_bytes())
                     }
+                    Err(error) if matches!(commands, [RuntimeCommand {
+                        action: Action::AssembleBlock(..) | Action::DisassembleBlock(..), ..
+                    }]) && error.starts_with("Triple must be specified") =>
+                    {
+                        frame(&mut output, "REJECTED", error.as_bytes())
+                    }
                     Err(error) if matches!(commands, [RuntimeCommand { action: Action::ResolveMemorySymbols(..), .. }])
                         && (error.contains("Expected a single symbol") || (error.starts_with("Symbol ") && error.ends_with(" not found"))) =>
                     {
@@ -6680,7 +6686,8 @@ fn execute(
         ["sysbus", "LoadELF", value, options @ ..]
             if boot.started || boot.has_platform() && (options.iter().any(|option| option.starts_with("cpu="))
                 || boot.runtime.iter().any(|entry| matches!(entry.action,
-                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)))) =>
+                    Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)
+                    | Action::RegisterCfiFlash(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)))) =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let (virtual_addresses, cpu) = monitor_elf_options(options, variables)?;
