@@ -6,6 +6,7 @@ pub(crate) struct Cpu {
     pub pc: u64,
     x: [u64; 31],
     sp: u64,
+    nzcv: u8,
 }
 
 impl Cpu {
@@ -106,22 +107,47 @@ impl Cpu {
                         .wrapping_add_signed(sign_extend((word >> 5) & 0x7ffff, 19) * 4);
                 }
             }
+            word if word & 0xff00_0010 == 0x5400_0000 => {
+                if self.condition(word & 0xf) {
+                    next = self
+                        .pc
+                        .wrapping_add_signed(sign_extend((word >> 5) & 0x7ffff, 19) * 4);
+                }
+            }
             word if matches!(word & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000 | 0xd65f_0000) => {
                 next = self.read(rn, false);
                 if word & 0xffff_fc1f == 0xd63f_0000 {
                     self.x[30] = self.pc.wrapping_add(4);
                 }
             }
-            word if word & 0x3f80_0000 == 0x1100_0000 => {
+            word if word & 0x1f80_0000 == 0x1100_0000 => {
                 let shift = if word & (1 << 22) == 0 { 0 } else { 12 };
-                let immediate = u64::from((word >> 10) & 0xfff) << shift;
-                let base = self.read(rn, true);
-                let value = if word & (1 << 30) == 0 {
-                    base.wrapping_add(immediate)
-                } else {
-                    base.wrapping_sub(immediate)
-                };
-                self.write(rd, value, wide, true);
+                let rhs = reg_width(u64::from((word >> 10) & 0xfff) << shift, wide);
+                let lhs = reg_width(self.read(rn, true), wide);
+                let sub = word & (1 << 30) != 0;
+                let flags = word & (1 << 29) != 0;
+                let value = reg_width(
+                    if sub {
+                        lhs.wrapping_sub(rhs)
+                    } else {
+                        lhs.wrapping_add(rhs)
+                    },
+                    wide,
+                );
+                if flags {
+                    let sign = if wide { 1 << 63 } else { 1 << 31 };
+                    let carry = if sub { lhs >= rhs } else { value < lhs };
+                    let overflow = if sub {
+                        (lhs ^ rhs) & (lhs ^ value)
+                    } else {
+                        !(lhs ^ rhs) & (lhs ^ value)
+                    };
+                    self.nzcv = (u8::from(value & sign != 0) << 3)
+                        | (u8::from(value == 0) << 2)
+                        | (u8::from(carry) << 1)
+                        | u8::from(overflow & sign != 0);
+                }
+                self.write(rd, value, wide, !flags);
             }
             word if matches!(word & 0x7f80_0000, 0x1280_0000 | 0x5280_0000 | 0x7280_0000) => {
                 let shift = (word >> 21 & 3) * 16;
@@ -152,10 +178,14 @@ impl Cpu {
                 )?;
                 self.write(rd, old, width == 8, false);
             }
-            word if word & 0x3f80_0000 == 0x3900_0000 => {
+            word if word & 0x3f80_0000 == 0x3900_0000 || word & 0x3fa0_0c00 == 0x3800_0000 => {
                 let width = 1usize << (word >> 30);
-                let offset = u64::from((word >> 10) & 0xfff) * width as u64;
-                let address = self.read(rn, true).wrapping_add(offset);
+                let offset = if word & (1 << 24) != 0 {
+                    i64::from((word >> 10) & 0xfff) * width as i64
+                } else {
+                    sign_extend((word >> 12) & 0x1ff, 9)
+                };
+                let address = self.read(rn, true).wrapping_add_signed(offset);
                 if word & (1 << 22) != 0 {
                     let value = read_memory(bus, slot, address, width)?;
                     self.write(rd, value, width == 8, false);
@@ -167,6 +197,21 @@ impl Cpu {
         }
         self.pc = next;
         Ok(Step::Retired)
+    }
+
+    fn condition(&self, condition: u32) -> bool {
+        let [n, z, c, v] = [8, 4, 2, 1].map(|bit| self.nzcv & bit != 0);
+        let base = match condition >> 1 {
+            0 => z,
+            1 => c,
+            2 => n,
+            3 => v,
+            4 => c && !z,
+            5 => n == v,
+            6 => !z && n == v,
+            _ => return true,
+        };
+        base ^ (condition & 1 != 0)
     }
 
     fn exclusive(&mut self, bus: &mut Bus, slot: usize, word: u32) -> Result<(), String> {
