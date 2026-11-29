@@ -593,9 +593,13 @@ impl Client {
             if !matches!(kind, "0" | "1") {
                 return Ok(Some(String::new()));
             }
-            if !matches!(width, 2 | 4) {
+            let arm_thumb = matches!(self.architecture(self.selected),
+                Architecture::Arm32 | Architecture::ArmV7Vfp | Architecture::ArmV8R
+                | Architecture::CortexM | Architecture::CortexMVfp);
+            if !matches!(width, 2 | 4) && !(arm_thumb && width == 3) {
                 return Err(());
             }
+            let address = if arm_thumb { address & !1 } else { address };
             if let Some(multi) = &mut self.multiprocess {
                 let key = (multi.pid(self.selected), address);
                 if insert { multi.breakpoints.insert(key); } else { multi.breakpoints.remove(&key); }
@@ -722,11 +726,16 @@ impl Client {
                         }
                     }
                     Ok(_) => return Some(self.stop_reply(slot, harts)),
-                    Err(_) => return Some("E01".into()),
+                    Err(error) => {
+                        crate::monitor_log::record(3, &format!("GDB target execution failed: {error}"));
+                        return Some("E01".into());
+                    }
                 }
             }
             if !progressed {
-                return Some(self.stop_reply(self.selected, harts));
+                // A continue request on a halted process remains pending until
+                // the debugger interrupts or a monitor command releases a CPU.
+                return None;
             }
         }
         None

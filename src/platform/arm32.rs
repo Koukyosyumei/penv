@@ -280,7 +280,7 @@ pub(super) fn construct(
                 )).map_err(|error| entry.error(&error))?;
             }
             "Python.PythonPeripheral" => {
-                let fields = super::keys(entry, &["size", "script"])?;
+                let fields = super::keys(entry, &["size", "script", "initable"])?;
                 let size = fields.iter().find(|(key, _)| *key == "size").map(|&(_, value)| number(value))
                     .transpose()?.ok_or_else(|| entry.error("missing Python peripheral size"))?;
                 let source = fields.iter().find(|(key, _)| *key == "script").and_then(|&(_, value)| {
@@ -296,12 +296,23 @@ pub(super) fn construct(
                     machine.bus.map_constant_mmio(device)?;
                 } else {
                     let (base, _) = super::sysbus_range(entry, size)?;
-                    machine.bus.map_pydev(&source, base, size, false)?;
+                    let initable = match fields.iter().find(|(key, _)| *key == "initable") {
+                        Some((_, "true")) => true,
+                        Some((_, "false")) | None => false,
+                        _ => return Err(entry.error("invalid Python peripheral initable value")),
+                    };
+                    machine.bus.map_pydev(&source, base, size, initable)?;
                 }
             }
+            "" if entries.iter().any(|parent| parent.name == entry.name && parent.model == "GPIOPort.XilinxGPIOPS") => {}
+            "Miscellaneous.LED" => {}
             "GPIOPort.XilinxGPIOPS" => map_xilinx_gpio(entry, &cpu_controllers, &mut machine.bus)?,
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
+            "DMA.PL330_DMA" => {
+                let device = pl330_from_repl(entry, &cpu_controllers)?;
+                machine.bus.map_arm_pl330(device)?;
+            }
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_WDT" => {
                 let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
@@ -328,6 +339,34 @@ pub(super) fn construct(
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
                 let routes = arm_irq_routes(entry, &cpu_controllers)?;
                 machine.bus.map_ehci(crate::arm32::ehci::Ehci::new(base, aperture, 0x100, 0x40, 1, routes)?)?;
+            }
+            "Miscellaneous.Zynq7000_SystemLevelControlRegisters" => {
+                use crate::arm32::zynq7000_slcr::Slcr;
+                let (base, _) = super::sysbus_range(entry, Slcr::SIZE)?;
+                let fields = super::keys(entry, &["cpu0", "cpu1"])?;
+                let slot = |key| fields.iter().find(|(name, _)| *name == key)
+                    .map(|&(_, value)| machine.bus.scoped_cpu_index(value)).transpose();
+                let cpu0 = slot("cpu0")?.ok_or_else(|| entry.error("Zynq-7000 SLCR requires cpu0"))?;
+                machine.bus.map_zynq7000_slcr(Slcr::new(base, [Some(cpu0), slot("cpu1")?]))?;
+            }
+            "Analog.Xilinx_XADC" => {
+                use crate::arm32::xilinx_xadc::Xadc;
+                let (base, _) = super::sysbus_range(entry, Xadc::SIZE)?;
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_xilinx_xadc(Xadc::new(base, routes))?;
+            }
+            "SPI.XilinxQSPI" => {
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_xilinx_qspi(crate::arm32::xilinx_qspi::Qspi::new(base, aperture, routes))?;
+            }
+            "MTD.DummySPIFlash" => {
+                super::keys(entry, &[])?;
+                if !entries.iter().any(|parent| parent.model == "SPI.XilinxQSPI"
+                    && entry.registration.as_deref() == Some(parent.name.as_str()))
+                {
+                    return Err(entry.error("DummySPIFlash requires an Xilinx QSPI attachment"));
+                }
             }
             "SPI.Cadence_SPI" => {
                 let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
@@ -376,6 +415,18 @@ pub(super) fn construct(
         ).map_err(|error| entry.error(&error))?;
         machine.bus.attach_cadence_i2c_echo(controller, address)?;
     }
+    for entry in entries.iter().filter(|entry| entry.model == "Miscellaneous.LED") {
+        let (parent, pin) = entry.registration.as_deref().and_then(|registration| registration.split_once(' '))
+            .ok_or_else(|| entry.error("LED requires a parent and pin"))?;
+        let pin = u8::try_from(number(pin.trim())?).map_err(|_| entry.error("LED pin exceeds byte width"))?;
+        let fields = super::keys(entry, &["invert"])?;
+        let inverted = match fields.as_slice() {
+            [("invert", "true")] => true,
+            [] | [("invert", "false")] => false,
+            _ => return Err(entry.error("invalid LED invert setting")),
+        };
+        machine.bus.add_xilinx_gpio_led(parent, &entry.name, pin, inverted)?;
+    }
     for entry in entries.iter().filter(|entry| entry.model == "Sensors.MAX30208") {
         let (controller, address) = cadence_i2c_device_registration(
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
@@ -396,7 +447,9 @@ pub(super) fn construct(
     if cpus.first().is_some_and(|entry| matches!(entry.model.as_str(), "CPU.ARMv8R" | "CPU.ARMv8A")) {
         machine.set_monitor_cpu_rate(100)?;
     }
-    if entries.iter().any(|entry| entry.model == "Miscellaneous.ZynqMP_PlatformManagementUnit") {
+    if entries.iter().any(|entry| matches!(entry.model.as_str(),
+        "Miscellaneous.ZynqMP_PlatformManagementUnit" | "Miscellaneous.Zynq7000_SystemLevelControlRegisters"))
+    {
         machine.capture_zynq_cpu_defaults();
     }
     Ok(machine)
@@ -610,7 +663,7 @@ fn map_zynq_ipi(
             }
         }
     }
-    bus.map_zynq_ipi(Ipi::new(entry.address()?, u64::from(mailbox.address()?), routes, management))
+    bus.map_zynq_ipi(Ipi::new(entry.name.clone(), entry.address()?, u64::from(mailbox.address()?), routes, management))
         .map_err(|error| entry.error(&error))
 }
 
@@ -665,6 +718,60 @@ fn map_pl031(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::
     let routes = arm_irq_routes(entry, controllers)?;
     bus.map_pl031(crate::arm32::pl031::Pl031::new(entry.address()?, routes))
         .map_err(|error| entry.error(&error))
+}
+
+fn pl330_from_repl(
+    entry: &Entry, controllers: &[Option<&str>],
+) -> Result<crate::arm32::pl330::Pl330, String> {
+    use crate::arm32::pl330::{Config, Pl330};
+    let props: Vec<_> = entry.body.iter().filter(|(_, text)| !text.contains("->")).cloned().collect();
+    let fields = keys_in(entry, &props, &[
+        "numberOfSupportedEventsAndInterrupts", "numberOfSupportedPeripheralRequestInterfaces",
+        "revision", "AXIBusWidth", "DataBufferDepth", "InstructionCacheLinesNumber",
+        "InstructionCacheLineLength", "ReadQueueDepth", "WriteQueueDepth",
+        "WriteIssuingCapability", "ReadIssuingCapability",
+    ])?;
+    let property = |key, default, min, max| {
+        let value = fields.iter().find(|(name, _)| *name == key).map(|&(_, value)| number(value))
+            .transpose()?.unwrap_or(default);
+        if (min..=max).contains(&value) { Ok(value) } else { Err(entry.error(&format!("invalid {key}"))) }
+    };
+    let events = property("numberOfSupportedEventsAndInterrupts", 32, 1, 32)?;
+    let peripherals = property("numberOfSupportedPeripheralRequestInterfaces", 32, 0, 32)?;
+    let revision = property("revision", 3, 0, 15)?;
+    let cache_lines = property("InstructionCacheLinesNumber", 32, 1, 32)?;
+    let line_length = property("InstructionCacheLineLength", 16, 1, 128)?;
+    let cache = ((cache_lines - 1) & 15) << 4 | line_length.ilog2();
+    let width = property("AXIBusWidth", 32, 8, 1024)?.ilog2() - 3;
+    let depth = property("DataBufferDepth", 1024, 1, 1024)? - 1;
+    let read_queue = property("ReadQueueDepth", 16, 1, 16)? - 1;
+    let write_queue = property("WriteQueueDepth", 16, 1, 16)? - 1;
+    let read_issue = property("ReadIssuingCapability", 8, 1, 8)? - 1;
+    let write_issue = property("WriteIssuingCapability", 8, 1, 8)? - 1;
+    let config = Config { events, peripherals, revision, cache,
+        dma: (depth << 20) | (read_queue << 16) | (read_issue << 12)
+            | (write_queue << 8) | (write_issue << 4) | width,
+    };
+    let mut routes = Vec::new();
+    for (_, connection) in &entry.body {
+        let Some((source, destination)) = connection.split_once("->") else { continue };
+        let (target, pins) = destination.trim().split_once('@')
+            .ok_or_else(|| entry.error("PL330 DMA requires a GIC interrupt destination"))?;
+        let cpu = controllers.iter().position(|&controller| controller == Some(target.trim()))
+            .ok_or_else(|| entry.error("unknown PL330 DMA interrupt controller"))?;
+        let pins = interrupt_range(pins, 988).map_err(|error| entry.error(error))?;
+        if source.trim() == "AbortIRQ" && pins.len() == 1 {
+            routes.extend(pins.map(|pin| (None, cpu, pin)));
+        } else {
+            let source = interrupt_range(source, events as usize).map_err(|error| entry.error(error))?;
+            if source.len() != pins.len() {
+                return Err(entry.error("PL330 DMA interrupt ranges differ in length"));
+            }
+            routes.extend(source.zip(pins).map(|(event, pin)| (Some(event as u32), cpu, pin)));
+        }
+    }
+    let (base, _) = super::sysbus_range(entry, Pl330::SIZE)?;
+    Ok(Pl330::new(base, config, routes))
 }
 
 fn map_zynqmp_dma(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {

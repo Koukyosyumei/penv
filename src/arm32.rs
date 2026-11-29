@@ -3,8 +3,12 @@ pub(crate) mod pmsa;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
 pub(crate) mod pl031;
+pub(crate) mod pl330;
 pub(crate) mod ehci;
 pub(crate) mod global_timer;
+pub(crate) mod xilinx_qspi;
+pub(crate) mod xilinx_xadc;
+pub(crate) mod zynq7000_slcr;
 pub(crate) mod cadence_spi;
 pub(crate) mod cadence_wdt;
 pub(crate) mod sp804;
@@ -1720,6 +1724,11 @@ impl Cpu {
             .map_err(|error| error.to_string())
     }
 
+    fn has_vfp(&self) -> bool {
+        self.is_v8r() || matches!(self.model.as_str(), "cortex-r5f" | "cortex-r8"
+            | "cortex-a7" | "cortex-a9" | "cortex-a15")
+    }
+
     fn floating_point_enabled(&self) -> bool {
         let mode = self.cpsr & 31;
         let access = (self.cpacr >> 20) & 15;
@@ -2542,12 +2551,12 @@ impl Cpu {
                     }
                 }
                 _ if instruction & 0x0fef_0fff == 0x0ee8_0a10
-                    || self.is_v8r() && instruction & 0x0fe0_0fff == 0x0ee0_0a10
+                    || self.has_vfp() && instruction & 0x0fe0_0fff == 0x0ee0_0a10
                         && matches!(rn, 0 | 5..=7) =>
                 {
                     next = self.vfp_system_transfer(instruction, next, registers);
                 }
-                _ if (self.is_v8r() || self.model == "cortex-r8")
+                _ if self.has_vfp()
                     && Thumb::is_fpu_instruction(
                         (instruction >> 16) & 0x0fff | 0xe000,
                         instruction & 0xffff,

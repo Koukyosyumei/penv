@@ -1038,6 +1038,8 @@ enum Action {
     CadenceI2cEcho(String, u16),
     CadenceI2cMax30208(String, u16),
     GpioOverlay(Vec<(String, u8, String, u8)>),
+    Pl330Overlay(u32),
+    XilinxLedOverlay(String, String, u8),
     RamOverlay(String, Option<String>, u64, u32),
     ExternalPmpOverlay(String, String, usize),
     CreateRv64Switch(String),
@@ -2369,6 +2371,13 @@ fn run_commands<'a>(
             }
             Action::ExternalPmpOverlay(cpu, name, entries) =>
                 session.attach_external_pmp(machine, cpu, name, *entries).map(|()| None),
+            Action::XilinxLedOverlay(parent, name, pin) => {
+                machine.bus.add_xilinx_gpio_led(parent, name, *pin, false).map(|()| None)
+            }
+            Action::Pl330Overlay(base) => {
+                let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
+                machine.bus.map_arm_pl330(device).map(|()| None)
+            }
             Action::RamOverlay(name, cpu, address, size) => {
                 let hart = cpu.as_deref().map(|cpu| machine.monitor_bus_hart(cpu)).transpose()?;
                 machine.bus.map_named_monitor_ram(name, hart, *address, *size)
@@ -5692,6 +5701,19 @@ fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [gpio, led] = entries.as_slice()
+        && gpio.model.is_empty() && led.model == "Miscellaneous.LED" && led.body.is_empty()
+        && let Some((parent, pin)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
+        && gpio.name == parent && let [(_, wire)] = gpio.body.as_slice()
+        && let Some((output, input)) = wire.split_once("->")
+        && output.trim() == pin.trim() && input.trim() == format!("{}@0", led.name)
+    {
+        let pin = u8::try_from(crate::parse_address(pin.trim())?).map_err(|_| "LED pin exceeds byte width")?;
+        return Ok(Action::XilinxLedOverlay(parent.into(), led.name.clone(), pin));
+    }
+    if let [entry] = entries.as_slice() && entry.model == "DMA.PL330_DMA" && entry.body.is_empty() {
+        return Ok(Action::Pl330Overlay(entry.address()?));
+    }
     if let [entry] = entries.as_slice() && matches!(entry.model.as_str(), "Mocks.EchoI2CDevice" | "Sensors.MAX30208") {
         let (controller, address) = crate::platform::cadence_i2c_device_registration(
             entry.registration.as_deref().unwrap_or(""), entry.body.is_empty(),
@@ -7737,7 +7759,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::XilinxLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

@@ -4,6 +4,7 @@ use std::io::Write;
 
 mod fp;
 mod mmu;
+mod pmu;
 mod snapshot;
 mod system;
 pub(crate) mod timer;
@@ -27,6 +28,7 @@ pub(crate) struct Cpu {
     x: [u64; 31],
     vector: [u128; 32],
     system: system::System,
+    pmu: pmu::Pmu,
     nzcv: u8,
     wait: Wait,
     memory_fault: Option<mmu::Fault>,
@@ -46,6 +48,7 @@ impl Default for Cpu {
             x: [0; 31],
             vector: [0; 32],
             system: system::System::default(),
+            pmu: pmu::Pmu::default(),
             nzcv: 4,
             wait: Wait::None,
             memory_fault: None,
@@ -113,6 +116,11 @@ impl Cpu {
                 self.tlb.invalidate();
             }
             return reply.map_err(|_| format!("Writing the {register} register isn't supported"));
+        }
+        if let Some(&(_, key)) = pmu::Pmu::REGISTERS.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+            && let Some(reply) = self.pmu.access(key, value)
+        {
+            return Ok(reply);
         }
         self.timer
             .as_mut()
@@ -325,6 +333,7 @@ impl Cpu {
         }
         if matches!(result, Ok(Step::Retired)) {
             self.executed_instructions = self.executed_instructions.wrapping_add(1);
+            self.pmu.retire(self.system.privileged());
             if hooked {
                 self.block_instructions += 1;
                 if self.ends_block || self.block_instructions >= self.max_block_size {
@@ -437,6 +446,13 @@ impl Cpu {
             word if matches!(word & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf | 0xd503_30df) => {
                 // The interpreter executes memory accesses in program order.
             }
+            word if matches!(word & !31, 0xd508_7800 | 0xd508_7820 | 0xd508_7840 | 0xd508_7860
+                | 0xd50c_7800 | 0xd50c_7820 | 0xd50e_7800 | 0xd50e_7820) =>
+            {
+                let level = match (word >> 17) & 7 { 4 => 1, 6 => 2, _ => 3 };
+                let access = if word & 32 != 0 { mmu::Access::Write } else { mmu::Access::Read };
+                self.system.address_translation(bus, slot, self.read(rd, false), level, access, word & 64 != 0);
+            }
             word if word & 0xfff8_f000 == 0xd508_8000 => {
                 // Conservatively flush other CPU caches along with the issuing core.
                 bus.arm64_tlb_generation = bus.arm64_tlb_generation.wrapping_add(1);
@@ -476,6 +492,8 @@ impl Cpu {
                         self.tlb.invalidate();
                     }
                     reply.map_err(|_| self.unsupported(word))?
+                } else if let Some(reply) = self.pmu.access(key, input) {
+                    reply
                 } else {
                     self.timer
                         .as_mut()

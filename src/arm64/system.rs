@@ -6,6 +6,34 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("ID_AA64PFR0_EL1", 0xd538_0400),
     ("ID_AA64MMFR0_EL1", 0xd538_0700),
     ("ID_AA64MMFR1_EL1", 0xd538_0720),
+    ("CBAR_EL1", 0xd539_f300),
+    ("CPUACTLR_EL1", 0xd539_f200),
+    ("CPUECTLR_EL1", 0xd539_f220),
+    ("CPUMERRSR_EL1", 0xd539_f240),
+    ("L2ACTLR_EL1", 0xd539_f000),
+    ("L2CTLR_EL1", 0xd539_b040),
+    ("L2ECTLR_EL1", 0xd539_b060),
+    ("L2MERRSR_EL1", 0xd539_f260),
+    ("TPIDR_EL2", 0xd53c_d040),
+    ("TPIDR_EL3", 0xd53e_d040),
+    ("ACTLR_EL1", 0xd538_1020),
+    ("AFSR0_EL1", 0xd538_5100),
+    ("AFSR1_EL1", 0xd538_5120),
+    ("AMAIR_EL1", 0xd538_a300),
+    ("CONTEXTIDR_EL1", 0xd538_d020),
+    ("DACR32_EL2", 0xd53c_3000),
+    ("IFSR32_EL2", 0xd53c_5020),
+    ("MDCR_EL2", 0xd53c_1120),
+    ("MDCR_EL3", 0xd53e_1320),
+    ("PAR_EL1", 0xd538_7400),
+    ("SPSR_ABT", 0xd53c_4320),
+    ("SPSR_FIQ", 0xd53c_4360),
+    ("SPSR_IRQ", 0xd53c_4300),
+    ("SPSR_UND", 0xd53c_4340),
+    ("ID_AA64DFR0_EL1", 0xd538_0500),
+    ("ID_AA64MMFR2_EL1", 0xd538_0740),
+    ("ID_AA64PFR1_EL1", 0xd538_0420),
+    ("REVIDR_EL1", 0xd538_00c0),
     ("CPACR_EL1", 0xd538_1040),
     ("HSTR_EL2", 0xd53c_1160),
     ("FPCR", 0xd53b_4400),
@@ -87,6 +115,8 @@ pub(super) struct System {
     coprocessor_control: [u64; 3],
     thread_id: [u64; 3],
     cache_selector: u64,
+    cortex_a53_control: [u64; 8],
+    auxiliary_registers: [u64; 16],
 }
 
 impl Default for System {
@@ -115,6 +145,8 @@ impl Default for System {
             coprocessor_control: [0; 3],
             thread_id: [0; 3],
             cache_selector: 0,
+            cortex_a53_control: [0; 8],
+            auxiliary_registers: [0; 16],
         }
     }
 }
@@ -162,7 +194,9 @@ impl System {
                 ],
             )?;
         }
-        write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])
+        write_words(output, &[self.stage2.control, self.stage2.ttbr, self.hpfar])?;
+        write_words(output, &self.cortex_a53_control)?;
+        write_words(output, &self.auxiliary_registers)
     }
 
     pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
@@ -218,6 +252,8 @@ impl System {
         }
         [self.stage2.control, self.stage2.ttbr, self.hpfar] =
             if version >= 2 { read_words(input)? } else { [0; 3] };
+        self.cortex_a53_control = if version >= 5 { read_words(input)? } else { [0; 8] };
+        self.auxiliary_registers = if version >= 5 { read_words(input)? } else { [0; 16] };
         Ok(())
     }
 
@@ -267,6 +303,10 @@ impl System {
         ((self.pstate >> 2) & 3) as usize
     }
 
+    pub(super) fn privileged(&self) -> bool {
+        self.level() != 0
+    }
+
     pub(super) fn level_name(&self) -> &'static str {
         [
             "EL0_UserMode",
@@ -284,6 +324,21 @@ impl System {
         let level = self.level();
         let regime = level.max(1);
         (self.sctlr[regime] & 1 != 0).then_some((&self.translations[regime], regime, level == 0))
+    }
+
+    pub(super) fn address_translation(
+        &mut self, bus: &crate::bus::Bus, slot: usize, address: u64, level: usize,
+        access: Access, user: bool,
+    ) {
+        let result = if self.sctlr[level] & 1 == 0 {
+            Ok(address)
+        } else {
+            self.translations[level].translate(bus, slot, address, access, user, level)
+        };
+        self.auxiliary_registers[11] = match result {
+            Ok(physical) => (physical & 0x0000_ffff_ffff_f000) | (1 << 11),
+            Err(fault) => 1 | (u64::from(fault.status) << 1),
+        };
     }
 
     pub(super) fn stage2(&self) -> Option<&Stage2> {
@@ -430,7 +485,37 @@ impl System {
         value: Option<u64>,
         flags: &mut u8,
     ) -> Option<Result<Option<u64>, &'static str>> {
+        let cortex_a53 = self.part_number() == 0xd03;
         let (register, mask) = match key {
+            0xd53c_d040 => (&mut self.auxiliary_registers[0], u64::MAX),
+            0xd53e_d040 => (&mut self.auxiliary_registers[1], u64::MAX),
+            0xd538_1020 => (&mut self.auxiliary_registers[2], u64::MAX),
+            0xd538_5100 => (&mut self.auxiliary_registers[3], u32::MAX.into()),
+            0xd538_5120 => (&mut self.auxiliary_registers[4], u32::MAX.into()),
+            0xd538_a300 => (&mut self.auxiliary_registers[5], u64::MAX),
+            0xd538_d020 => (&mut self.auxiliary_registers[6], u32::MAX.into()),
+            0xd53c_3000 => (&mut self.auxiliary_registers[7], u32::MAX.into()),
+            0xd53c_5020 => (&mut self.auxiliary_registers[8], u32::MAX.into()),
+            0xd53c_1120 => (&mut self.auxiliary_registers[9], u32::MAX.into()),
+            0xd53e_1320 => (&mut self.auxiliary_registers[10], u32::MAX.into()),
+            0xd538_7400 => (&mut self.auxiliary_registers[11], u64::MAX),
+            0xd53c_4320 => (&mut self.auxiliary_registers[12], u32::MAX.into()),
+            0xd53c_4360 => (&mut self.auxiliary_registers[13], u32::MAX.into()),
+            0xd53c_4300 => (&mut self.auxiliary_registers[14], u32::MAX.into()),
+            0xd53c_4340 => (&mut self.auxiliary_registers[15], u32::MAX.into()),
+            0xd538_0500 => return Some(read_only(6, value)),
+            0xd538_0740 => return Some(read_only(0, value)),
+            0xd538_0420 => return Some(read_only(0, value)),
+            0xd538_00c0 => return Some(read_only(0, value)),
+            0xd539_f300 if cortex_a53 => (&mut self.cortex_a53_control[0], u64::MAX),
+            0xd539_f200 if cortex_a53 => (&mut self.cortex_a53_control[1], u64::MAX),
+            0xd539_f220 if cortex_a53 => (&mut self.cortex_a53_control[2], u64::MAX),
+            0xd539_f240 if cortex_a53 => (&mut self.cortex_a53_control[3], u64::MAX),
+            0xd539_f000 if cortex_a53 => (&mut self.cortex_a53_control[4], u64::MAX),
+            0xd539_b040 if cortex_a53 => (&mut self.cortex_a53_control[5], u64::MAX),
+            0xd539_b060 if cortex_a53 => (&mut self.cortex_a53_control[6], u64::MAX),
+            0xd539_f260 if cortex_a53 => (&mut self.cortex_a53_control[7], u64::MAX),
+
             0xd538_0000 => return Some(read_only(self.midr, value)),
             0xd53b_00e0 => return Some(read_only(4, value)),
             0xd53b_0020 => return Some(read_only(0x8444_8004, value)),

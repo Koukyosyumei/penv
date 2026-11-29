@@ -166,6 +166,16 @@ impl XilinxGpio {
         }
     }
 
+    pub(crate) fn output_level(&self, mut pin: usize) -> Option<bool> {
+        for bank in &self.banks {
+            if pin < bank.pins as usize {
+                return Some(bank.output & bank.direction & bank.enables & (1 << pin) != 0);
+            }
+            pin -= bank.pins as usize;
+        }
+        None
+    }
+
     pub(crate) fn drive(&mut self, mut pin: usize, high: bool) -> Result<(), String> {
         for bank in &mut self.banks {
             if pin < bank.pins as usize {

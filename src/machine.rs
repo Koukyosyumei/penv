@@ -689,6 +689,7 @@ impl Machine {
         use crate::arm32::zynqmp_ipi::PowerAction;
         while let Some(action) = self.bus.zynq_power_actions.pop_front() {
             match action {
+                PowerAction::Halt(slot) => self.hart_mut(slot).monitor_halted = true,
                 PowerAction::HaltAndReset(slot) => {
                     let initial = self.zynq_cpu_defaults[slot].clone();
                     let cpu = self.hart_mut(slot);

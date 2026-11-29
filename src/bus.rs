@@ -553,6 +553,10 @@ pub struct Bus {
     arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
     arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
     pub(crate) arm_sysctl_reset_requested: bool,
+    arm_pl330: Vec<crate::arm32::pl330::Pl330>,
+    zynq7000_slcrs: Vec<crate::arm32::zynq7000_slcr::Slcr>,
+    xilinx_xadcs: Vec<crate::arm32::xilinx_xadc::Xadc>,
+    xilinx_qspis: Vec<crate::arm32::xilinx_qspi::Qspi>,
     arm_global_timers: Vec<crate::arm32::global_timer::GlobalTimer>,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
@@ -3734,6 +3738,10 @@ impl Bus {
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.arm_pl330.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::pl330::Pl330::SIZE))
+            || self.zynq7000_slcrs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::zynq7000_slcr::Slcr::SIZE))
+            || self.xilinx_xadcs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::xilinx_xadc::Xadc::SIZE))
+            || self.xilinx_qspis.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_global_timers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::global_timer::GlobalTimer::SIZE))
             || self.arm_sp804.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::sp804::Sp804::SIZE))
             || self.arm_ehci.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
@@ -4339,6 +4347,61 @@ impl Bus {
         }
     }
 
+    pub(crate) fn map_arm_pl330(&mut self, device: crate::arm32::pl330::Pl330) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::pl330::Pl330::SIZE)?;
+        self.arm_pl330.push(device);
+        Ok(())
+    }
+
+    fn write_arm_pl330(&mut self, index: usize, offset: u32, value: u32) {
+        let mut device = self.arm_pl330.remove(index);
+        device.write(offset, value, self);
+        for &(event, slot, pin) in &device.routes {
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, device.irq(event));
+            }
+        }
+        self.arm_pl330.insert(index, device);
+    }
+
+    pub(crate) fn map_zynq7000_slcr(&mut self, device: crate::arm32::zynq7000_slcr::Slcr) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::zynq7000_slcr::Slcr::SIZE)?;
+        self.zynq7000_slcrs.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_xilinx_xadc(&mut self, device: crate::arm32::xilinx_xadc::Xadc) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::xilinx_xadc::Xadc::SIZE)?;
+        self.xilinx_xadcs.push(device);
+        Ok(())
+    }
+
+    fn refresh_xilinx_xadc_irq(&mut self, index: usize) {
+        let level = self.xilinx_xadcs[index].irq();
+        for route in 0..self.xilinx_xadcs[index].routes.len() {
+            let (slot, pin) = self.xilinx_xadcs[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
+    pub(crate) fn map_xilinx_qspi(&mut self, device: crate::arm32::xilinx_qspi::Qspi) -> Result<(), String> {
+        self.check_peripheral_range(device.base, device.aperture)?;
+        self.xilinx_qspis.push(device);
+        Ok(())
+    }
+
+    fn refresh_xilinx_qspi_irq(&mut self, index: usize) {
+        let level = self.xilinx_qspis[index].irq();
+        for route in 0..self.xilinx_qspis[index].routes.len() {
+            let (slot, pin) = self.xilinx_qspis[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
     pub(crate) fn map_arm_global_timer(&mut self, device: crate::arm32::global_timer::GlobalTimer) -> Result<(), String> {
         self.check_peripheral_range(device.base, crate::arm32::global_timer::GlobalTimer::SIZE)?;
         self.arm_global_timers.push(device);
@@ -4467,6 +4530,29 @@ impl Bus {
         self.check_peripheral_range(gpio.base, crate::arm32::xilinx_gpio::XilinxGpio::SIZE)?;
         self.xilinx_gpios.push(gpio);
         Ok(())
+    }
+
+    pub(crate) fn add_xilinx_gpio_led(&mut self, parent: &str, name: &str, pin: u8, inverted: bool) -> Result<(), String> {
+        let gpio = self.xilinx_gpios.iter().find(|gpio| gpio.name == parent)
+            .ok_or_else(|| format!("unknown Xilinx GPIO {parent:?}"))?;
+        let level = gpio.output_level(usize::from(pin)).ok_or("Xilinx GPIO LED pin is outside the controller")?;
+        if self.gpio_leds.iter().any(|(_, led)| led.name == name && led.parent.as_deref() == Some(parent)) {
+            return Err(format!("duplicate LED {parent}.{name}"));
+        }
+        let mut led = GpioLed::new(name.into(), pin, inverted);
+        led.parent = Some(parent.into());
+        led.sample_level(level, self.led_events);
+        self.add_gpio_led(gpio.base, led);
+        Ok(())
+    }
+
+    fn refresh_xilinx_gpio_leds(&mut self, index: usize) {
+        let gpio = &self.xilinx_gpios[index];
+        for (_, led) in self.gpio_leds.iter_mut().filter(|(base, _)| *base == gpio.base) {
+            if let Some(level) = gpio.output_level(usize::from(led.pin)) {
+                led.sample_level(level, self.led_events);
+            }
+        }
     }
 
     pub(crate) fn drive_xilinx_gpio(&mut self, name: &str, pin: usize, high: bool) -> Option<Result<(), String>> {
@@ -4906,6 +4992,9 @@ impl Bus {
             return Some(address);
         }
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(ipi) = self.zynq_ipis.iter().find(|ipi| ipi.name == name) {
+            return (offset < crate::arm32::zynqmp_ipi::Ipi::SIZE).then(|| ipi.base + offset);
+        }
         if let Some(watchdog) = self.andes_watchdogs.iter().find(|watchdog| watchdog.name == name) {
             return (offset < crate::andes_watchdog::AndesWatchdog::SIZE).then(|| watchdog.base + offset);
         }
@@ -6482,7 +6571,7 @@ impl Bus {
                 Some((parent, name)) => led.parent.as_deref() == Some(parent) && led.name == name,
                 None => led.name == path,
             })
-            .ok_or_else(|| format!("unknown STM32 GPIO LED {target:?}"))
+            .ok_or_else(|| format!("unknown GPIO LED {target:?}"))
     }
 
     pub fn gpio_led(&self, index: usize) -> &GpioLed {
@@ -8310,7 +8399,7 @@ impl Bus {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
             && self.arm_ehci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
@@ -9577,6 +9666,30 @@ impl Bus {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_pl330.iter()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.zynq7000_slcrs.iter()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.xilinx_xadcs.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.xilinx_qspis.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_global_timers.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
@@ -10312,6 +10425,8 @@ impl Bus {
             return Ok(device.read(address));
         }
         match ram_error {
+            error @ BusError::Unmapped(..)
+                if self.policy_tags.iter().any(|tag| tag.start <= address && address <= tag.end) => Err(error),
             error @ BusError::Unmapped(..) => self
                 .nrf_tag(address, N)
                 .map(|value| value & (u32::MAX >> (32 - N * 8)))
@@ -10724,6 +10839,36 @@ impl Bus {
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_pl330.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.write_arm_pl330(index, offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.zynq7000_slcrs.iter_mut()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            device.write(offset, value, &mut self.zynq_power_actions);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.xilinx_xadcs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.xilinx_xadcs[index].write(offset, value);
+            self.refresh_xilinx_xadc_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.xilinx_qspis.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.xilinx_qspis[index].write(offset, value);
+            self.refresh_xilinx_qspi_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_global_timers.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
@@ -10794,6 +10939,7 @@ impl Bus {
         {
             self.xilinx_gpios[index].write(offset, value);
             self.refresh_xilinx_gpio_irq(index);
+            self.refresh_xilinx_gpio_leds(index);
             return Ok(());
         }
         if width == 4 && let Some(index) = self.arm_gems.iter().position(|gem| gem.offset(address, width).is_some()) {

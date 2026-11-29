@@ -24,7 +24,7 @@ impl Cpu {
             timer.save_snapshot(output)?;
         }
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size), self.reset_vector])?;
-        Ok(())
+        self.pmu.save(output)
     }
 
     pub(crate) fn load_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
@@ -69,6 +69,11 @@ impl Cpu {
         } else {
             0
         };
+        if version >= 5 {
+            self.pmu.load(input)?;
+        } else {
+            self.pmu = super::pmu::Pmu::default();
+        }
         self.block_instructions = 0;
         self.memory_fault = None;
         self.tlb.invalidate();

@@ -76,7 +76,9 @@ impl Stage1 {
         let stride = granule - 3;
         let start = 4 - (bits - granule).div_ceil(stride).max(1);
         let output_mask = 0x0000_ffff_ffff_ffffu64;
-        let mut table = self.ttbr[usize::from(high)] & output_mask & !((1 << granule) - 1);
+        let first_shift = granule + (3 - start) * stride;
+        let first_table_alignment = (bits - first_shift) + 3;
+        let mut table = self.ttbr[usize::from(high)] & output_mask & !((1 << first_table_alignment) - 1);
         let mut prohibit_el0 = false;
         let mut prohibit_write = false;
         let mut prohibit_user_execute = false;
@@ -225,6 +227,19 @@ impl Stage2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_a_short_first_level_table_at_its_configured_alignment() {
+        let mut bus = Bus::default();
+        bus.map_ram64(0x1000, 0x1000).unwrap();
+        let descriptor = 0x8000_0401u64;
+        bus.memory64(0x13c8, 8).unwrap().copy_from_slice(&descriptor.to_le_bytes());
+        let stage = Stage1 { control: 32, ttbr: [0x13c0, 0], memory_attributes: 0 };
+        assert_eq!(
+            stage.translate(&bus, 0, 0x4000_0234, Access::Read, false, 3).ok(),
+            Some(0x8000_0234),
+        );
+    }
 
     #[test]
     fn stage_two_translates_stage_one_tables_and_reports_walk_faults() {

@@ -24,6 +24,7 @@ const MAILBOX_OFFSETS: [u64; CHANNELS] = [
 ];
 
 pub(crate) enum PowerAction {
+    Halt(usize),
     HaltAndReset(usize),
     Wake(usize, Option<u64>),
 }
@@ -94,6 +95,7 @@ struct Channel {
 }
 
 pub(crate) struct Ipi {
+    pub(crate) name: String,
     pub(crate) base: u32,
     mailbox: u64,
     channels: [Channel; CHANNELS],
@@ -105,12 +107,14 @@ impl Ipi {
     pub(crate) const SIZE: u32 = 0x80000;
 
     pub(crate) fn new(
+        name: String,
         base: u32,
         mailbox: u64,
         routes: Vec<(usize, usize, usize)>,
         management: Option<ManagementUnit>,
     ) -> Self {
         Self {
+            name,
             base,
             mailbox,
             channels: std::array::from_fn(|_| Channel::default()),
