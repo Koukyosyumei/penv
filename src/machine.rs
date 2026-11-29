@@ -3236,7 +3236,9 @@ impl Machine {
     }
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
-        if remaining <= 1 || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping()) && self.primary.arm64.is_none()
+        if remaining <= 1
+            || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
+                && self.primary.arm64.as_ref().is_none_or(|cpu| !cpu.sleeping())
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
             || self.cpu_paused || self.cpu_halted || self.cpu_clock_stopped
             || self.profile.is_some() || self.pc_trace.is_some() || self.recorder.is_some()

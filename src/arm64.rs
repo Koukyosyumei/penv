@@ -140,6 +140,10 @@ impl Cpu {
         }
     }
 
+    pub(crate) fn sleeping(&self) -> bool {
+        self.wait != Wait::None
+    }
+
     pub(crate) fn quiet_steps(&self, bus: &Bus, slot: usize, now: u128, limit: u64) -> u64 {
         if self.wait == Wait::None
             || self.wait == Wait::Event && bus.arm_events & (1 << slot) != 0
@@ -576,14 +580,23 @@ impl Cpu {
                 let value = shift_register(self.read(rn, false), (word >> 10) & 3, amount, width);
                 self.write(rd, value, wide, false);
             }
-            word if word & 0x7fff_fc00 == 0x5ac0_1000 => {
-                let number = self.read(rn, false);
-                let zeroes = if wide {
-                    number.leading_zeros()
-                } else {
-                    (number as u32).leading_zeros()
+            word if word & 0x7fff_e000 == 0x5ac0_0000 => {
+                let number = reg_width(self.read(rn, false), wide);
+                let leading = |value: u64| {
+                    if wide { value.leading_zeros() } else { (value as u32).leading_zeros() }
                 };
-                self.write(rd, u64::from(zeroes), wide, false);
+                let result = match ((word >> 10) & 7, wide) {
+                    (0, true) => number.reverse_bits(),
+                    (0, false) => u64::from((number as u32).reverse_bits()),
+                    (1, _) => (number & 0x00ff_00ff_00ff_00ff) << 8 | (number & 0xff00_ff00_ff00_ff00) >> 8,
+                    (2, _) => u64::from((number as u32).swap_bytes())
+                        | u64::from(((number >> 32) as u32).swap_bytes()) << 32,
+                    (3, true) => number.swap_bytes(),
+                    (4, _) => u64::from(leading(number)),
+                    (5, _) => u64::from(leading(if number >> if wide { 63 } else { 31 } != 0 { !number } else { number }) - 1),
+                    _ => return Err(self.unsupported(instruction)),
+                };
+                self.write(rd, result, wide, false);
             }
             word if word & 0x1fe0_0000 == 0x1b00_0000 => {
                 let accumulator = self.read((word >> 10) & 31, false);

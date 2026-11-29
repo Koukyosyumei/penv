@@ -104,18 +104,18 @@ impl Timer {
     }
 
     pub(crate) fn interrupts(&self, now: u128) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let physical_count = self.count(now, false);
         self.outputs
             .iter()
             .enumerate()
             .filter_map(move |(index, &output)| {
                 let channel = self.channels[index];
-                let count = self.count(now, matches!(index, 1 | 4));
-                output.map(|pin| {
-                    (
-                        pin,
-                        channel.control & 3 == 1 && timer_due(count, channel.compare),
-                    )
-                })
+                let count = if matches!(index, 1 | 4) {
+                    physical_count.wrapping_sub(self.virtual_offset)
+                } else {
+                    physical_count
+                };
+                output.map(|pin| (pin, channel.control == 1 && timer_due(count, channel.compare)))
             })
     }
 

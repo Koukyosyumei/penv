@@ -111,6 +111,7 @@ struct CpuInterface {
     secure: bool,
     fiq_enabled: bool,
     private: [Interrupt; PRIVATE_INTERRUPTS],
+    private_candidates: u32,
     enabled_groups: u8,
     split_eoi: bool,
     virtual_enabled: bool,
@@ -135,6 +136,7 @@ impl CpuInterface {
             secure: true,
             fiq_enabled: false,
             private,
+            private_candidates: 0,
             enabled_groups: 0,
             split_eoi: false,
             virtual_enabled: false,
@@ -147,6 +149,15 @@ impl CpuInterface {
             processor_sleep: true,
         }
     }
+    fn update_private_candidate(&mut self, id: usize) {
+        let irq = self.private[id];
+        let mask = 1u32 << id;
+        self.private_candidates &= !mask;
+        if irq.enabled && irq.pending() && !irq.active {
+            self.private_candidates |= mask;
+        }
+    }
+
     fn virtual_running_priority(&self) -> u32 {
         let active = self.virtual_active_priorities[0] | self.virtual_active_priorities[1];
         (active.trailing_zeros() << 3).min(0xff)
@@ -242,10 +253,12 @@ impl Gic {
     }
 
     pub(crate) fn set_private(&mut self, cpu: usize, id: usize, asserted: bool) {
-        if id < PRIVATE_INTERRUPTS
-            && let Some(interrupt) = self.interrupt_mut(cpu, id)
+        if let Some(interface) = self.cpus.get_mut(cpu)
+            && let Some(interrupt) = interface.private.get_mut(id)
+            && interrupt.asserted != asserted
         {
             interrupt.set_input(asserted);
+            interface.update_private_candidate(id);
         }
     }
 
@@ -307,10 +320,15 @@ impl Gic {
                 && (u16::from(interrupt.priority) >> preemption_shift)
                     < (running >> preemption_shift)
         };
-        interface
-            .private
-            .iter()
-            .enumerate()
+        let mut pending = interface.private_candidates;
+        std::iter::from_fn(|| {
+            if pending == 0 {
+                return None;
+            }
+            let id = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            Some((id, &interface.private[id]))
+        })
             .filter(|(_, interrupt)| eligible(interrupt))
             .chain(self.shared_candidates.iter().filter_map(|&index| {
                 let interrupt = &self.shared[index];
@@ -322,6 +340,11 @@ impl Gic {
     }
 
     pub(crate) fn cpu_inputs(&self, cpu: usize) -> (bool, bool) {
+        if self.shared_candidates.is_empty()
+            && self.cpus.get(cpu).is_none_or(|interface| interface.private_candidates == 0)
+        {
+            return (false, false);
+        }
         if self.security_enabled() {
             let group0 = self.highest_pending(cpu, Some(0)) != SPURIOUS_INTERRUPT;
             let nonsecure = self.highest_pending(cpu, Some(1)) != SPURIOUS_INTERRUPT;
@@ -357,6 +380,8 @@ impl Gic {
             let priority = interrupt.priority;
             if let Some(index) = usize::from(id).checked_sub(PRIVATE_INTERRUPTS) {
                 self.update_shared_candidate(index);
+            } else {
+                self.cpus[cpu].update_private_candidate(usize::from(id));
             }
             self.cpus[cpu].active.push((id, priority));
         }
@@ -384,6 +409,8 @@ impl Gic {
             interrupt.active = false;
             if let Some(index) = usize::from(id).checked_sub(PRIVATE_INTERRUPTS) {
                 self.update_shared_candidate(index);
+            } else {
+                self.cpus[cpu].update_private_candidate(usize::from(id));
             }
         }
     }
@@ -654,6 +681,7 @@ impl Gic {
             let target_group = if security_enabled && interrupt.group == 0 && interrupt.secure_group_one { 2 } else { interrupt.group };
             if routed && target_group == group {
                 target.private[id].pending = true;
+                target.update_private_candidate(id);
             }
         }
         true
@@ -731,8 +759,9 @@ impl Gic {
                 }
                 cpu.active.push((id as u16, byte(priority)?));
             }
-            for irq in &mut cpu.private {
-                *irq = Interrupt::load_snapshot(input)?;
+            for id in 0..PRIVATE_INTERRUPTS {
+                cpu.private[id] = Interrupt::load_snapshot(input)?;
+                cpu.update_private_candidate(id);
             }
         }
         Ok(())
@@ -898,13 +927,17 @@ impl Gic {
             _ => return false,
         }
         let changed_range = match offset {
-            0x100..=0x2fc if word != 0 => Some((word * 32, 32)),
-            0xc00..=0xcfc if offset >= 0xc08 => Some((((offset - 0xc00) / 4) as usize * 16, 16)),
+            0x100..=0x3fc => Some((word * 32, 32)),
+            0xc00..=0xcfc => Some((((offset - 0xc00) / 4) as usize * 16, 16)),
             _ => None,
         };
         if let Some((first, count)) = changed_range {
             for id in first..first + count {
-                self.update_shared_candidate(id - PRIVATE_INTERRUPTS);
+                if let Some(index) = id.checked_sub(PRIVATE_INTERRUPTS) {
+                    self.update_shared_candidate(index);
+                } else if let Some(interface) = self.cpus.get_mut(cpu) {
+                    interface.update_private_candidate(id);
+                }
             }
         }
         true
@@ -959,6 +992,7 @@ impl Gic {
                         _ => false,
                     } {
                         interface.private[id].pending = true;
+                        interface.update_private_candidate(id);
                     }
                 }
             }
