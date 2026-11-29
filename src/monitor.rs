@@ -2120,7 +2120,7 @@ fn run_commands<'a>(
             Action::StartGdbServer(port) => {
                 let Some(architecture) = machine.gdb_architecture()
                     .filter(|_| session.named_machines.detached.is_empty()) else {
-                    return Err("unsupported GDB target: requires a single RV32 or AArch32 CPU".into());
+                    return Err("unsupported GDB target: requires homogeneous RISC-V or AArch32 CPUs".into());
                 };
                 if session.gdb_server.is_some() {
                     return Err("GDB server is already running".into());
@@ -5952,7 +5952,7 @@ fn execute(
             }
             Some(Action::LastLog(count))
         }
-        ["machine", "StartGdbServer", port] => {
+        ["machine", "StartGdbServer", port] | ["machine", "StartGdbServer", port, "cpuCluster=\"all\""] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
                 .map_err(|_| "GDB server port out of range")?;
             if port == 0 {

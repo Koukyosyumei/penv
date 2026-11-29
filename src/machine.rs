@@ -1599,17 +1599,25 @@ impl Machine {
 
     pub(crate) fn gdb_architecture(&self) -> Option<crate::gdb_remote::Architecture> {
         use crate::gdb_remote::Architecture;
-        if self.cpu_less || !self.secondary.is_empty() || self.primary.name.is_none()
-            || self.primary.rv64.is_some() || self.primary.arm64.is_some()
-            || self.primary.thumb.is_some() || self.primary.csr.embedded_base
-        {
-            return None;
-        }
-        Some(match &self.primary.arm32 {
-            Some(cpu) if cpu.is_v8r() => Architecture::ArmV8R,
-            Some(_) => Architecture::Arm32,
-            None => Architecture::Rv32,
-        })
+        let architecture = |hart: &Hart| {
+            if hart.name.is_none() || hart.arm64.is_some() || hart.thumb.is_some() || hart.csr.embedded_base {
+                return None;
+            }
+            Some(match &hart.arm32 {
+                Some(cpu) if cpu.is_v8r() => Architecture::ArmV8R,
+                Some(_) => Architecture::Arm32,
+                None if hart.rv64.is_some() => Architecture::Rv64,
+                None => Architecture::Rv32,
+            })
+        };
+        let primary = architecture(&self.primary)?;
+        (!self.cpu_less && self.secondary.iter().all(|hart| architecture(hart) == Some(primary)))
+            .then_some(primary)
+    }
+
+    pub(crate) fn gdb_cpu_name(&self, slot: usize) -> Option<&str> {
+        if slot == 0 { self.primary.name.as_deref() }
+        else { self.secondary.get(slot - 1)?.name.as_deref() }
     }
 
     pub fn is_cortex_m(&self) -> bool {

@@ -15,7 +15,9 @@ struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     running: bool,
-    breakpoints: std::collections::BTreeSet<u32>,
+    selected: usize,
+    continue_cpu: Option<usize>,
+    breakpoints: std::collections::BTreeSet<u64>,
     architecture: Architecture,
 }
 
@@ -34,6 +36,7 @@ const ARM_REGISTER_NAMES: [&str; 17] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Architecture {
     Rv32,
+    Rv64,
     Arm32,
     ArmV8R,
 }
@@ -41,13 +44,13 @@ pub(crate) enum Architecture {
 impl Architecture {
     fn registers(self) -> &'static [&'static str] {
         match self {
-            Self::Rv32 => &RV32_REGISTER_NAMES,
+            Self::Rv32 | Self::Rv64 => &RV32_REGISTER_NAMES,
             Self::Arm32 | Self::ArmV8R => &ARM_REGISTER_NAMES,
         }
     }
 
     fn register_number(self, index: usize) -> u32 {
-        if self != Self::Rv32 && index == 16 { 25 } else { index as u32 }
+        if matches!(self, Self::Arm32 | Self::ArmV8R) && index == 16 { 25 } else { index as u32 }
     }
 
     fn system_registers(self) -> &'static [(&'static str, usize, bool)] {
@@ -74,6 +77,8 @@ impl Architecture {
     fn register_width(self, index: u32) -> usize {
         if self == Self::ArmV8R && index >= 26 {
             self.system_registers().get((index - 26) as usize).map_or(0, |description| description.1)
+        } else if self == Self::Rv64 {
+            8
         } else {
             4
         }
@@ -82,6 +87,7 @@ impl Architecture {
     fn description(self) -> (&'static str, &'static str) {
         match self {
             Self::Rv32 => ("riscv:rv32", "org.gnu.gdb.riscv.cpu"),
+            Self::Rv64 => ("riscv:rv64", "org.gnu.gdb.riscv.cpu"),
             Self::Arm32 | Self::ArmV8R => ("arm", "org.gnu.gdb.arm.core"),
         }
     }
@@ -105,7 +111,7 @@ impl Server {
             }
             machine.set_monitor_active(false);
             self.client = Some(Client {
-                stream, input: Vec::new(), output: Vec::new(), running: false,
+                stream, input: Vec::new(), output: Vec::new(), running: false, selected: 0, continue_cpu: None,
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
         }
@@ -157,7 +163,7 @@ impl Client {
         }
         if self.running && let Some(status) = self.run_slice(machine) {
             self.running = false;
-            self.reply(status);
+            self.reply(&status);
         }
         match self.stream.write(&self.output) {
             Ok(count) => { self.output.drain(..count); }
@@ -168,10 +174,69 @@ impl Client {
     }
 
     fn command(&mut self, machine: &mut Machine, body: &str) -> Result<Option<String>, ()> {
+        if body == "vCont?" {
+            return Ok(Some("vCont;c;C;s;S".into()));
+        }
+        if let Some(actions) = body.strip_prefix("vCont;") {
+            let mut steps = Vec::new();
+            let mut resume = None;
+            for action in actions.split(';') {
+                let (verb, slot) = match action.split_once(':') {
+                    Some((verb, thread)) if !matches!(thread, "-1" | "0") => {
+                        let slot = thread_slot(thread)?;
+                        machine.gdb_cpu_name(slot).ok_or(())?;
+                        (verb, Some(slot))
+                    }
+                    Some((verb, _)) => (verb, None),
+                    None => (action, None),
+                };
+                let verb = match verb.as_bytes() {
+                    [b'C', high, low] if hex_number(&[*high, *low]).is_ok() => "c",
+                    [b'S', high, low] if hex_number(&[*high, *low]).is_ok() => "s",
+                    _ => verb,
+                };
+                match verb {
+                    "s" => steps.push(slot.unwrap_or(self.selected)),
+                    "c" if resume.is_none() => resume = Some(slot),
+                    _ => return Err(()),
+                }
+            }
+            if let Some(&first) = steps.first() {
+                for slot in steps {
+                    let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
+                    machine.monitor_step_native_cpu(&cpu, 1, &mut io::sink()).map_err(|_| ())?;
+                }
+                return Ok(Some(self.stop_reply(first, machine.hart_count())));
+            }
+            self.continue_cpu = resume.ok_or(())?;
+            self.running = true;
+            return Ok(None);
+        }
+        if let Some(thread) = body.strip_prefix("Hg").or_else(|| body.strip_prefix("Hc")) {
+            let slot = if matches!(thread, "-1" | "0") { None } else {
+                let slot = thread_slot(thread)?;
+                machine.gdb_cpu_name(slot).ok_or(())?;
+                Some(slot)
+            };
+            if body.starts_with("Hg") {
+                self.selected = slot.unwrap_or(0);
+            } else {
+                self.continue_cpu = slot;
+            }
+            return Ok(Some("OK".into()));
+        }
+        if let Some(thread) = body.strip_prefix("qThreadExtraInfo,") {
+            let name = machine.gdb_cpu_name(thread_slot(thread)?).ok_or(())?;
+            return Ok(Some(name.bytes().map(|byte| format!("{byte:02x}")).collect()));
+        }
+        if let Some(thread) = body.strip_prefix('T') {
+            machine.gdb_cpu_name(thread_slot(thread)?).ok_or(())?;
+            return Ok(Some("OK".into()));
+        }
         if let Some(address) = body.strip_prefix('c') {
-            let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+            let cpu = machine.gdb_cpu_name(self.continue_cpu.unwrap_or(self.selected)).ok_or(())?.to_owned();
             if !address.is_empty() {
-                machine.set_named_entry(&cpu, hex_number(address.as_bytes())?).map_err(|_| ())?;
+                machine.monitor_named_register(&cpu, "pc", Some(hex_address(address)?)).map_err(|_| ())?;
             }
             self.running = true;
             return Ok(None);
@@ -184,7 +249,7 @@ impl Client {
                 return Ok(Some(String::new()));
             }
             let (address, width) = rest.split_once(',').ok_or(())?;
-            let address = hex_number(address.as_bytes())?;
+            let address = hex_address(address)?;
             if !matches!(width, "2" | "4") {
                 return Err(());
             }
@@ -195,26 +260,41 @@ impl Client {
             }
             return Ok(Some("OK".into()));
         }
-        command(machine, self.architecture, body).map(Some)
+        command(machine, self.architecture, self.selected, body).map(Some)
     }
 
-    fn run_slice(&mut self, machine: &mut Machine) -> Option<&'static str> {
-        let Ok(cpu) = machine.monitor_single_cpu_name().map(str::to_owned) else {
-            return Some("E01");
-        };
+    fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
         let batch = if self.breakpoints.is_empty() { 1024 } else { 1 };
         let mut output = io::sink();
         for _ in 0..(1024 / batch) {
-            if self.breakpoints.contains(&(machine.primary.program_counter() as u32)) {
-                return Some("S05");
+            let mut progressed = false;
+            for slot in 0..machine.hart_count() {
+                if self.continue_cpu.is_some_and(|selected| selected != slot) {
+                    continue;
+                }
+                let cpu = machine.gdb_cpu_name(slot)?.to_owned();
+                if machine.hart_mut(slot).monitor_halted {
+                    continue;
+                }
+                if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
+                    return Some(self.stop_reply(slot, machine.hart_count()));
+                }
+                match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
+                    Ok((crate::machine::Stop::Limit, count)) => progressed |= count != 0,
+                    Ok(_) => return Some(self.stop_reply(slot, machine.hart_count())),
+                    Err(_) => return Some("E01".into()),
+                }
             }
-            match machine.monitor_step_native_cpu(&cpu, batch, &mut output) {
-                Ok((crate::machine::Stop::Limit, count)) if count != 0 => {}
-                Ok(_) => return Some("S05"),
-                Err(_) => return Some("E01"),
+            if !progressed {
+                return Some(self.stop_reply(self.selected, machine.hart_count()));
             }
         }
         None
+    }
+
+    fn stop_reply(&mut self, slot: usize, harts: usize) -> String {
+        self.selected = slot;
+        if harts == 1 { "S05".into() } else { format!("T05thread:{:x};", slot + 1) }
     }
 
     fn reply(&mut self, body: &str) {
@@ -224,6 +304,14 @@ impl Client {
 
 fn checksum(message: &[u8]) -> u8 {
     message.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))
+}
+
+fn thread_slot(thread: &str) -> Result<usize, ()> {
+    usize::from_str_radix(thread, 16).map_err(|_| ())?.checked_sub(1).ok_or(())
+}
+
+fn hex_address(text: &str) -> Result<u64, ()> {
+    u64::from_str_radix(text, 16).map_err(|_| ())
 }
 
 fn hex_number(text: &[u8]) -> Result<u32, ()> {
@@ -237,19 +325,28 @@ fn hex_bytes(text: &[u8]) -> Result<Vec<u8>, ()> {
     text.chunks_exact(2).map(|byte| hex_number(byte).map(|n| n as u8)).collect()
 }
 
-fn register(machine: &mut Machine, arch: Architecture, index: u32, value: Option<u64>) -> Result<u64, ()> {
+fn register(machine: &mut Machine, arch: Architecture, slot: usize, index: u32, value: Option<u64>) -> Result<u64, ()> {
+    if arch == Architecture::Rv64 {
+        let register = RV32_REGISTER_NAMES.get(index as usize).ok_or(())?;
+        if index == 0 {
+            return Ok(0);
+        }
+        let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
+        return machine.monitor_named_register(&cpu, register, value)
+            .map(|value| value.unwrap_or(0)).map_err(|_| ());
+    }
     if arch == Architecture::ArmV8R && index >= 26 {
         let &(register, _, writable) = arch.system_registers().get((index - 26) as usize).ok_or(())?;
         if value.is_some() && !writable {
             return Ok(0);
         }
-        let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+        let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
         return machine.monitor_arm_system_register(&cpu, register, value)
             .map(|value| value.unwrap_or(0)).map_err(|_| ());
     }
     let value = value.map(u32::try_from).transpose().map_err(|_| ())?;
     if (arch == Architecture::Rv32 && index == 32) || (arch != Architecture::Rv32 && index == 15) {
-        let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+        let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
         return machine.monitor_pc(&cpu, value).map(|value| u64::from(value.unwrap_or(0))).map_err(|_| ());
     }
     match arch {
@@ -258,7 +355,7 @@ fn register(machine: &mut Machine, arch: Architecture, index: u32, value: Option
         Architecture::Arm32 | Architecture::ArmV8R if index > 14 && index != 25 => return Err(()),
         _ => {}
     }
-    machine.primary.monitor_integer_register(index, value)
+    machine.hart_mut(slot).monitor_integer_register(index, value)
         .map(|value| u64::from(value.unwrap_or(0))).map_err(|_| ())
 }
 
@@ -271,9 +368,9 @@ fn read_register_bytes(bytes: &[u8], width: usize) -> Result<u64, ()> {
     Ok(u64::from_le_bytes(data))
 }
 
-fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<String, ()> {
+fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -> Result<String, ()> {
     if body.starts_with("qSupported") {
-        return Ok("PacketSize=1000;qXfer:features:read+".into());
+        return Ok("PacketSize=1000;qXfer:features:read+;vContSupported+".into());
     }
     if let Some(range) = body.strip_prefix("qXfer:features:read:target.xml:") {
         let (offset, count) = range.split_once(',').ok_or(())?;
@@ -283,7 +380,7 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
         let mut xml = format!("<?xml version=\"1.0\"?><target><architecture>{architecture}</architecture><feature name=\"{feature}\">");
         for (index, name) in arch.registers().iter().enumerate() {
             let number = arch.register_number(index);
-            write!(xml, "<reg name=\"{name}\" bitsize=\"32\" regnum=\"{number}\"/>").map_err(|_| ())?;
+            write!(xml, "<reg name=\"{name}\" bitsize=\"{}\" regnum=\"{number}\"/>", arch.register_width(number) * 8).map_err(|_| ())?;
         }
         xml.push_str("</feature>");
         if !arch.system_registers().is_empty() {
@@ -305,15 +402,15 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
     match body {
         "?" => return Ok("S05".into()),
         "qAttached" => return Ok("1".into()),
-        "qC" => return Ok("QC1".into()),
-        "qfThreadInfo" => return Ok("m1".into()),
+        "qC" => return Ok(format!("QC{:x}", slot + 1)),
+        "qfThreadInfo" => return Ok(format!("m{}", (1..=machine.hart_count()).map(|id| format!("{id:x}")).collect::<Vec<_>>().join(","))),
         "qsThreadInfo" => return Ok("l".into()),
-        "Hc-1" | "Hc0" | "Hc1" | "Hg0" | "Hg1" | "T1" | "D" => return Ok("OK".into()),
+        "D" => return Ok("OK".into()),
         "g" => {
             let mut output = String::new();
             for index in arch.register_numbers() {
                 let width = arch.register_width(index);
-                if let Ok(value) = register(machine, arch, index, None) {
+                if let Ok(value) = register(machine, arch, slot, index, None) {
                     for byte in &value.to_le_bytes()[..width] {
                         write!(output, "{byte:02x}").map_err(|_| ())?;
                     }
@@ -329,7 +426,7 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
     match verb {
         "p" => {
             let index = hex_number(arguments.as_bytes())?;
-            let bytes = register(machine, arch, index, None)?.to_le_bytes();
+            let bytes = register(machine, arch, slot, index, None)?.to_le_bytes();
             Ok(bytes[..arch.register_width(index)].iter().map(|b| format!("{b:02x}")).collect())
         }
         "G" => {
@@ -341,7 +438,7 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
             for index in arch.register_numbers() {
                 let width = arch.register_width(index);
                 let value = read_register_bytes(&bytes[offset..offset + width], width)?;
-                register(machine, arch, index, Some(value))?;
+                register(machine, arch, slot, index, Some(value))?;
                 offset += width;
             }
             Ok("OK".into())
@@ -350,13 +447,13 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
             let (index, value) = arguments.split_once('=').ok_or(())?;
             let index = hex_number(index.as_bytes())?;
             let value = read_register_bytes(&hex_bytes(value.as_bytes())?, arch.register_width(index))?;
-            register(machine, arch, index, Some(value))?;
+            register(machine, arch, slot, index, Some(value))?;
             Ok("OK".into())
         }
         "m" | "M" => {
             let (range, data) = arguments.split_once(':').map_or((arguments, None), |(r, d)| (r, Some(d)));
             let (address, count) = range.split_once(',').ok_or(())?;
-            let address = hex_number(address.as_bytes())?;
+            let address = hex_address(address)?;
             let count = hex_number(count.as_bytes())? as usize;
             if count > MAX_PACKET / 2 {
                 return Err(());
@@ -366,20 +463,30 @@ fn command(machine: &mut Machine, arch: Architecture, body: &str) -> Result<Stri
                 if bytes.len() != count {
                     return Err(());
                 }
-                machine.bus.write_bytes(address, &bytes, &mut io::sink()).map_err(|_| ())?;
+                if arch == Architecture::Rv64 {
+                    machine.bus.cpu_memory64(slot, address, count).ok_or(())?.copy_from_slice(&bytes);
+                } else {
+                    machine.bus.write_bytes(u32::try_from(address).map_err(|_| ())?, &bytes, &mut io::sink()).map_err(|_| ())?;
+                }
                 Ok("OK".into())
             } else {
                 let mut output = String::new();
-                for byte in machine.bus.read_bytes(address, count).map_err(|_| ())? {
-                    write!(output, "{:02x}", byte.map_err(|_| ())?).map_err(|_| ())?;
+                if arch == Architecture::Rv64 {
+                    for byte in machine.bus.cpu_ram64(slot, address, count).ok_or(())? {
+                        write!(output, "{byte:02x}").map_err(|_| ())?;
+                    }
+                } else {
+                    for byte in machine.bus.read_bytes(u32::try_from(address).map_err(|_| ())?, count).map_err(|_| ())? {
+                        write!(output, "{:02x}", byte.map_err(|_| ())?).map_err(|_| ())?;
+                    }
                 }
                 Ok(output)
             }
         }
         "s" => {
-            let cpu = machine.monitor_single_cpu_name().map_err(|_| ())?.to_owned();
+            let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
             if !arguments.is_empty() {
-                machine.set_named_entry(&cpu, hex_number(arguments.as_bytes())?).map_err(|_| ())?;
+                machine.monitor_named_register(&cpu, "pc", Some(hex_address(arguments)?)).map_err(|_| ())?;
             }
             machine.monitor_step_native_cpu(&cpu, 1, &mut io::sink()).map_err(|_| ())?;
             Ok("S05".into())
