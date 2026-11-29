@@ -325,6 +325,8 @@ fn load_impl(
         let mut segment = [0; 32];
         read_at(&mut file, table + index * 32, &mut segment)?;
         match word(&segment, 0) {
+            // Firmware can carry relocation metadata for its own startup code.
+            2 if aarch32 && script_virtual_addresses.is_some() => continue,
             2 | 3 => return Err("dynamic ELF executables are unsupported".into()),
             1 => {}
             _ => continue,

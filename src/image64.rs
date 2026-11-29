@@ -86,6 +86,8 @@ pub fn load(
         let mut segment = [0; 56];
         read_at(&mut file, table + index * 56, &mut segment)?;
         match word(&segment, 0) {
+            // Firmware can carry relocation metadata for its own startup code.
+            2 if aarch64 && renode_load => continue,
             2 | 3 => return Err("dynamic ELF executables are unsupported".into()),
             1 => {}
             _ => continue,
