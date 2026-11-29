@@ -92,7 +92,8 @@ def assess(test, endpoint):
 def gdb_observations(node, record):
     server = next((call.get("monitor", {}) for call in record.get("remote_calls", [])
                    if call.get("status") == "ok" and call.get("monitor", {}).get("reply") == "OK"
-                   and call.get("monitor", {}).get("operation", "").startswith("machine StartGdbServer ")), None)
+                   and call.get("monitor", {}).get("operation", "").startswith(
+                       ("machine StartGdbServer ", "machine StartMultiprocessGdbServer "))), None)
     if server is None:
         return []
     commands = []
@@ -103,7 +104,7 @@ def gdb_observations(node, record):
                 or keyword.find("status").get("status") != "PASS"):
             continue
         argument = keyword.findtext("arg", default="")
-        if argument.startswith("target remote "):
+        if argument.startswith(("target remote ", "target extended-remote ")):
             connected = True
         elif connected:
             commands.append(dict(operation=argument, engine="gdb", evidence=record["evidence"]))

@@ -225,7 +225,7 @@ pub fn load(
     load_impl(machine, file, raw, script_virtual_addresses, renode_elf_load, None)
 }
 
-pub(crate) fn load_scoped_arm32(
+pub(crate) fn load_scoped(
     machine: &mut Machine, file: File, virtual_addresses: bool, slot: usize,
 ) -> Result<(), String> {
     load_impl(machine, file, false, Some(virtual_addresses), false, Some(slot))
@@ -246,22 +246,25 @@ fn load_impl(
     if raw {
         return load_binary(machine, file, u64::from(machine.raw_load_address()));
     }
-    let cortex_m = slot.is_none() && machine.is_cortex_m();
-    let aarch32 = slot.is_some() || machine.primary.arm32.is_some();
+    let (cortex_m, aarch32, aarch64) = if let Some(slot) = slot {
+        machine.scoped_elf_architecture(slot)
+    } else {
+        (machine.is_cortex_m(), machine.primary.arm32.is_some(), machine.has_aarch64_cpu())
+    };
     let length = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = [0; 52];
     file.read_exact(&mut header)
         .map_err(|e| format!("ELF header: {e}"))?;
     if header[..7] == *b"\x7fELF\x02\x01\x01" {
-        if slot.is_some() {
-            return Err("scoped AArch32 image requires ELF32".into());
+        if slot.is_some() && !aarch64 {
+            return Err("scoped ARM32 image requires ELF32".into());
         }
-        return crate::image64::load(machine, file, length, renode_elf_load, script_virtual_addresses);
+        return crate::image64::load(machine, file, length, renode_elf_load, script_virtual_addresses, slot);
     }
     if renode_elf_load {
         return Err("--renode-elf-load requires an RV64 ELF".into());
     }
-    if !cortex_m && !aarch32 && machine.first_rv32_hart().is_none() {
+    if !cortex_m && !aarch32 && (slot.is_some() || machine.first_rv32_hart().is_none()) {
         return Err("RV64 requires a little-endian RISC-V ELF64 executable".into());
     }
     if header[..7] != *b"\x7fELF\x01\x01\x01"
@@ -399,7 +402,11 @@ fn load_impl(
             .ok_or("ELF has no file-backed loadable data")?;
         let vectors =
             arm_vector_base(&mut file, &header, length, &arm_segments)?.unwrap_or(image_base);
-        machine.infer_cortex_m_vectors(vectors);
+        if let Some(slot) = slot {
+            machine.infer_scoped_cortex_m_vectors(slot, vectors);
+        } else {
+            machine.infer_cortex_m_vectors(vectors);
+        }
         return Ok(());
     }
     if !entry_is_executable {

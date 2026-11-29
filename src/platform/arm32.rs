@@ -40,7 +40,7 @@ pub(super) fn construct(
     entries: &[Entry], require_ram: bool, root: &std::path::Path, assets: Option<&std::path::Path>,
 ) -> Result<Machine, String> {
     let mut machine = Machine::without_default_ram();
-    let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry)).collect();
+    let cpus: Vec<_> = entries.iter().filter(|entry| is_cpu(entry) || entry.model == "CPU.RiscV64").collect();
     if cpus.len() > crate::machine::MAX_HARTS {
         return Err("too many ARMv7 CPUs".into());
     }
@@ -56,6 +56,25 @@ pub(super) fn construct(
     for (hart, entry) in cpus.iter().enumerate() {
         let cluster = cluster_path(entries, entry)?;
         let (properties, init) = split_init(entry);
+        if entry.model == "CPU.RiscV64" {
+            let fields = keys_in(entry, properties, &["cpuType"])?;
+            let isa = fields.first().and_then(|&(_, value)| crate::repl_syntax::quoted_string(value))
+                .ok_or_else(|| entry.error("missing quoted RV64 cpuType"))?;
+            if !init.is_empty() {
+                return Err(entry.error("unsupported mixed-platform RV64 CPU init command"));
+            }
+            let mut processor = crate::rv64::Rv64::new(crate::rv64::Isa::parse(&isa)?);
+            processor.hart_id = hart;
+            processor.set_reset_vector(0x1000);
+            let cpu = machine.hart_mut(hart);
+            cpu.name = Some(entry.name.clone());
+            cpu.monitor_cluster = cluster;
+            cpu.rv64 = Some(Box::new(processor));
+            affinities.push(hart as u32);
+            cpu_controllers.push(None);
+            machine.bus.guest_cpu_names.push(entry.name.clone());
+            continue;
+        }
         let fields = keys_in(
             entry,
             properties,
@@ -191,7 +210,7 @@ pub(super) fn construct(
         match entry.model.as_str() {
             "" if entry.name == "sysbus" => super::map_sysbus_ranges(entry, &mut machine.bus, root, assets)?,
 
-            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
+            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" | "CPU.RiscV64" => {}
             "CPU.Cluster" | "Mocks.EchoI2CDevice" | "Sensors.MAX30208" | "Network.EthernetPhysicalLayer" | "Miscellaneous.ZynqMP_PlatformManagementUnit" => {}
             "Miscellaneous.CortexR8SignalsUnit" => {
                 let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
@@ -284,6 +303,16 @@ pub(super) fn construct(
             "Network.CadenceGEM" => map_cadence_gem(entry, &cpu_controllers, &mut machine.bus)?,
             "I2C.Cadence_I2C" => map_cadence_i2c(entry, &cpu_controllers, &mut machine.bus)?,
             "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
+            "Timers.Cadence_WDT" => {
+                let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+                let fields = keys_in(entry, &properties, &["frequency"])?;
+                let frequency = fields.first().map(|&(_, value)| number(value)).transpose()?
+                    .ok_or_else(|| entry.error("watchdog requires a frequency"))?;
+                let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
+                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
+                machine.bus.map_cadence_watchdog(crate::arm32::cadence_wdt::Watchdog::new(base, routes, u64::from(frequency)))?;
+            }
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ZynqMP_RTC" => map_zynq_rtc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_SP804_Timer" => {
@@ -318,12 +347,19 @@ pub(super) fn construct(
                 let processor = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(0x02000000);
                 machine.bus.map_arm_sysctl(crate::arm32::sysctl::SysCtl::new(base, aperture, processor))?;
             }
+            "SD.SDHCI" => {
+                super::keys(entry, &[])?;
+                let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
+                let device = crate::constant_mmio::ConstantMmio::doubleword_at(base, aperture, 0x24, u32::MAX)?;
+                machine.bus.map_constant_mmio(device)?;
+            }
             "Cache.PL310" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
                 machine.bus.map_constant_mmio(crate::constant_mmio::ConstantMmio::doubleword(base, aperture, 0x410000c0)?)?;
             }
             "Timers.PL031" => map_pl031(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
+            "Timers.ARM_GlobalTimer" => map_global_timer(entry, &cpu_controllers, &affinities, &mut machine.bus)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "IRQControllers.ARM_GenericInterruptController" => {
                 let slots = cpu_controllers.iter().enumerate()
@@ -754,6 +790,34 @@ fn map_private_timer(
     )).map_err(|error| entry.error(&error))
 }
 
+fn map_global_timer(
+    entry: &Entry, controllers: &[Option<&str>], affinities: &[u32], bus: &mut crate::bus::Bus,
+) -> Result<(), String> {
+    use crate::arm32::global_timer::GlobalTimer;
+    let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+    let properties = keys_in(entry, &properties, &["frequency", "irqController"])?;
+    let field = |key| properties.iter().find(|(name, _)| *name == key).map(|&(_, value)| value);
+    let frequency = field("frequency").map(crate::parse_address64).transpose()?.filter(|&frequency| frequency > 0)
+        .ok_or_else(|| entry.error("global timer requires a frequency"))?;
+    let controller = field("irqController").ok_or_else(|| entry.error("global timer requires a GIC"))?;
+    let mut routes = Vec::new();
+    for wire in entry.body.iter().filter_map(|(_, line)| line.split_once("->")) {
+        let output = number(wire.0.trim())?;
+        let (gic, destination) = wire.1.trim().split_once('#').ok_or_else(|| entry.error("global timer IRQ requires a CPU affinity"))?;
+        let (affinity, irq) = destination.split_once('@').ok_or_else(|| entry.error("global timer IRQ requires a pin"))?;
+        let affinity = number(affinity)?;
+        let irq = number(irq)?;
+        let slot = controllers.iter().zip(affinities).position(|(&owner, &id)| owner == Some(gic) && id == affinity)
+            .ok_or_else(|| entry.error("unknown global timer CPU affinity"))?;
+        if gic != controller || output != affinity || !(16..32).contains(&irq) {
+            return Err(entry.error("invalid global timer interrupt connection"));
+        }
+        routes.push((slot, irq as usize));
+    }
+    let (base, _) = super::sysbus_range(entry, GlobalTimer::SIZE)?;
+    bus.map_arm_global_timer(GlobalTimer::new(base, controllers.len(), frequency, routes))
+}
+
 fn map_timer(
     machine: &mut Machine,
     entry: &Entry,
@@ -841,6 +905,7 @@ fn map_timer(
 
 fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<usize>) -> Result<(), String> {
     let mut version = Version::V3;
+    let (mut product, mut architecture, mut revision, mut implementer) = (0, 3, 0, 0x43b);
     let mut security_extensions = false;
     let mut shared = 960;
     let properties: Vec<_> = entry
@@ -856,15 +921,19 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
             "architectureVersion",
             "sharedPeripheralCount",
             "supportsTwoSecurityStates",
+            "CPUInterfaceProductIdentifier",
+            "CPUInterfaceRevision",
+            "CPUInterfaceImplementer",
         ],
     )? {
         match (key, value) {
             ("architectureVersion", value) => {
                 let name = value.strip_prefix("IRQControllers.").unwrap_or(value);
                 let name = name.strip_prefix("ARM_GenericInterruptControllerVersion.").unwrap_or(name);
-                version = match name.trim_start_matches('.') {
-                    "GICv1" | "GICv2" => Version::V2,
-                    "GICv3" => Version::V3,
+                (version, architecture) = match name.trim_start_matches('.') {
+                    "GICv1" => (Version::V2, 1),
+                    "GICv2" => (Version::V2, 2),
+                    "GICv3" => (Version::V3, 3),
                     _ => return Err(entry.error("unsupported ARM GIC architecture version")),
                 };
             }
@@ -873,6 +942,9 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
             }
             ("supportsTwoSecurityStates", "false") => {}
             ("supportsTwoSecurityStates", "true") => security_extensions = true,
+            ("CPUInterfaceProductIdentifier", value) => product = number(value)?,
+            ("CPUInterfaceRevision", value) => revision = number(value)?,
+            ("CPUInterfaceImplementer", value) => implementer = number(value)?,
             _ => return Err(entry.error("unsupported ARM GIC configuration")),
         }
     }
@@ -953,6 +1025,10 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
     }
     let local_affinities: Vec<_> = slots.iter().map(|&slot| affinities[slot]).collect();
     let mut gic = Gic::new(version, shared, &local_affinities).map_err(|error| entry.error(&error))?;
+    if product > 0xfff || revision > 15 || implementer > 0xfff {
+        return Err(entry.error("GIC CPU interface identification field exceeds width"));
+    }
+    gic.set_cpu_interface_id(product, architecture, revision, implementer);
     if security_extensions {
         gic.enable_security_extensions();
     }

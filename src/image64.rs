@@ -15,6 +15,7 @@ pub fn load(
     length: u64,
     renode_load: bool,
     script_virtual_addresses: Option<bool>,
+    slot: Option<usize>,
 ) -> Result<(), String> {
     let mut header = [0; 64];
     read_at(&mut file, 0, &mut header)?;
@@ -28,6 +29,9 @@ pub fn load(
         return Err("expected a little-endian RISC-V or AArch64 ELF64 executable".into());
     }
     let aarch64 = half(&header, 18) == 183;
+    if slot.is_some() && !aarch64 {
+        return Err("scoped AArch64 image requires an AArch64 ELF64".into());
+    }
     let flags = word(&header, 48);
     if aarch64 && (!machine.has_aarch64_cpu() || flags != 0 || renode_load) {
         return Err("AArch64 ELF64 requires an AArch64 platform and standard ELF loading".into());
@@ -69,7 +73,7 @@ pub fn load(
     }
 
     let minimum = if aarch64 { 4 } else { minimum_width(machine, compressed) as u64 };
-    let entry_location = machine.bus.ram_location64(entry, minimum as usize);
+    let entry_location = machine.bus.image_ram_location(entry, minimum as usize, slot);
     let mut linked_entry = None;
     let mut physical_entry = None;
     let mut ambiguous_entry = false;
@@ -126,7 +130,7 @@ pub fn load(
             let (backing, start) =
                 machine
                     .bus
-                    .ram_location64(range.start, size)
+                    .image_ram_location(range.start, size, slot)
                     .ok_or_else(|| {
                         format!(
                             "unmapped ELF64 segment at {:#018x} ({size} bytes)",
@@ -159,7 +163,7 @@ pub fn load(
         }
         if let Some(delta) = contains_entry(virtual_address) {
             let candidate = address + delta;
-            let Some(location) = machine.bus.ram_location64(candidate, minimum as usize) else {
+            let Some(location) = machine.bus.image_ram_location(candidate, minimum as usize, slot) else {
                 continue;
             };
             if entry_location == Some(location) {
@@ -189,10 +193,10 @@ pub fn load(
     let reloading = machine.monitor_firmware.is_some();
     let mut initialized: Vec<(usize, Range<usize>)> = Vec::new();
     for segment in segments {
-        let destination = machine
-            .bus
-            .memory64(segment.address, segment.size)
-            .expect("validated ELF64 memory mapping");
+        let destination = match slot {
+            Some(slot) => machine.bus.cpu_memory64(slot, segment.address, segment.size),
+            None => machine.bus.memory64(segment.address, segment.size),
+        }.expect("validated ELF64 memory mapping");
         let (data, bss) = destination.split_at_mut(segment.file_size);
         read_at(&mut file, segment.offset, data)?;
         let zero_start = segment.start + segment.file_size;
@@ -219,7 +223,9 @@ pub fn load(
     if let Some(isa) = default_isa {
         machine.primary.rv64 = Some(Box::new(Rv64::new(isa)));
     }
-    if aarch64 {
+    if let Some(slot) = slot {
+        machine.set_scoped_aarch64_elf_entry(slot, entry)?;
+    } else if aarch64 {
         machine.set_aarch64_entry(entry);
     } else {
         machine.set_rv64_entry(entry);

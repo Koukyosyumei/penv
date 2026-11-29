@@ -1175,7 +1175,8 @@ enum Action {
     CpuReset(String),
     CpuPc(String, u64),
     CpuSymbolPc(String, String),
-    CpuSymbolVectorTable(String, String),
+    CpuSymbolVectorTable(String, String, Option<String>),
+    Aarch64ResetVector(String, Option<String>, Option<u64>),
     CpuVectorTable(String, u32),
     CpuStatus(String, String),
     CpuSecurityState(String, bool),
@@ -1454,7 +1455,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SetEmulationPaused(_)
-                    | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                    | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..)
                     | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
@@ -1631,7 +1632,7 @@ fn run_commands<'a>(
                 }
                 let files = if let Some(context) = context {
                     machine.bus.scoped_cpu_index(context)?;
-                    machine.monitor_scoped_symbols.entry(context.clone()).or_default()
+                    machine.monitor_scoped_symbols.entry(context.rsplit('.').next().unwrap_or(context).into()).or_default()
                 } else {
                     &mut machine.monitor_symbol_files
                 };
@@ -1643,7 +1644,7 @@ fn run_commands<'a>(
             Action::ClearMonitorSymbols(context) => {
                 if let Some(context) = context {
                     machine.bus.scoped_cpu_index(context)?;
-                    machine.monitor_scoped_symbols.remove(context);
+                    machine.monitor_scoped_symbols.remove(context.rsplit('.').next().unwrap_or(context));
                 } else {
                     machine.monitor_symbol_files.clear();
                     machine.monitor_firmware_symbols = false;
@@ -2722,11 +2723,21 @@ fn run_commands<'a>(
                 writeln!(output.reply(), "0x{address:x}").map_err(|error| error.to_string())?;
                 Ok(None)
             })(),
-            Action::CpuSymbolVectorTable(cpu, symbol) => {
-                let address = u32::try_from(machine.monitor_symbol_address(symbol)?)
+            Action::Aarch64ResetVector(cpu, source, address) => {
+                let address = match source {
+                    Some(source) => Some(machine.monitor_named_pc(source)?),
+                    None => *address,
+                };
+                if let Some(value) = machine.monitor_aarch64_reset_vector(cpu, address)? {
+                    writeln!(output.reply(), "0x{value:x}").map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            }
+            Action::CpuSymbolVectorTable(cpu, symbol, context) => {
+                let address = u32::try_from(machine.monitor_lookup_symbol(symbol, None, context.as_deref())?)
                     .map_err(|_| "vector table address exceeds Cortex-M address width")?;
                 machine.set_named_vector_table(cpu, address)?;
-                if machine.elapsed_steps() == 0 {
+                if machine.elapsed_steps() == 0 && context.is_none() {
                     machine.validate_entry()?;
                 }
                 Ok(None)
@@ -3426,8 +3437,8 @@ fn live_load_elf(
 fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: bool, cpu: Option<&str>) -> Result<(), String> {
     let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     if let Some(cpu) = cpu {
-        let (slot, name) = machine.scoped_arm32_elf_cpu(cpu)?;
-        crate::image::load_scoped_arm32(machine, file, virtual_addresses, slot)
+        let (slot, name) = machine.scoped_elf_cpu(cpu)?;
+        crate::image::load_scoped(machine, file, virtual_addresses, slot)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         machine.monitor_scoped_symbols.entry(name).or_default().push(path);
         return Ok(());
@@ -7098,12 +7109,27 @@ fn execute(
         [target, "VectorTableOffset", expression] if expression.starts_with('`') && expression.ends_with('`') => {
             let expression = &expression[1..expression.len() - 1];
             let words = command_words(expression)?;
-            let ["sysbus", "GetSymbolAddress", symbol] = words.as_slice() else {
+            let ["sysbus", "GetSymbolAddress", symbol, context @ ..] = words.as_slice() else {
                 return Err("expected a vector table symbol expression".into());
             };
+            if context.len() > 1 {
+                return Err("too many vector table symbol lookup arguments".into());
+            }
+            let context = context.first().map(|token| symbol_context(resolve(token)?)).transpose()?;
             Some(Action::CpuSymbolVectorTable(
-                resolve(target)?.trim_start_matches("sysbus.").into(), unquote(resolve(symbol)?).into(),
+                resolve(target)?.trim_start_matches("sysbus.").into(), unquote(resolve(symbol)?).into(), context,
             ))
+        }
+        [target, "ResetVectorBaseAddress", expression] if expression.starts_with('`') && expression.ends_with('`') => {
+            let words = command_words(&expression[1..expression.len() - 1])?;
+            let [source, "PC"] = words.as_slice() else {
+                return Err("expected a CPU PC expression for ResetVectorBaseAddress".into());
+            };
+            Some(Action::Aarch64ResetVector(resolve(target)?.into(), Some(resolve(source)?.into()), None))
+        }
+        [target, "ResetVectorBaseAddress", value @ ..] if value.len() <= 1 => {
+            let address = value.first().map(|value| crate::parse_address64(resolve(value)?)).transpose()?;
+            Some(Action::Aarch64ResetVector(resolve(target)?.into(), None, address))
         }
         [target, "VectorTableOffset", value] if boot.started || !boot.runtime.is_empty() => {
             let target = resolve(target)?.trim_start_matches("sysbus.").to_owned();
@@ -7706,7 +7732,7 @@ fn execute(
                 && boot.binaries.is_empty()
                 && !matches!(
                     action,
-                    Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
+                    Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuSymbolVectorTable(..) | Action::Aarch64ResetVector(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
                         | Action::DisassembleBlock(..) | Action::BusEndianness | Action::BusWhatIsAt(..) | Action::ExecutePython(..) | Action::PythonHook(..)
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)

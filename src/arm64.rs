@@ -19,6 +19,7 @@ enum Wait {
 #[derive(Clone)]
 pub(crate) struct Cpu {
     pub pc: u64,
+    pub(crate) reset_vector: u64,
     pub(crate) executed_instructions: u64,
     pub(crate) max_block_size: u32,
     block_instructions: u32,
@@ -37,6 +38,7 @@ impl Default for Cpu {
     fn default() -> Self {
         Self {
             pc: 0,
+            reset_vector: 0,
             executed_instructions: 0,
             max_block_size: 256,
             block_instructions: 0,
@@ -91,6 +93,17 @@ impl Cpu {
         now: u128,
         value: Option<u64>,
     ) -> Result<Option<u64>, String> {
+        if register.eq_ignore_ascii_case("RVBAR")
+            || register.eq_ignore_ascii_case("RVBAR_EL1")
+            || register.eq_ignore_ascii_case("RVBAR_EL2")
+            || register.eq_ignore_ascii_case("RVBAR_EL3")
+        {
+            return if value.is_none() {
+                Ok(Some(self.reset_vector))
+            } else {
+                Err(format!("Writing the {register} register isn't supported"))
+            };
+        }
         if let Some(&(_, key)) = system::REGISTERS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(register))
@@ -456,7 +469,9 @@ impl Cpu {
                 let read = word & (1 << 21) != 0;
                 let input = (!read).then(|| self.read(rd, false));
                 let key = (word | (1 << 21)) & !31;
-                let reply = if let Some(reply) = self.system.access(key, input, &mut self.nzcv) {
+                let reply = if read && matches!(key, 0xd538_c020 | 0xd53c_c020 | 0xd53e_c020) {
+                    Some(self.reset_vector)
+                } else if let Some(reply) = self.system.access(key, input, &mut self.nzcv) {
                     if input.is_some() && reply.is_ok() && changes_translation(key) {
                         self.tlb.invalidate();
                     }

@@ -184,6 +184,7 @@ impl CpuInterface {
 #[derive(Clone)]
 pub(crate) struct Gic {
     version: Version,
+    cpu_interface_id: u32,
     distributor: u32,
     security_extensions: bool,
     shared: Vec<Interrupt>,
@@ -202,12 +203,17 @@ impl Gic {
         }
         Ok(Self {
             version,
+            cpu_interface_id: (if version == Version::V3 { 3 } else { 2 }) << 16 | 0x43b,
             distributor: 0,
             security_extensions: false,
             shared: vec![Interrupt::default(); shared_count],
             shared_candidates: BTreeSet::new(),
             cpus: affinities.iter().copied().map(CpuInterface::new).collect(),
         })
+    }
+
+    pub(crate) fn set_cpu_interface_id(&mut self, product: u32, architecture: u32, revision: u32, implementer: u32) {
+        self.cpu_interface_id = product << 20 | architecture << 16 | revision << 12 | implementer;
     }
 
     pub(crate) fn enable_security_extensions(&mut self) {
@@ -1031,6 +1037,7 @@ impl Gic {
             0x1c => u32::from(interface.binary_point[1]),
             0x20 => u32::from(self.acknowledge(cpu, Some(1))),
             0x28 => u32::from(self.highest_pending(cpu, Some(1))),
+            0xfc => self.cpu_interface_id,
             _ => 0,
         }
     }

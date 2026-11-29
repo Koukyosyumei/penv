@@ -850,6 +850,23 @@ impl Machine {
         Ok(self.named_hart(name)?.program_counter())
     }
 
+    pub(crate) fn monitor_aarch64_reset_vector(&mut self, name: &str, address: Option<u64>) -> Result<Option<u64>, String> {
+        let hart = self.named_hart(name)?;
+        let cpu = hart.arm64.as_mut().ok_or("ResetVectorBaseAddress requires an AArch64 CPU")?;
+        if let Some(address) = address {
+            if !address.is_multiple_of(4) {
+                return Err("AArch64 reset vector requires four-byte alignment".into());
+            }
+            cpu.reset_vector = address;
+            if !hart.pc_written {
+                cpu.pc = address;
+            }
+            Ok(None)
+        } else {
+            Ok(Some(cpu.reset_vector))
+        }
+    }
+
     pub(crate) fn monitor_arm_system_register(&mut self, cpu: &str, register: &str, value: Option<u64>) -> Result<Option<u64>, String> {
         let now = self.monitor_elapsed_ns();
         let hart = self.named_hart(cpu)?;
@@ -1422,7 +1439,8 @@ impl Machine {
     ) -> Result<u64, String> {
         if let Some(context) = context {
             self.bus.scoped_cpu_index(context)?;
-            if let Some(files) = self.monitor_scoped_symbols.get(context) {
+            let name = context.rsplit('.').next().unwrap_or(context);
+            if let Some(files) = self.monitor_scoped_symbols.get(name) {
                 match crate::cpu_python_hook::symbol_at_in_files(
                     files.iter().map(|file| file.as_path()), symbol, index,
                 ) {
@@ -1651,12 +1669,31 @@ impl Machine {
         self.halted = 0;
     }
 
-    pub(crate) fn scoped_arm32_elf_cpu(&mut self, cpu: &str) -> Result<(usize, String), String> {
+    pub(crate) fn scoped_elf_architecture(&mut self, slot: usize) -> (bool, bool, bool) {
+        let hart = self.hart_mut(slot);
+        (hart.thumb.is_some(), hart.arm32.is_some(), hart.arm64.is_some())
+    }
+
+    pub(crate) fn infer_scoped_cortex_m_vectors(&mut self, slot: usize, vectors: u32) {
+        self.hart_mut(slot).thumb.as_mut().expect("validated Cortex-M target")
+            .infer_vector_base(vectors);
+    }
+
+    pub(crate) fn scoped_elf_cpu(&mut self, cpu: &str) -> Result<(usize, String), String> {
         let hart = self.named_hart(cpu)?;
-        if hart.arm32.is_none() {
-            return Err(format!("scoped LoadELF currently requires an AArch32 target, got {cpu:?}"));
+        if hart.arm32.is_none() && hart.arm64.is_none() && hart.thumb.is_none() {
+            return Err(format!("scoped LoadELF currently requires an ARM target, got {cpu:?}"));
         }
         Ok((hart.slot, hart.name.clone().ok_or("scoped ELF target has no CPU name")?))
+    }
+
+    pub(crate) fn set_scoped_aarch64_elf_entry(&mut self, slot: usize, entry: u64) -> Result<(), String> {
+        let hart = self.hart_mut(slot);
+        hart.arm64.as_mut().ok_or("scoped ELF target is not AArch64")?.pc = entry;
+        hart.pc_written = true;
+        self.bus.take_reservation64(slot);
+        self.halted &= !(1 << slot);
+        Ok(())
     }
 
     pub(crate) fn set_scoped_arm32_elf_entry(&mut self, slot: usize, entry: u32) -> Result<(), String> {
@@ -3828,6 +3865,10 @@ impl Machine {
             }
             let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             self.apply_zynq_power_actions()?;
+            if std::mem::take(&mut self.bus.cadence_watchdog_reset_requested) {
+                crate::monitor_log::record(1, "Cadence_WDT: Watchdog timed out. Resetting...");
+                return Ok((Stop::Reset, retired));
+            }
             if std::mem::take(&mut self.bus.arm_sysctl_reset_requested) {
                 self.bus.reset_arm_sysctl();
                 crate::monitor_log::record(1, "ArmSysCtl: System reset triggered.");
@@ -4327,7 +4368,14 @@ impl Hart {
             return Err("CPU Reset requires a RISC-V CPU".into());
         }
         let reset_vector = self.reset_vector;
+        let arm64_reset_vector = self.arm64.as_ref().map(|cpu| cpu.reset_vector);
         *self = initial.clone();
+        if let Some(cpu) = &mut self.arm64
+            && let Some(vector) = arm64_reset_vector
+        {
+            cpu.reset_vector = vector;
+            cpu.pc = vector;
+        }
         self.pc_written = false;
         self.set_reset_vector(reset_vector);
         Ok(())

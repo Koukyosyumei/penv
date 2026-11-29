@@ -60,13 +60,19 @@ impl ConstantMmio {
     }
 
     pub fn doubleword(base: u32, size: u32, value: u32) -> Result<Self, String> {
-        if size < 4 || base % 4 != 0 {
+        Self::doubleword_at(base, size, 0, value)
+    }
+
+    pub(crate) fn doubleword_at(base: u32, size: u32, offset: u32, value: u32) -> Result<Self, String> {
+        if !base.is_multiple_of(4) || !offset.is_multiple_of(4)
+            || offset.checked_add(4).is_none_or(|end| end > size)
+        {
             return Err("expected an aligned doubleword peripheral range".into());
         }
         Ok(Self {
             base,
             size,
-            values: vec![(0, value)],
+            values: vec![(offset, value)],
             warn_unhandled: false,
             doubleword_only: true,
         })

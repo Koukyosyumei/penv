@@ -23,7 +23,7 @@ impl Cpu {
         if let Some(timer) = &self.timer {
             timer.save_snapshot(output)?;
         }
-        write_words(output, &[self.executed_instructions, u64::from(self.max_block_size)])?;
+        write_words(output, &[self.executed_instructions, u64::from(self.max_block_size), self.reset_vector])?;
         Ok(())
     }
 
@@ -60,6 +60,15 @@ impl Cpu {
             self.executed_instructions = 0;
             self.max_block_size = 256;
         }
+        self.reset_vector = if version >= 4 {
+            let [value] = read_words(input)?;
+            if !value.is_multiple_of(4) {
+                return Err(invalid("unaligned AArch64 reset vector"));
+            }
+            value
+        } else {
+            0
+        };
         self.block_instructions = 0;
         self.memory_fault = None;
         self.tlb.invalidate();

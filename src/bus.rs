@@ -548,9 +548,12 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    cadence_watchdogs: Vec<crate::arm32::cadence_wdt::Watchdog>,
+    pub(crate) cadence_watchdog_reset_requested: bool,
     arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
     arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
     pub(crate) arm_sysctl_reset_requested: bool,
+    arm_global_timers: Vec<crate::arm32::global_timer::GlobalTimer>,
     arm_sp804: Vec<crate::arm32::sp804::Sp804>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -3728,8 +3731,10 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.arm_global_timers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::global_timer::GlobalTimer::SIZE))
             || self.arm_sp804.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::sp804::Sp804::SIZE))
             || self.arm_ehci.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
@@ -4286,6 +4291,26 @@ impl Bus {
         })
     }
 
+    pub(crate) fn map_cadence_watchdog(&mut self, device: crate::arm32::cadence_wdt::Watchdog) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::cadence_wdt::Watchdog::SIZE)?;
+        self.cadence_watchdogs.push(device);
+        Ok(())
+    }
+
+    fn advance_cadence_watchdog(&mut self, index: usize, now: u128) {
+        let (interrupt, reset) = self.cadence_watchdogs[index].advance(now);
+        self.cadence_watchdog_reset_requested |= reset;
+        if interrupt {
+            for route in 0..self.cadence_watchdogs[index].routes.len() {
+                let (slot, pin) = self.cadence_watchdogs[index].routes[route];
+                if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                    gic.set_shared(pin, true);
+                    gic.set_shared(pin, false);
+                }
+            }
+        }
+    }
+
     pub(crate) fn map_cadence_spi(&mut self, device: crate::arm32::cadence_spi::CadenceSpi) -> Result<(), String> {
         self.check_peripheral_range(device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE)?;
         self.arm_cadence_spi.push(device);
@@ -4311,6 +4336,22 @@ impl Bus {
     pub(crate) fn reset_arm_sysctl(&mut self) {
         for device in &mut self.arm_sysctl {
             device.reset();
+        }
+    }
+
+    pub(crate) fn map_arm_global_timer(&mut self, device: crate::arm32::global_timer::GlobalTimer) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::global_timer::GlobalTimer::SIZE)?;
+        self.arm_global_timers.push(device);
+        Ok(())
+    }
+
+    fn refresh_arm_global_timer_irq(&mut self, index: usize) {
+        for route in 0..self.arm_global_timers[index].routes.len() {
+            let (slot, pin) = self.arm_global_timers[index].routes[route];
+            let level = self.arm_global_timers[index].irq(slot);
+            if let Some((gic, local)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_private(local, pin, level);
+            }
         }
     }
 
@@ -4560,6 +4601,8 @@ impl Bus {
         self.arm_private_timers.iter().any(crate::arm32::private_timer::PrivateTimer::active)
             || self.cadence_timers.iter().any(crate::arm32::cadence_ttc::CadenceTtc::active)
             || self.cadence_uarts.iter().any(|uart| uart.registers.tx_pending())
+            || self.cadence_watchdogs.iter().any(crate::arm32::cadence_wdt::Watchdog::active)
+            || self.arm_global_timers.iter().any(crate::arm32::global_timer::GlobalTimer::active)
             || self.arm_sp804.iter().any(crate::arm32::sp804::Sp804::active)
             || self.arm_pl031.iter().any(crate::arm32::pl031::Pl031::active)
             || self.zynq_rtcs.iter().any(crate::arm32::zynqmp_rtc::Rtc::active)
@@ -4570,6 +4613,19 @@ impl Bus {
     }
 
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
+        if self.arm_global_timers.iter().any(crate::arm32::global_timer::GlobalTimer::active) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.arm_global_timers.len() {
+                self.arm_global_timers[index].advance(now);
+                self.refresh_arm_global_timer_irq(index);
+            }
+        }
+        if self.cadence_watchdogs.iter().any(crate::arm32::cadence_wdt::Watchdog::active) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.cadence_watchdogs.len() {
+                self.advance_cadence_watchdog(index, now);
+            }
+        }
         if self.arm_sp804.iter().any(crate::arm32::sp804::Sp804::active) {
             let now = self.monitor_time_ns(self.uart_clock_step);
             for index in 0..self.arm_sp804.len() {
@@ -8254,7 +8310,7 @@ impl Bus {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
             && self.arm_ehci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
@@ -8846,6 +8902,12 @@ impl Bus {
     fn canonical_ram_address(&self, address: u32, width: usize) -> Option<u32> {
         let (region, offset) = self.ram_location64(u64::from(address), width)?;
         u32::try_from(self.regions[region].base + offset as u64).ok()
+    }
+
+    pub(crate) fn image_ram_location(
+        &self, address: u64, width: usize, slot: Option<usize>,
+    ) -> Option<(usize, usize)> {
+        self.ram_location(address, width, slot)
     }
 
     pub(crate) fn cpu_ram64(&self, hart: usize, address: u64, width: usize) -> Option<&[u8]> {
@@ -9493,6 +9555,13 @@ impl Bus {
                 return Ok(timer.read(offset));
             }
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.cadence_watchdogs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.advance_cadence_watchdog(index, self.monitor_time_ns(self.uart_clock_step));
+            return Ok(self.cadence_watchdogs[index].read(offset));
+        }
         if matches!(N, 1 | 2 | 4)
             && let Some((index, offset)) = self.arm_cadence_spi.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
@@ -9506,6 +9575,17 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_global_timers.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let slot = self.guest_access.map_or(0, |(slot, _)| slot);
+            self.arm_global_timers[index].advance(now);
+            let value = self.arm_global_timers[index].read(slot, offset);
+            self.refresh_arm_global_timer_irq(index);
+            return Ok(value);
         }
         if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_sp804.iter().enumerate()
@@ -10620,6 +10700,14 @@ impl Bus {
                 return Ok(());
             }
         }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.cadence_watchdogs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.advance_cadence_watchdog(index, self.monitor_time_ns(self.uart_clock_step));
+            self.cadence_watchdogs[index].write(offset, value);
+            return Ok(());
+        }
         if matches!(width, 1 | 2 | 4)
             && let Some((index, offset)) = self.arm_cadence_spi.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
@@ -10633,6 +10721,17 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_global_timers.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let slot = self.guest_access.map_or(0, |(slot, _)| slot);
+            self.arm_global_timers[index].advance(now);
+            self.arm_global_timers[index].write(slot, offset, value);
+            self.refresh_arm_global_timer_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
