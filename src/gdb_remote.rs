@@ -372,13 +372,14 @@ impl Client {
                 if self.breakpoints.contains(&machine.hart_mut(self.cpus[slot]).program_counter()) {
                     return Some(self.stop_reply(slot, harts));
                 }
+                let elapsed = machine.elapsed_steps();
                 let (result, hit) = self.run_cpu(machine, slot, batch);
                 if let Some(hit) = hit {
                     return Some(self.watch_reply(slot, hit));
                 }
                 match result {
                     Ok((crate::machine::Stop::Limit, count)) => {
-                        progressed |= count != 0;
+                        progressed |= count != 0 || machine.elapsed_steps() != elapsed;
                         if self.breakpoints.contains(&machine.hart_mut(self.cpus[slot]).program_counter()) {
                             return Some(self.stop_reply(slot, harts));
                         }
