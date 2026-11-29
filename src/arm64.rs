@@ -555,6 +555,12 @@ impl Cpu {
                 };
                 self.write(rd, address, true, false);
             }
+            word if word & 0x9ff8_0c00 == 0x0f00_0400 => {
+                let register = &mut self.vector[rd as usize];
+                if !vector_immediate(word, register) {
+                    return Err(self.unsupported(word));
+                }
+            }
             word if word & 0x3f00_0000 == 0x1c00_0000 && word >> 30 != 3 => {
                 let offset = sign_extend((word >> 5) & 0x7ffff, 19) << 2;
                 let address = self.pc.wrapping_add_signed(offset);
@@ -1199,6 +1205,60 @@ impl Cpu {
     }
 }
 
+fn vector_immediate(word: u32, register: &mut u128) -> bool {
+    let quad = word & (1 << 30) != 0;
+    let op = word & (1 << 29) != 0;
+    let mode = (word >> 12) & 15;
+    let imm = u64::from(((word >> 16) & 7) << 5 | (word >> 5) & 31);
+    let mut bits = match mode {
+        0..=7 => {
+            let lane = imm << ((mode >> 1) * 8);
+            lane | lane << 32
+        }
+        8..=11 => {
+            let lane = imm << (((mode >> 1) & 1) * 8);
+            lane * 0x0001_0001_0001_0001
+        }
+        12 | 13 => {
+            let shift = (mode - 11) * 8;
+            let lane = (imm << shift) | ((1 << shift) - 1);
+            lane | lane << 32
+        }
+        14 if !op => imm * 0x0101_0101_0101_0101,
+        14 => (0..8).fold(0, |bits, byte| {
+            bits | (((imm >> byte) & 1) * 0xff) << (byte * 8)
+        }),
+        15 if op && !quad => return false,
+        15 => {
+            let exponent = if op { 11 } else { 8 };
+            let fraction = if op { 52 } else { 23 };
+            let sign = (imm >> 7) << (exponent + fraction);
+            let second = (imm >> 6) & 1;
+            let repeat = ((1 << (exponent - 3)) - 1) * second;
+            let e = ((second ^ 1) << (exponent - 1)) | (repeat << 2) | ((imm >> 4) & 3);
+            let lane = sign | (e << fraction) | ((imm & 15) << (fraction - 4));
+            if op { lane } else { lane | lane << 32 }
+        }
+        _ => unreachable!(),
+    };
+    if mode < 14 && op {
+        bits = !bits;
+    }
+    let mut expanded = u128::from(bits);
+    if quad {
+        expanded |= expanded << 64;
+    }
+    if mode < 12 && mode & 1 != 0 {
+        if op {
+            expanded &= *register;
+        } else {
+            expanded |= *register;
+        }
+    }
+    *register = if quad { expanded } else { expanded & u128::from(u64::MAX) };
+    true
+}
+
 fn fp_access(instruction: u32) -> bool {
     let key = (instruction | (1 << 21)) & !31;
     matches!(key, 0xd53b_4400 | 0xd53b_4420)
@@ -1362,6 +1422,17 @@ fn write_memory_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_vector_immediates_and_clears_the_upper_half_of_d_registers() {
+        let mut register = u128::MAX;
+        assert!(vector_immediate(0x4f00_0400, &mut register));
+        assert_eq!(register, 0);
+        assert!(vector_immediate(0x0f00_e420, &mut register));
+        assert_eq!(register, 0x0101_0101_0101_0101);
+        assert!(vector_immediate(0x4f03_f600, &mut register));
+        assert_eq!(register, 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000);
+    }
 
     #[test]
     fn decodes_aarch64_logical_and_bitfield_masks() {
