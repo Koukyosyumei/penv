@@ -1816,8 +1816,11 @@ impl Machine {
     pub(crate) fn gdb_architecture(&self, slots: &[usize]) -> Option<crate::gdb_remote::Architecture> {
         use crate::gdb_remote::Architecture;
         let architecture = |hart: &Hart| {
-            if hart.name.is_none() || hart.arm64.is_some() || hart.csr.embedded_base {
+            if hart.name.is_none() || hart.csr.embedded_base {
                 return None;
+            }
+            if hart.arm64.is_some() {
+                return Some(Architecture::Arm64);
             }
             if let Some(thumb) = &hart.thumb {
                 return Some(if thumb.thumb2 && !thumb.cortex_m3 { Architecture::CortexMVfp } else { Architecture::CortexM });
@@ -1847,6 +1850,30 @@ impl Machine {
             return members.iter().map(|cpu| self.named_hart(cpu).map(|hart| hart.slot)).collect();
         }
         Ok((0..self.hart_count()).collect())
+    }
+
+    pub(crate) fn gdb_arm64_memory(&mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+        let hart = if slot == 0 { &self.primary } else { self.secondary.get(slot - 1).ok_or(())? };
+        let cpu = hart.arm64.as_ref().ok_or(())?;
+        let mut ranges = Vec::new();
+        let mut offset = 0;
+        while offset < count {
+            let virtual_address = address.checked_add(offset as u64).ok_or(())?;
+            let size = (count - offset).min(4096 - (virtual_address & 0xfff) as usize);
+            let physical = cpu.debug_address(&self.bus, slot, virtual_address, write.is_some()).ok_or(())?;
+            self.bus.cpu_ram64(slot, physical, size).ok_or(())?;
+            ranges.push((physical, offset, size));
+            offset += size;
+        }
+        let mut result = Vec::with_capacity(if write.is_some() { 0 } else { count });
+        for (physical, offset, size) in ranges {
+            if let Some(bytes) = write {
+                self.bus.cpu_memory64(slot, physical, size).ok_or(())?.copy_from_slice(&bytes[offset..offset + size]);
+            } else {
+                result.extend_from_slice(self.bus.cpu_ram64(slot, physical, size).ok_or(())?);
+            }
+        }
+        Ok(result)
     }
 
     pub(crate) fn gdb_cpu_name(&self, slot: usize) -> Option<&str> {

@@ -101,6 +101,39 @@ impl Cpu {
             .collect()
     }
 
+    pub(crate) fn debug_register(&mut self, index: u32, value: Option<u128>) -> Result<u128, ()> {
+        match index {
+            0..=32 => self.monitor_register(&index.to_string(), value.map(|value| value as u64))
+                .map(|value| u128::from(value.unwrap_or(0))).map_err(|_| ()),
+            33 => {
+                if let Some(value) = value {
+                    self.system.set_debug_pstate(value as u32);
+                    self.nzcv = ((value >> 28) & 15) as u8;
+                    self.tlb.invalidate();
+                }
+                Ok(u128::from(self.system.debug_pstate() | u32::from(self.nzcv) << 28))
+            }
+            34..=65 => {
+                let register = &mut self.vector[(index - 34) as usize];
+                if let Some(value) = value {
+                    *register = value;
+                }
+                Ok(*register)
+            }
+            66 | 67 => {
+                let key = if index == 66 { 0xd53b_4420 } else { 0xd53b_4400 };
+                self.system.access(key, value.map(|value| value as u64), &mut self.nzcv)
+                    .ok_or(())?.map(|value| u128::from(value.unwrap_or(0))).map_err(|_| ())
+            }
+            _ => Err(()),
+        }
+    }
+
+    pub(crate) fn debug_address(&self, bus: &Bus, slot: usize, address: u64, write: bool) -> Option<u64> {
+        let access = if write { mmu::Access::Write } else { mmu::Access::Read };
+        self.translate_address(bus, slot, address, access).ok()
+    }
+
     pub(crate) fn monitor_register(
         &mut self,
         name: &str,

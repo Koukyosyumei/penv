@@ -2159,7 +2159,7 @@ fn run_commands<'a>(
                 let cpus = machine.gdb_cpu_slots(target.as_deref())?;
                 let Some(architecture) = machine.gdb_architecture(&cpus)
                     .filter(|_| session.named_machines.detached.is_empty()) else {
-                    return Err("unsupported GDB target: requires homogeneous RISC-V or AArch32 CPUs".into());
+                    return Err("unsupported GDB target: requires homogeneous RISC-V or Arm CPUs".into());
                 };
                 if let Some(server) = &mut session.gdb_server {
                     server.add_cpus(*port, architecture, cpus)?;

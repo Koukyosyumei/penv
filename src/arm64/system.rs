@@ -246,6 +246,19 @@ impl System {
         self.pstate = self.pstate & !15 | (highest << 2) | 1;
     }
 
+    pub(super) fn debug_pstate(&self) -> u32 {
+        self.pstate
+    }
+
+    pub(super) fn set_debug_pstate(&mut self, value: u32) {
+        let mode = value & 15;
+        if matches!(mode, 0 | 4 | 5) || self.el2 && matches!(mode, 8 | 9)
+            || self.el3 && matches!(mode, 12 | 13)
+        {
+            self.pstate = value & 0x003f_ffff;
+        }
+    }
+
     fn level(&self) -> usize {
         ((self.pstate >> 2) & 3) as usize
     }
