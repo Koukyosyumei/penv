@@ -27,6 +27,29 @@ pub(super) fn integer(word: u32, left: u128, right: u128, prior: u128) -> Option
             if word & 0xbf80_fc00 == 0x0f00_8400 {
                 return narrow_shift(word, left, prior);
             }
+            if word & 0x9f80_fc00 == 0x0f00_0400 {
+                let immediate = (word >> 16) & 127;
+                if immediate < 8 {
+                    return None;
+                }
+                let element = 1 << (31 - immediate.leading_zeros());
+                if element == 64 && !quad {
+                    return None;
+                }
+                let shift = 2 * element - immediate;
+                let lane_mask = (1u128 << element) - 1;
+                return Some((0..width / element).fold(0, |result, lane| {
+                    let offset = lane * element;
+                    let input = (left >> offset) & lane_mask;
+                    let value = if word & (1 << 29) != 0 {
+                        input >> shift
+                    } else {
+                        let signed = ((input << (128 - element)) as i128) >> (128 - element);
+                        (signed >> shift) as u128 & lane_mask
+                    };
+                    result | value << offset
+                }));
+            }
             return lanes(word, left, right);
         }
     };

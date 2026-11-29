@@ -23,6 +23,39 @@ impl Cpu {
         let lhs = self.vector[source];
         let rhs = self.vector[second];
 
+        match word & 0x7fbf_0000 {
+            0x1e02_0000 | 0x1e03_0000 | 0x1e18_0000 | 0x1e19_0000 => {
+                let wide = word >> 31 != 0;
+                let fraction = 64 - ((word >> 10) & 63);
+                if !wide && fraction > 32 {
+                    return false;
+                }
+                let scale = 2f64.powi(fraction as i32);
+                let signed = word & (1 << 16) == 0;
+                if word & (1 << 19) == 0 {
+                    let raw = self.read(source as u32, false);
+                    let value = match (wide, signed) {
+                        (true, true) => raw as i64 as f64,
+                        (true, false) => raw as f64,
+                        (false, true) => raw as i32 as f64,
+                        (false, false) => raw as u32 as f64,
+                    };
+                    self.vector[target] = bits(value / scale);
+                } else {
+                    let value = read(lhs) * scale;
+                    let raw = match (wide, signed) {
+                        (true, true) => value as i64 as u64,
+                        (true, false) => value as u64,
+                        (false, true) => u64::from(value as i32 as u32),
+                        (false, false) => u64::from(value as u32),
+                    };
+                    self.write(target as u32, raw, wide, false);
+                }
+                return true;
+            }
+            _ => {}
+        }
+
         match word & 0xffff_fc00 {
             0x1e26_0000 | 0x9e66_0000 => {
                 self.write(target as u32, lhs as u64, double, false);

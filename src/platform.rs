@@ -244,15 +244,14 @@ fn inline_body(declaration: &str, lineno: usize) -> Result<(&str, Properties), &
             Ok((declaration, Vec::new()))
         };
     };
-    // A brace immediately after @ begins a registration expression.
-    if declaration[..begin].trim_end().ends_with('@') {
-        return Ok((declaration, Vec::new()));
-    }
-    if ends_with_typed_registration(&declaration[..begin]) {
-        match braces.next() {
-            Some((_, '}')) => {}
-            None => return Ok((declaration, Vec::new())),
-            _ => return Err("invalid typed registration braces"),
+    if declaration[..begin].trim_end().ends_with('@') || ends_with_typed_registration(&declaration[..begin]) {
+        // Registration blocks can contain typed objects with their own braces.
+        let mut depth = 1;
+        for (_, brace) in braces.by_ref() {
+            depth += if brace == '{' { 1 } else { -1 };
+            if depth == 0 {
+                break;
+            }
         }
         match braces.next() {
             Some((next, '{')) => begin = next,

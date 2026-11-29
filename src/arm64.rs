@@ -76,6 +76,10 @@ impl Cpu {
         self.system.set_identity(model, affinity);
     }
 
+    pub(crate) fn set_random_support(&mut self, seed: Option<u64>) {
+        self.system.random_state = seed;
+    }
+
     pub(crate) fn set_available_levels(&mut self, el2: bool, el3: bool) {
         self.system.set_available(el2, el3);
     }

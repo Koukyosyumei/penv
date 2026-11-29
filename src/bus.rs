@@ -8592,6 +8592,10 @@ impl Bus {
         self.trivial_uart_register(target, 0).is_some()
     }
 
+    pub(crate) fn has_monitor_uart(&self, target: &str) -> bool {
+        self.tester_port(target).is_ok()
+    }
+
     fn tester_port(&self, target: &str) -> Result<TesterPort, String> {
         let name = target.strip_prefix("sysbus.").unwrap_or(target);
         if let Ok(index) = self.virtual_console_index(name) {

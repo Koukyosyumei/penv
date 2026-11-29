@@ -90,6 +90,7 @@ pub struct Session {
     cpu_prefixes: Vec<String>,
     host_terminals: HashMap<String, crate::host_pty::HostPty>,
     python: Option<crate::cpu_python_hook::SharedHook>,
+    named_led_testers: HashMap<String, (Option<String>, String, u64)>,
     led_testers: Vec<(Option<String>, String, u64)>,
     uart_testers: Vec<(Option<String>, usize)>,
     rv64_switches: HashMap<String, crate::rv64_ethernet::LocalSwitch>,
@@ -1178,6 +1179,7 @@ enum Action {
     Aarch64SystemRegisters(String),
     Aarch64TimerCountLogging(String, bool),
     Aarch64AvailableLevels(String, bool, bool),
+    Aarch64RandomSupport(String, bool),
     ArmExceptionState(String, bool, Option<String>),
     ExecutionMode(String, Option<bool>),
     AddCpuHook(String, Option<u32>, CpuHook),
@@ -1240,6 +1242,8 @@ enum Action {
     WriteRcc(u32, u32),
     DefaultLedTimeout(u64),
     CreateLedTester(String, Option<u64>),
+    CreateNamedLedTester(String, String, u64),
+    AssertNamedLedState(String, bool, Option<u64>, bool),
     AssertLedState(Option<usize>, bool, Option<u64>, u64, bool),
     AssertLedTiming(Option<usize>, u64, LedTiming, f64, bool),
     WaitForLed(String, bool, u64, u64, bool),
@@ -1468,7 +1472,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SetEmulationPaused(_)
-                    | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..)
+                    | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..) | Action::Aarch64RandomSupport(..)
                     | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
@@ -1476,7 +1480,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::PythonAssignment(..) | Action::ExecutePython(..)
                     | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                     | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..) | Action::PythonAddressHook(..) | Action::WaitForTesterLines(..)
-                    | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
+                    | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::CreateNamedLedTester(..) | Action::AssertNamedLedState(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                     | Action::MonitorAssignment(..) | Action::MonitorEcho(..) | Action::MonitorAlias(..) | Action::MonitorMacro(..) | Action::SetMachineCleared(_) | Action::InvokeMonitorMacro(..) | Action::InvokeMonitorScript(..) | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::AutoSnapshot(_) | Action::AutoSnapshotCount(_) | Action::SaveMemory(..) | Action::ClearMemory | Action::LoadMemory(_)
             )
         })
@@ -2711,6 +2715,8 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
+            Action::Aarch64RandomSupport(cpu, enabled) =>
+                machine.monitor_aarch64_random_support(cpu, *enabled, session.seed).map(|()| None),
             Action::Aarch64AvailableLevels(cpu, el2, el3) =>
                 machine.monitor_aarch64_available_levels(cpu, *el2, *el3).map(|()| None),
             Action::ArmExceptionState(cpu, security, level) => {
@@ -3169,6 +3175,15 @@ fn run_commands<'a>(
                 session.led_timeout = *timeout;
                 Ok(None)
             }
+            Action::CreateNamedLedTester(name, target, timeout) => {
+                machine.bus.gpio_led_index(target)?;
+                if session.named_led_testers.contains_key(name) {
+                    return Err(format!("External {name:?} already exists"));
+                }
+                let owner = session.selected_machine().map(str::to_owned);
+                session.named_led_testers.insert(name.clone(), (owner, target.clone(), *timeout));
+                Ok(None)
+            }
             Action::CreateLedTester(target, timeout) => {
                 machine.bus.gpio_led_index(target)?;
                 let name = session.selected_machine().map(str::to_owned);
@@ -3194,8 +3209,14 @@ fn run_commands<'a>(
                 retired += count;
                 Ok(None)
             }
-            Action::AssertLedState(..) | Action::WaitForLed(..) => {
+            Action::AssertLedState(..) | Action::AssertNamedLedState(..) | Action::WaitForLed(..) => {
                 let (target, state, timeout, hold, pause) = match &command.action {
+                    Action::AssertNamedLedState(name, state, timeout, pause) => {
+                        let (_, target, default) = session.named_led_testers.get(name)
+                            .filter(|(owner, ..)| owner.as_deref() == session.selected_machine())
+                            .ok_or_else(|| format!("unknown LED tester {name:?}"))?;
+                        (target.as_str(), *state, timeout.unwrap_or(*default), 0, *pause)
+                    }
                     Action::WaitForLed(target, state, timeout, hold, pause) =>
                         (target.as_str(), *state, *timeout, *hold, *pause),
                     Action::AssertLedState(id, state, timeout, hold, pause) => {
@@ -7153,6 +7174,15 @@ fn execute(
         ["SetDefaultLedTimeout", timeout] => {
             Some(Action::DefaultLedTimeout(duration_steps(resolve(timeout)?)?))
         }
+        ["emulation", "CreateLEDTester", name, target, timeout @ ..] if timeout.len() <= 1 => {
+            let timeout = timeout.first().map(|value| duration_steps(resolve(value)?)).transpose()?.unwrap_or(0);
+            Some(Action::CreateNamedLedTester(unquote(resolve(name)?).into(), resolve(target)?.into(), timeout))
+        }
+        [name, "AssertState", state, options @ ..] if options.len() <= 2 => {
+            let timeout = options.first().map(|value| duration_steps(resolve(value)?)).transpose()?;
+            let pause = options.get(1).map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(false);
+            Some(Action::AssertNamedLedState(resolve(name)?.into(), parse_tester_bool(resolve(state)?)?, timeout, pause))
+        }
         ["CreateLedTester", target, options @ ..] => {
             let timeout = match options {
                 [] => None,
@@ -7282,10 +7312,15 @@ fn execute(
             let mut index = None;
             for option in options {
                 let option = resolve(option)?;
-                if option.starts_with("context=") && context.is_none() {
-                    context = Some(symbol_context(option)?);
-                } else if index.is_none() {
-                    index = Some(option.parse().map_err(|_| "invalid symbol index")?);
+                if !option.starts_with("context=") && index.is_none() && let Ok(value) = option.parse() {
+                    index = Some(value);
+                } else if context.is_none() {
+                    let name = option.strip_prefix("context=").unwrap_or(option);
+                    let name = unquote(name).trim_start_matches("sysbus.");
+                    if name.is_empty() {
+                        return Err("expected a CPU name for symbol context".into());
+                    }
+                    context = Some(name.to_owned());
                 } else {
                     return Err("duplicate symbol lookup option".into());
                 }
@@ -7625,6 +7660,9 @@ fn execute(
         )),
         [target, "GetAllSystemRegisterValues"] =>
             Some(Action::Aarch64SystemRegisters(resolve(target)?.trim_start_matches("sysbus.").into())),
+        [target, "RNDRSupported", enabled] => Some(Action::Aarch64RandomSupport(
+            resolve(target)?.into(), parse_tester_bool(resolve(enabled)?)?,
+        )),
         [target, "SetAvailableExceptionLevels", el2, el3] => Some(Action::Aarch64AvailableLevels(
             resolve(target)?.trim_start_matches("sysbus.").into(),
             parse_tester_bool(resolve(el2)?)?, parse_tester_bool(resolve(el3)?)?,
@@ -7962,7 +8000,7 @@ fn execute(
                 && boot.binaries.is_empty()
                 && !matches!(
                     action,
-                    Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuSymbolVectorTable(..) | Action::Aarch64ResetVector(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
+                    Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuSymbolVectorTable(..) | Action::Aarch64ResetVector(..) | Action::Aarch64RandomSupport(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
                         | Action::DisassembleBlock(..) | Action::BusEndianness | Action::BusWhatIsAt(..) | Action::ExecutePython(..) | Action::PythonHook(..)
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
@@ -7988,7 +8026,7 @@ fn execute(
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
                         | Action::UartFileBackend(..) | Action::CreateUartTester(..)
-                        | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
+                        | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::CreateNamedLedTester(..) | Action::AssertNamedLedState(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)
                         | Action::ClearUartTesterReport(_)
                         | Action::UartIdle(..)

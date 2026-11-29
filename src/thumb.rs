@@ -2546,6 +2546,19 @@ impl Thumb {
                     *pc = next;
                     return Ok(true);
                 }
+                if (self.cortex_m33 || self.armv81m) && inst & 0xfff0 == 0xe840 && low & 0xf03f == 0xf000 {
+                    let target = ((low >> 8) & 15) as usize;
+                    let source = (inst & 15) as usize;
+                    let variant = (low >> 6) & 3;
+                    if matches!(target, 13 | 15) || source == 15 || variant & 2 != 0 && !self.secure_state() {
+                        return Err(unsupported().into());
+                    }
+                    r[target] = bus.nvic.as_ref().map_or(0, |nvic| {
+                        nvic.test_target(r[source], !self.unprivileged(), self.secure_state(), variant)
+                    });
+                    *pc = next;
+                    return Ok(true);
+                }
                 if matches!(inst, 0xe92d | 0xe8bd)
                     && low.count_ones() >= 2
                     && low & (1 << 13) == 0

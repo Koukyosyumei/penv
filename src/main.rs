@@ -1867,8 +1867,7 @@ fn run() -> Result<ExitCode, String> {
                 .litex_video
                 .as_ref()
                 .is_some_and(|video| video.name == name);
-            let uart = machine.bus.rv64_devices.has_uart(name);
-            if !video && !uart && !machine.bus.has_nrf_uart(name) {
+            if !video && !machine.bus.has_monitor_uart(name) {
                 return Err(format!("unknown analyzer peripheral {analyzer:?}"));
             }
         }

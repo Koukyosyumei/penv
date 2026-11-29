@@ -587,7 +587,7 @@ impl Thumb {
                 r[rt] = value as u32;
                 r[rd] = (value >> 32) as u32;
             }
-            0xf8df | 0xf85f if rt < 15 => {
+            0xf8df | 0xf85f => {
                 let base = *next & !3;
                 let offset = low & 0xfff;
                 let address = if high == 0xf8df {
@@ -595,7 +595,12 @@ impl Thumb {
                 } else {
                     base.wrapping_sub(offset)
                 };
-                r[rt] = self.data_read::<4>(bus, address)?;
+                let value = self.data_read::<4>(bus, address)?;
+                if rt == 15 {
+                    *next = self.branch(value, r, bus)?;
+                } else {
+                    r[rt] = value;
+                }
             }
             0xfb90..=0xfb9e | 0xfbb0..=0xfbbe
                 if rn != 13

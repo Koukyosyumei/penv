@@ -32,6 +32,24 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("ACTLR_EL3", 0xd53e_1020),
     ("AMAIR_EL2", 0xd53c_a300),
     ("RMR_EL3", 0xd53e_c040),
+    ("CPUPSELR_EL3", 0xd53e_f800),
+    ("CPUPCR_EL3", 0xd53e_f820),
+    ("CPUPOR_EL3", 0xd53e_f840),
+    ("CPUPMR_EL3", 0xd53e_f860),
+    ("ERXPFGCDNR_EL1", 0xd538_f240),
+    ("ERXPFGCTLR_EL1", 0xd538_f220),
+    ("ERXPFGFR_EL1", 0xd538_f200),
+    ("ATCR_EL1", 0xd538_f700),
+    ("ATCR_EL12", 0xd53d_f700),
+    ("ATCR_EL2", 0xd53c_f700),
+    ("ATCR_EL3", 0xd53e_f700),
+    ("AVTCR_EL2", 0xd53c_f720),
+    ("CLUSTERTHREADSIDOVR_EL1", 0xd538_f4e0),
+    ("CPUACTLR3_EL1", 0xd538_f140),
+    ("CPUACTLR5_EL1", 0xd538_f900),
+    ("CPUACTLR6_EL1", 0xd538_f920),
+    ("CPUECTLR2_EL1", 0xd538_f1a0),
+    ("CPUPPMCR_EL3", 0xd53e_f200),
     ("ID_AA64ISAR0_EL1", 0xd538_0600),
     ("ID_AA64ISAR1_EL1", 0xd538_0620),
     ("ID_AA64ISAR2_EL1", 0xd538_0640),
@@ -138,6 +156,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
 
 #[derive(Clone)]
 pub(super) struct System {
+    pub(super) random_state: Option<u64>,
     midr: u64,
     mpidr: u64,
     virtual_ids: [u64; 2],
@@ -166,12 +185,14 @@ pub(super) struct System {
     thread_id: [u64; 3],
     cache_selector: u64,
     implementation_control: [u64; 8],
+    a75_registers: [u64; 18],
     auxiliary_registers: [u64; 16],
 }
 
 impl Default for System {
     fn default() -> Self {
         Self {
+            random_state: None,
             midr: 0x410f_d034,
             mpidr: 0x8000_0000,
             virtual_ids: [0x410f_d034, 0x8000_0000],
@@ -200,6 +221,7 @@ impl Default for System {
             thread_id: [0; 3],
             cache_selector: 0,
             implementation_control: [0; 8],
+            a75_registers: [0; 18],
             auxiliary_registers: [0; 16],
         }
     }
@@ -256,7 +278,7 @@ impl System {
         for registers in self.debug_breakpoints.iter().chain(&self.debug_watchpoints) {
             write_words(output, registers)?;
         }
-        Ok(())
+        write_words(output, &self.a75_registers)
     }
 
     pub(super) fn load_snapshot(&mut self, input: &mut impl std::io::Read, version: u8) -> std::io::Result<()> {
@@ -319,6 +341,7 @@ impl System {
         for registers in self.debug_breakpoints.iter_mut().chain(&mut self.debug_watchpoints) {
             *registers = if version >= 8 { read_words(input)? } else { [0; 2] };
         }
+        self.a75_registers = if version >= 9 { read_words(input)? } else { [0; 18] };
         Ok(())
     }
 
@@ -624,7 +647,23 @@ impl System {
             0xd53e_1020 => (&mut self.kernel_registers[3], u64::MAX),
             0xd53c_a300 => (&mut self.kernel_registers[4], u64::MAX),
             0xd53e_c040 => (&mut self.kernel_registers[5], 3),
-            0xd538_0600 => return Some(read_only(0x0001_0000, value)),
+            0xd538_0600 => {
+                let rndr = u64::from(self.random_state.is_some()) << 60;
+                return Some(read_only(rndr | 0x0001_0000, value));
+            }
+            0xd53b_2400 | 0xd53b_2420 => {
+                let state = self.random_state.as_mut()?;
+                if value.is_some() {
+                    return Some(Err("read-only random register"));
+                }
+                // SplitMix64 produces a reproducible stream for each virtual CPU.
+                *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut bits = *state;
+                bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                *flags = 0;
+                return Some(Ok(Some(bits ^ (bits >> 31))));
+            }
             0xd538_0620 => return Some(read_only(0, value)),
             0xd538_0640 => return Some(read_only(0, value)),
             0xd538_0580 => return Some(read_only(0, value)),
@@ -664,6 +703,24 @@ impl System {
             0xd538_f180 if cortex_a75_family || self.part_number() == 0xd05 => {
                 (&mut self.implementation_control[2], u64::MAX)
             }
+            0xd53e_f800 if cortex_a75_family => (&mut self.a75_registers[0], u64::MAX),
+            0xd53e_f820 if cortex_a75_family => (&mut self.a75_registers[1], u64::MAX),
+            0xd53e_f840 if cortex_a75_family => (&mut self.a75_registers[2], u64::MAX),
+            0xd53e_f860 if cortex_a75_family => (&mut self.a75_registers[3], u64::MAX),
+            0xd538_f240 if cortex_a75_family => (&mut self.a75_registers[4], u64::MAX),
+            0xd538_f220 if cortex_a75_family => (&mut self.a75_registers[5], u64::MAX),
+            0xd538_f200 if cortex_a75_family => (&mut self.a75_registers[6], u64::MAX),
+            0xd538_f700 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[7], u64::MAX),
+            0xd53d_f700 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[8], u64::MAX),
+            0xd53c_f700 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[9], u64::MAX),
+            0xd53e_f700 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[10], u64::MAX),
+            0xd53c_f720 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[11], u64::MAX),
+            0xd538_f4e0 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[12], u64::MAX),
+            0xd538_f140 if matches!(self.part_number(), 0xd0b | 0xd41) => (&mut self.a75_registers[13], u64::MAX),
+            0xd538_f900 if self.part_number() == 0xd41 => (&mut self.a75_registers[14], u64::MAX),
+            0xd538_f920 if self.part_number() == 0xd41 => (&mut self.a75_registers[15], u64::MAX),
+            0xd538_f1a0 if self.part_number() == 0xd41 => (&mut self.a75_registers[16], u64::MAX),
+            0xd53e_f200 if self.part_number() == 0xd41 => (&mut self.a75_registers[17], u64::MAX),
             0xd538_f2e0 if cortex_a75_family => (&mut self.implementation_control[4], u64::MAX),
             0xd539_f300 if cortex_a53 => (&mut self.implementation_control[0], u64::MAX),
             0xd539_f200 if cortex_a53 => (&mut self.implementation_control[1], u64::MAX),

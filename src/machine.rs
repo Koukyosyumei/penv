@@ -271,6 +271,7 @@ pub struct Hart {
     reset_held: bool,
     reset_release: Option<SyncAction<()>>,
     reset_pc_written: bool,
+    scoped_reset_vector: Option<u32>,
     pub pc: u32,
     reset_vector: u32,
     pc_written: bool,
@@ -476,6 +477,7 @@ impl Machine {
                 reset_held: false,
                 reset_release: None,
                 reset_pc_written: false,
+                scoped_reset_vector: None,
                 pc: RAM_BASE,
                 reset_vector: RAM_BASE,
                 pc_written: false,
@@ -973,6 +975,13 @@ impl Machine {
     pub(crate) fn monitor_aarch64_system_registers(&mut self, cpu: &str) -> Result<Vec<(&'static str, u64)>, String> {
         let cpu = self.named_hart(cpu)?.arm64.as_mut().ok_or("AArch64 system register inventory requires ARMv8-A")?;
         Ok(cpu.monitor_system_registers())
+    }
+
+    pub(crate) fn monitor_aarch64_random_support(&mut self, name: &str, enabled: bool, seed: u32) -> Result<(), String> {
+        let slot = self.bus.scoped_cpu_index(name).unwrap_or(0);
+        let cpu = self.named_hart(name)?.arm64.as_mut().ok_or("RNDRSupported requires ARMv8-A")?;
+        cpu.set_random_support(enabled.then_some(u64::from(seed) << 32 | slot as u64));
+        Ok(())
     }
 
     pub(crate) fn monitor_aarch64_available_levels(&mut self, cpu: &str, el2: bool, el3: bool) -> Result<(), String> {
@@ -1621,6 +1630,7 @@ impl Machine {
             None => entry,
         };
         hart.pc_written = true;
+        hart.scoped_reset_vector = None;
         hart.reset_pc_written |= hart.reset_held;
         Ok(())
     }
@@ -1741,6 +1751,7 @@ impl Machine {
         let thumb = hart.thumb.as_mut().ok_or("expected a Cortex-M CPU")?;
         hart.pc = thumb.patch_monitor_pc(entry, name, output)?;
         hart.pc_written = true;
+        hart.scoped_reset_vector = None;
         hart.reset_pc_written |= hart.reset_held;
         Ok(())
     }
@@ -2273,13 +2284,16 @@ impl Machine {
     }
 
     pub(crate) fn initialize_scoped_cortex_reset(&mut self, name: &str) -> Result<(), String> {
+        let before_execution = self.elapsed_steps() == 0;
         let slot = self.cortex_m_monitor_cpu(name)?.slot;
         let hart = if slot == 0 { &mut self.primary } else { &mut self.secondary[slot - 1] };
-        if !hart.pc_written {
+        let vectors = hart.thumb.as_ref().unwrap().vector_base();
+        if !hart.pc_written || (before_execution && hart.scoped_reset_vector.is_some_and(|base| base != vectors)) {
             let halted = hart.monitor_halted;
             hart.reset_cortex_m(&mut self.bus)?;
             hart.monitor_halted = halted;
             hart.pc_written = true;
+            hart.scoped_reset_vector = Some(vectors);
         }
         Ok(())
     }

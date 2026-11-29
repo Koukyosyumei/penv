@@ -24,7 +24,9 @@ impl Cpu {
             timer.save_snapshot(output)?;
         }
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size), self.reset_vector])?;
-        self.pmu.save(output)
+        self.pmu.save(output)?;
+        let state = self.system.random_state;
+        write_words(output, &[u64::from(state.is_some()), state.unwrap_or(0)])
     }
 
     pub(crate) fn load_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
@@ -73,6 +75,10 @@ impl Cpu {
             self.pmu.load(input)?;
         } else {
             self.pmu = super::pmu::Pmu::default();
+        }
+        if version >= 9 {
+            let [enabled, seed] = read_words(input)?;
+            self.system.random_state = read_bool(enabled)?.then_some(seed);
         }
         self.block_instructions = 0;
         self.memory_fault = None;

@@ -149,6 +149,13 @@ struct Mpu {
 }
 
 impl Mpu {
+    fn v8_regions_at(&self, address: u32) -> impl Iterator<Item = (usize, &[u32; 2])> {
+        self.regions[..usize::from(self.count)].iter().enumerate().filter(move |(_, region)| {
+            let [base, limit] = **region;
+            limit & 1 != 0 && ((base & !31)..=(limit | 31)).contains(&address)
+        })
+    }
+
     fn permits(&self, address: u32, width: usize, write: bool, execute: bool, unprivileged: bool, negative_priority: bool) -> bool {
         if self.enabled & 1 == 0 || negative_priority && self.enabled & 2 == 0 {
             return true;
@@ -159,10 +166,8 @@ impl Mpu {
                 return !unprivileged && !execute;
             }
             if self.pmsa_v8 {
-                let mut matches = self.regions[..usize::from(self.count)].iter().filter(|&&[base, limit]| {
-                    limit & 1 != 0 && ((base & !31)..=(limit | 31)).contains(&address)
-                });
-                if let Some(&[base, _]) = matches.next() {
+                let mut matches = self.v8_regions_at(address);
+                if let Some((_, &[base, _])) = matches.next() {
                     return matches.next().is_none()
                         && (!execute || base & 1 == 0)
                         && (!unprivileged || base & 2 != 0)
@@ -505,6 +510,40 @@ impl Nvic {
                 })
             }
         })
+    }
+
+    pub(crate) fn test_target(&self, address: u32, privileged: bool, secure: bool, variant: u32) -> u32 {
+        let alternate = variant & 2 != 0;
+        let unprivileged = !privileged || variant & 1 != 0;
+        let mut result = 0;
+        if privileged || alternate {
+            if let Some(mpu) = self.mpu.as_ref().filter(|mpu| mpu.pmsa_v8 && mpu.enabled & 1 != 0 && !alternate) {
+                let mut regions = mpu.v8_regions_at(address);
+                if let Some((index, _)) = regions.next() && regions.next().is_none() {
+                    result |= 1 << 16 | index as u32;
+                }
+            }
+            let permits = |write| alternate
+                || self.thumb_mpu_permits(address, 1, write, false, unprivileged, false);
+            result |= u32::from(permits(false)) << 18 | u32::from(permits(true)) << 19;
+        }
+        if secure && let Some(security) = &self.security {
+            if security.sau_control & 1 != 0 {
+                let mut regions = security.sau_regions.iter().enumerate().filter(|(_, region)| {
+                    let (base, limit) = **region;
+                    limit & 1 != 0 && (base..=(limit | 31)).contains(&address)
+                });
+                if let Some((index, _)) = regions.next() && regions.next().is_none() {
+                    result |= 1 << 17 | (index as u32) << 8;
+                }
+            }
+            if self.address_is_nonsecure(address) {
+                result |= (result & (3 << 18)) << 2;
+            } else {
+                result |= 1 << 22;
+            }
+        }
+        result
     }
 
     pub fn take_reset_request(&mut self) -> bool {
