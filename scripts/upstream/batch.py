@@ -29,7 +29,7 @@ def write_case(case, record, directory):
     write_json(directory / "case.json", dict(case, engine="penv", **record))
 
 
-def verifies_expected_monitor_errors(node, remote_calls):
+def verifies_expected_monitor_errors(node, remote_calls, *, allow_disconnect=False):
     expected = Counter()
     for wrapper in node.iter("kw"):
         if wrapper.get("name") != "Run Keyword And Expect Error" or wrapper.get("library") != "BuiltIn":
@@ -40,13 +40,14 @@ def verifies_expected_monitor_errors(node, remote_calls):
             if child.find("status").get("status") == "FAIL":
                 expected.update((child.get("name"), msg.text)
                                 for msg in child.findall("msg") if msg.get("level") == "FAIL")
+    observed_failures = {"fail", "disconnect"} if allow_disconnect else {"fail"}
     verified = 0
     for call in remote_calls:
         monitor = call.get("monitor", {})
         if call.get("status") == "ok" or monitor.get("reply") == "REJECTED":
             continue
         key = call.get("keyword"), call.get("message")
-        if monitor.get("result") != "fail" or expected[key] == 0:
+        if monitor.get("result") not in observed_failures or expected[key] == 0:
             return False
         expected[key] -= 1
         verified += 1
@@ -140,7 +141,7 @@ class SuiteListener:
         log_dir.mkdir(exist_ok=True)
         stderr = directory / "penv.stderr"
         stderr.touch(exist_ok=True)
-        log = log_dir / f"{result.parent.name}.renode_stderr.log"
+        log = log_dir / f"{Path(case['path']).stem}.renode_stderr.log"
         log.unlink(missing_ok=True)
         log.hardlink_to(stderr)
         self.endpoint.response_timeout = max(120, self.case_timeouts.get(case["id"], 120))
@@ -304,12 +305,13 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
                     )
                 record = records[name]
                 if (path.startswith("tests/unit-tests/gdb/") and record["robot_status"] == "PASS"
-                        and record["category"] == "no_measurement"):
+                        and record["status"] == "not_run"):
                     observations = gdb_observations(node, record)
-                    if observations:
+                    if observations and (record["category"] == "no_measurement" or verifies_expected_monitor_errors(
+                            node, record["remote_calls"], allow_disconnect=True)):
                         record.update(status="pass", category="passed",
                                       reason="Robot verified GDB commands against the penv server",
-                                      measurements=observations)
+                                      measurements=record["measurements"] + observations)
                 if (record["status"] == "not_run" and record["robot_status"] == "PASS"
                         and record.get("measurements") and verifies_expected_monitor_errors(node, record.get("remote_calls", []))):
                     record.update(status="pass", category="passed",

@@ -803,6 +803,13 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 status, value = self.receive()
         except (BrokenPipeError, RuntimeError) as exc:
             if isinstance(exc, BrokenPipeError) or self.proc.poll() is not None:
+                measurement = dict(command=self.process_command, operation=command, reply="EOF",
+                                   value=str(exc), stage="emulation", result="disconnect",
+                                   elapsed_s=time.monotonic() - begin)
+                self.calls[-1]["monitor"] = measurement
+                self.measurements.append(measurement)
+                with (self.out / "monitor.jsonl").open("a") as log:
+                    print(json.dumps(measurement), file=log)
                 raise PenvExecutionError(f"Connection to remote server broken during {command}: {exc}") from exc
             raise PenvExecutionError(f"penv monitor stopped during {command}: {exc}") from exc
         groups = []
