@@ -133,6 +133,7 @@ pub struct Machine {
     egis_reset_entry: Option<u32>,
     pub(crate) monitor_single_step_blocking: bool,
     pub(crate) monitor_cpu_clusters: Vec<String>,
+    pub(crate) monitor_cpu_prefixes: Vec<String>,
     pub bus: Bus,
     pub primary: Hart,
     pub function_symbols: Option<BTreeMap<u32, crate::image::CodeSymbol>>,
@@ -460,6 +461,7 @@ impl Machine {
             egis_reset_entry: None,
             monitor_single_step_blocking: true,
             monitor_cpu_clusters: Vec::new(),
+            monitor_cpu_prefixes: Vec::new(),
             boot_memory_cleared: false,
             monitor_firmware: None,
             monitor_platform_root: None,
@@ -1402,14 +1404,22 @@ impl Machine {
             return Err("the platform has no CPU".into());
         }
         let name = name.strip_prefix("sysbus.").unwrap_or(name);
-        let qualified = name.rsplit_once('.');
-        std::iter::once(&mut self.primary)
-            .chain(&mut self.secondary)
-            .find(|hart| match qualified {
-                Some((cluster, child)) => hart.monitor_cluster.as_deref() == Some(cluster)
-                    && hart.name.as_deref() == Some(child),
-                None => hart.name.as_deref() == Some(name),
-            })
+        let (cluster, child) = name.rsplit_once('.').map_or((None, name), |(cluster, child)| (Some(cluster), child));
+        let matches = |hart: &Hart, cluster: Option<&str>, child: &str| {
+            hart.name.as_deref() == Some(child)
+                && cluster.is_none_or(|cluster| hart.monitor_cluster.as_deref() == Some(cluster))
+        };
+        let index = std::iter::once(&self.primary).chain(&self.secondary)
+            .position(|hart| matches(hart, cluster, child))
+            .or_else(|| {
+                let (cluster, child) = name.rsplit_once('.')?;
+                self.monitor_cpu_prefixes.iter().find_map(|prefix| {
+                    let prefix = format!("{prefix}.{cluster}");
+                    std::iter::once(&self.primary).chain(&self.secondary)
+                        .position(|hart| matches(hart, Some(prefix.as_str()), child))
+                })
+            });
+        index.map(|index| self.hart_mut(index))
             .ok_or_else(|| format!("unknown CPU {name:?}"))
     }
 

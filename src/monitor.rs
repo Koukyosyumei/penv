@@ -87,6 +87,7 @@ pub struct Session {
     memory_symbols: HashMap<String, std::collections::BTreeSet<(u64, u64)>>,
     named_machines: NamedMachines,
     gdb_server: Option<crate::gdb_remote::Server>,
+    cpu_prefixes: Vec<String>,
     host_terminals: HashMap<String, crate::host_pty::HostPty>,
     python: Option<crate::cpu_python_hook::SharedHook>,
     led_testers: Vec<(Option<String>, String, u64)>,
@@ -415,7 +416,9 @@ impl Session {
         Ok(())
     }
 
-    fn swap_named_machine(&mut self, machine: &mut Machine, next: Machine, name: String) {
+    fn swap_named_machine(&mut self, machine: &mut Machine, mut next: Machine, name: String) {
+        self.gdb_server = None;
+        next.monitor_cpu_prefixes.clone_from(&self.cpu_prefixes);
         let old = std::mem::replace(machine, next);
         if let Some(previous) = self.machine.replace(name.clone()) {
             apply_machine_selection(&mut self.machine_cleared, true, Some(&previous), &mut self.variables);
@@ -457,6 +460,7 @@ impl Session {
         boot.materialize_platform()?;
         let path = boot.platform.as_deref().expect("materialized REPL");
         let mut next = crate::platform::load_monitor_configuration(path, root, machine.monitor_asset_dir.as_deref())?;
+        next.monitor_cpu_prefixes.clone_from(&self.cpu_prefixes);
         next.monitor_platform = boot.platform;
         next.monitor_platform_root = Some(root.to_owned());
         next.monitor_asset_dir.clone_from(&machine.monitor_asset_dir);
@@ -1123,6 +1127,7 @@ enum Action {
     CpuPaused(String, Option<bool>),
     CpuHalted(String, Option<bool>),
     ClusterHalted(String, bool),
+    CpuUsing(Option<String>),
     StartGdbServer(u16),
     StopGdbServer,
     ReadCpuPc(String),
@@ -1418,7 +1423,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
         && commands.iter().all(|command| {
             matches!(
                 command.action,
-                Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
+                Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
                     | Action::LoadScopedHex(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
@@ -2125,6 +2130,17 @@ fn run_commands<'a>(
             }
             Action::StopGdbServer => {
                 session.gdb_server = None;
+                Ok(None)
+            }
+            Action::CpuUsing(prefix) => {
+                if let Some(prefix) = prefix {
+                    if !session.cpu_prefixes.contains(prefix) {
+                        session.cpu_prefixes.push(prefix.clone());
+                    }
+                } else {
+                    session.cpu_prefixes.clear();
+                }
+                machine.monitor_cpu_prefixes.clone_from(&session.cpu_prefixes);
                 Ok(None)
             }
             Action::ClusterHalted(cluster, halted) => {
@@ -4552,7 +4568,7 @@ fn emulation_started_reply(started: bool) -> &'static str {
 }
 
 fn is_console_action(action: &Action) -> bool {
-    matches!(action, Action::ReadLogLevels | Action::LogFile(..) | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
+    matches!(action, Action::CpuUsing(_) | Action::ReadLogLevels | Action::LogFile(..) | Action::ScriptLog(..) | Action::LogLevel(_) | Action::LastLog(_) | Action::Echo(_))
 }
 
 fn is_log_capture_setup(action: &Action) -> bool {
@@ -4585,7 +4601,7 @@ pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), St
     }
     for command in &boot.runtime {
         match &command.action {
-            Action::ReadLogLevels => {}
+            Action::CpuUsing(_) | Action::ReadLogLevels => {}
             Action::LogFile(path) => crate::monitor_log::open_file(path)?,
             Action::ScriptLog(level, message) => crate::monitor_log::record(*level, message),
             Action::LogLevel(level) => crate::monitor_log::set_level(*level),
@@ -5628,11 +5644,7 @@ fn execute(
     }
     match words {
         [] => return Ok(()),
-        ["using", prefix] if *prefix == "-" || *prefix == "sysbus"
-            || prefix.strip_prefix("sysbus.").is_some_and(|path| {
-                path.trim_end_matches('.').split('.').all(|part| !part.is_empty()
-                    && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            }) => return Ok(()),
+        ["using", "sysbus"] => return Ok(()),
         ["Clear"] if !*machine && !boot.has_platform() => return Ok(()),
         ["mach" | "machine", "set", selector] if !boot.session.machine_cleared && !boot.multiple_machines => {
             return validate_machine_selection(selector, variables, boot.session.machine.as_deref(), *machine);
@@ -5742,6 +5754,14 @@ fn execute(
         return Ok(());
     }
     let action = match words {
+        ["using", "-"] => Some(Action::CpuUsing(None)),
+        ["using", prefix] if let Some(prefix) = prefix.strip_prefix("sysbus.") => {
+            let prefix = prefix.strip_suffix('.').unwrap_or(prefix);
+            if prefix.is_empty() || prefix.split('.').any(|part| part.is_empty()) {
+                return Err("invalid monitor CPU scope".into());
+            }
+            Some(Action::CpuUsing(Some(prefix.to_owned())))
+        }
         ["DescribeMonitorSnapshotPlatform"] => Some(Action::DescribeSnapshotPlatform),
         ["pause" | "p"] => Some(Action::SetEmulationPaused(true)),
         ["start" | "s"]
