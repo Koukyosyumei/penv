@@ -55,6 +55,7 @@ const F: u32 = 1 << 6;
 const I: u32 = 1 << 7;
 const A: u32 = 1 << 8;
 const FLAGS: u32 = N | Z | C | V;
+const THUMB_APSR: u32 = FLAGS | (1 << 27) | (15 << 16);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sleep {
@@ -74,6 +75,24 @@ pub(crate) enum Profile {
 mod tests {
     use super::*;
     use crate::arm_gic::{Gic, Version, Window, WindowKind};
+
+    #[test]
+    fn arm_thumb_interworking_preserves_parallel_add_flags_between_instructions() {
+        let mut cpu = Cpu::new(Profile::Application);
+        let mut bus = Bus::default();
+        bus.map_ram(0, 0x1000).unwrap();
+        let mut registers = [0; 32];
+        registers[2] = 0x0061_6263;
+        registers[12] = u32::MAX;
+        let mut pc = cpu.image_entry(1);
+        for (offset, instruction) in [(0, 0xf24c_fa82u32), (4, 0xf28c_faa4)] {
+            bus.memory(offset, 4).unwrap().copy_from_slice(&instruction.to_le_bytes());
+        }
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut std::io::sink()).unwrap();
+        assert_eq!(cpu.cpsr >> 16 & 15, 7);
+        cpu.step(&mut pc, &mut registers, &mut bus, 0, &mut std::io::sink()).unwrap();
+        assert_eq!(registers[2], 0xff00_0000);
+    }
 
     #[test]
     fn thumb_svc_enters_aarch32_supervisor_vector() {
@@ -2354,7 +2373,7 @@ impl Cpu {
                 return Ok(Step::Trap);
             }
             let retired = result?;
-            self.cpsr = (self.cpsr & !FLAGS) | (self.thumb.apsr() & FLAGS);
+            self.cpsr = (self.cpsr & !THUMB_APSR) | (self.thumb.apsr() & THUMB_APSR);
             if self.thumb.arm_branch_taken {
                 self.cpsr &= !T;
             }
