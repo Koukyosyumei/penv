@@ -104,10 +104,9 @@ impl Architecture {
         }
     }
 
-    fn register_numbers(self) -> impl Iterator<Item = u32> {
+    fn bulk_register_numbers(self) -> impl Iterator<Item = u32> {
         (0..self.registers().len()).map(move |index| self.register_number(index))
             .chain((0..self.system_registers().len()).map(|index| 26 + index as u32))
-            .chain(self.vfp_registers())
     }
 
     fn register_width(self, index: u32) -> usize {
@@ -579,7 +578,7 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
         "D" => return Ok("OK".into()),
         "g" => {
             let mut output = String::new();
-            for index in arch.register_numbers() {
+            for index in arch.bulk_register_numbers() {
                 let width = arch.register_width(index);
                 if let Ok(value) = register(machine, arch, slot, index, None) {
                     for byte in &value.to_le_bytes()[..width] {
@@ -602,11 +601,11 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
         }
         "G" => {
             let bytes = hex_bytes(arguments.as_bytes())?;
-            if bytes.len() != arch.register_numbers().map(|index| arch.register_width(index)).sum::<usize>() {
+            if bytes.len() != arch.bulk_register_numbers().map(|index| arch.register_width(index)).sum::<usize>() {
                 return Err(());
             }
             let mut offset = 0;
-            for index in arch.register_numbers() {
+            for index in arch.bulk_register_numbers() {
                 let width = arch.register_width(index);
                 let value = read_register_bytes(&bytes[offset..offset + width], width)?;
                 register(machine, arch, slot, index, Some(value))?;
