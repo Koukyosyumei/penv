@@ -1190,6 +1190,14 @@ impl Bus {
         Some(&self.regions[backing].bytes[offset..offset + width])
     }
 
+    pub(crate) fn write_initiator_ram(&mut self, name: &str, address: u64, bytes: &[u8]) -> bool {
+        let Some((backing, offset)) = self.initiator_ram_location(name, address, bytes.len()) else {
+            return false;
+        };
+        self.ram_write_location(backing, offset, bytes.len(), None).copy_from_slice(bytes);
+        true
+    }
+
     pub(crate) fn copy_initiator_ram(
         &mut self, name: &str, source: u64, destination: u64, width: usize,
     ) -> Result<(), bool> {
@@ -4288,6 +4296,25 @@ impl Bus {
             return Err(format!("duplicate or invalid PHY address {address} on {name}"));
         }
         Ok(())
+    }
+
+    pub(crate) fn connect_arm_gem(&mut self, name: &str, switch: &crate::rv64_ethernet::LocalSwitch) -> Option<Result<(), String>> {
+        self.arm_gems.iter_mut().find(|gem| gem.name == name).map(|gem| gem.connect(switch))
+    }
+
+    pub(crate) fn has_arm_gem_link(&self) -> bool {
+        self.arm_gems.iter().any(crate::rv64_gem::Gem::connected)
+    }
+
+    pub(crate) fn poll_arm_gems(&mut self) {
+        let mut gems = std::mem::take(&mut self.arm_gems);
+        for gem in &mut gems {
+            gem.poll_receive(self);
+        }
+        self.arm_gems = gems;
+        for index in 0..self.arm_gems.len() {
+            self.refresh_arm_gem_irq(index);
+        }
     }
 
     fn refresh_arm_gem_irq(&mut self, index: usize) {
@@ -10337,9 +10364,10 @@ impl Bus {
             self.refresh_pl031_irq(index);
             return Ok(());
         }
-        if width == 4 && let Some(index) = self.arm_gems.iter_mut().enumerate()
-            .find_map(|(index, gem)| gem.write(address, width, value).map(|()| index))
-        {
+        if width == 4 && let Some(index) = self.arm_gems.iter().position(|gem| gem.offset(address, width).is_some()) {
+            let mut gem = self.arm_gems.remove(index);
+            gem.write_with_dma(self, address, value);
+            self.arm_gems.insert(index, gem);
             self.refresh_arm_gem_irq(index);
             return Ok(());
         }

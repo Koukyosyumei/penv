@@ -2272,9 +2272,6 @@ fn run_commands<'a>(
                 Ok(None)
             }
             Action::ConnectRv64Switch(device, switch, owner) => {
-                if !matches!(device.as_str(), "ethernet" | "sysbus.ethernet") {
-                    return Err(format!("unsupported local Ethernet device {device:?}"));
-                }
                 let name = owner.clone().or_else(|| session.machine.clone())
                     .ok_or("Ethernet connector needs a named machine")?;
                 let transport = session.rv64_switches.get(switch)
@@ -2285,7 +2282,14 @@ fn run_commands<'a>(
                             .ok_or_else(|| format!("Ethernet machine {name:?} not found"))?,
                     _ => machine,
                 };
-                target.bus.connect_local_rv64_ethernet(transport)?;
+                let controller = device.strip_prefix("sysbus.").unwrap_or(device);
+                if let Some(result) = target.bus.connect_arm_gem(controller, transport) {
+                    result?;
+                } else if controller == "ethernet" {
+                    target.bus.connect_local_rv64_ethernet(transport)?;
+                } else {
+                    return Err(format!("unsupported local Ethernet device {device:?}"));
+                }
                 session.rv64_switch_links.insert(name, switch.clone());
                 Ok(None)
             }

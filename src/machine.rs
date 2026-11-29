@@ -3295,14 +3295,14 @@ impl Machine {
             return Ok((Stop::AllHalted, 0));
         }
         let mut retired = 0;
-        let ethernet_link = self.bus.has_rv64_ethernet_link();
+        let ethernet_link = self.bus.has_rv64_ethernet_link() || self.bus.has_arm_gem_link();
         let mut remaining = limit;
         let mut consecutive_asynchronous_entries = 0;
         while remaining != 0 {
             // Give newly delivered host events a regular scheduler cycle
             // before considering an idle span.
             let (quiet, repeated) = if selected.is_none() && remaining != limit {
-                let arm = self.arm_quiet_steps(remaining);
+                let arm = if ethernet_link { 0 } else { self.arm_quiet_steps(remaining) };
                 if arm == 0 {
                     self.stm32_quiet_steps(remaining)
                 } else {
@@ -3449,6 +3449,7 @@ impl Machine {
             }
             if ethernet_link && self.elapsed_steps % 16_384 == 0 {
                 self.bus.poll_rv64_ethernet();
+                self.bus.poll_arm_gems();
             }
             if self.bus.tick_watchdogs() {
                 self.bus.reset_cortex_m_devices();

@@ -46,7 +46,7 @@ const RX_FIRST: u32 = 1 << 9;
 const RX_LAST: u32 = 1 << 8;
 const RX_DISABLE_INTERRUPT: u32 = 1 << 31;
 const RX_DESCRIPTOR_ERROR: u32 = (1 << 15) | (1 << 14);
-const MAX_FRAME: usize = 16_383;
+pub(crate) const MAX_FRAME: usize = 16_383;
 const MAX_DESCRIPTORS_PER_POLL: usize = 4096;
 
 #[derive(Default)]
@@ -54,13 +54,13 @@ pub(crate) struct LocalSwitch {
     ports: Arc<Mutex<Vec<Option<VecDeque<Vec<u8>>>>>>,
 }
 
-struct LocalPort {
+pub(crate) struct LocalPort {
     ports: Arc<Mutex<Vec<Option<VecDeque<Vec<u8>>>>>>,
     index: usize,
 }
 
 impl LocalSwitch {
-    fn connect(&self) -> LocalPort {
+    pub(crate) fn connect(&self) -> LocalPort {
         let mut ports = self.ports.lock().expect("Ethernet switch lock");
         let index = ports.iter().position(Option::is_none).unwrap_or(ports.len());
         if index == ports.len() {
@@ -73,7 +73,7 @@ impl LocalSwitch {
 }
 
 impl LocalPort {
-    fn send(&self, frame: &[u8]) {
+    pub(crate) fn send(&self, frame: &[u8]) {
         let mut ports = self.ports.lock().expect("Ethernet switch lock");
         for (index, queue) in ports.iter_mut().enumerate() {
             if index != self.index && let Some(queue) = queue && queue.len() < 128 {
@@ -82,7 +82,7 @@ impl LocalPort {
         }
     }
 
-    fn recv(&self, buffer: &mut [u8]) -> Option<usize> {
+    pub(crate) fn recv(&self, buffer: &mut [u8]) -> Option<usize> {
         let frame = self.ports.lock().expect("Ethernet switch lock")[self.index].as_mut()?.pop_front()?;
         buffer[..frame.len()].copy_from_slice(&frame);
         Some(frame.len())
@@ -684,7 +684,7 @@ fn write_descriptor_status(bus: &mut Bus, address: u64, status: u32) {
         .copy_from_slice(&status.to_le_bytes());
 }
 
-fn ethernet_crc(bytes: &[u8]) -> u32 {
+pub(crate) fn ethernet_crc(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
         crc ^= u32::from(byte);
