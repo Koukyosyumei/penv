@@ -218,6 +218,7 @@ pub struct Hart {
     unaligned_accesses: bool,
     zicond: bool,
     pub rv64: Option<Box<Rv64>>,
+    pub(crate) arm64: Option<Box<crate::arm64::Cpu>>,
     pub(crate) arm32: Option<Box<crate::arm32::Cpu>>,
     busy_wait: Option<BusyWait>,
     arm_function_log: Option<ArmFunctionLog>,
@@ -420,6 +421,7 @@ impl Machine {
                 unaligned_accesses: false,
                 zicond: false,
                 rv64: None,
+                arm64: None,
                 arm32: None,
                 arm_function_log: None,
                 busy_wait: None,
@@ -547,7 +549,7 @@ impl Machine {
 
     pub(crate) fn first_rv32_hart(&self) -> Option<&Hart> {
         std::iter::once(&self.primary).chain(&self.secondary)
-            .find(|hart| hart.rv64.is_none() && hart.arm32.is_none() && hart.thumb.is_none())
+            .find(|hart| hart.rv64.is_none() && hart.arm32.is_none() && hart.arm64.is_none() && hart.thumb.is_none())
     }
 
     pub fn hart_mut(&mut self, id: usize) -> &mut Hart {
@@ -827,6 +829,9 @@ impl Machine {
         ];
         let hart = self.named_hart(name)?;
         let register = register.to_ascii_lowercase();
+        if let Some(cpu) = &mut hart.arm64 {
+            return cpu.monitor_register(&register, value);
+        }
         if hart.arm32.is_some() {
             let index = match register.as_str() {
                 "sp" => Some(13), "lr" => Some(14), "pc" => Some(15), "cpsr" | "xpsr" => Some(25),
@@ -1072,6 +1077,9 @@ impl Machine {
             return Ok((Some(index), "riscv64", cpu.isa().llvm_features()));
         }
         let hart = self.named_hart(name)?;
+        if hart.arm64.is_some() {
+            return Ok((Some(hart.slot), "aarch64-none-eabi", "+lse".into()));
+        }
         if let Some(cpu) = &hart.arm32 {
             let features = if cpu.is_v8r() { "+v8,+vfp4,+dsp" } else { "+v7" };
             return Ok((Some(hart.slot), cpu.profile.triple(), features.into()));
@@ -1250,7 +1258,7 @@ impl Machine {
 
     pub(crate) fn install_instruction_hook(&mut self, cpu: &str, mask: u32, opcode: u32, source: &str) -> Result<(), String> {
         let hart = self.named_hart(cpu)?;
-        if hart.thumb.is_some() || hart.arm32.is_some() || hart.rv64.is_some() {
+        if hart.thumb.is_some() || hart.arm32.is_some() || hart.arm64.is_some() || hart.rv64.is_some() {
             return Err("Python instruction hooks require an RV32 CPU".into());
         }
         let slot = hart.slot;
@@ -1359,6 +1367,9 @@ impl Machine {
         let hart = self.named_hart(name)?;
         if let Some(cpu) = &mut hart.rv64 {
             cpu.set_program_counter(u64::from(entry));
+        }
+        if let Some(cpu) = &mut hart.arm64 {
+            cpu.pc = u64::from(entry);
         }
         hart.pc = match hart.thumb.as_mut() {
             Some(thumb) => thumb.patch_monitor_pc(entry, name, &mut std::io::sink())?,
@@ -1532,7 +1543,7 @@ impl Machine {
 
     pub(crate) fn has_single_rv32_debug_cpu(&self) -> bool {
         !self.cpu_less && self.secondary.is_empty() && self.primary.name.is_some()
-            && self.primary.rv64.is_none() && self.primary.arm32.is_none()
+            && self.primary.rv64.is_none() && self.primary.arm32.is_none() && self.primary.arm64.is_none()
             && self.primary.thumb.is_none() && !self.primary.csr.embedded_base
     }
 
@@ -1565,6 +1576,10 @@ impl Machine {
         for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
             if let Some(cpu) = &hart.rv64 {
                 cpu.validate(&mut self.bus)?;
+                continue;
+            }
+            if let Some(cpu) = &hart.arm64 {
+                cpu.validate(&self.bus, hart.slot)?;
                 continue;
             }
             if let Some(cpu) = &hart.arm32 {
@@ -2163,8 +2178,10 @@ impl Machine {
     }
 
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        if self.bus.has_redirects() {
-            return Err("unsupported snapshot platform with bus redirects".into());
+        if self.bus.has_redirects() || std::iter::once(&self.primary).chain(&self.secondary)
+            .any(|hart| hart.arm64.is_some())
+        {
+            return Err("unsupported snapshot platform with bus redirects or AArch64 CPUs".into());
         }
         if self.boot_memory_cleared {
             return Err("Load a boot snapshot after Clear".into());
@@ -2739,7 +2756,7 @@ impl Machine {
     }
 
     pub(crate) fn monitor_cpu_rate_divisor(&self) -> u32 {
-        if self.primary.rv64.is_some() || self.primary.arm32.is_some() {
+        if self.primary.rv64.is_some() || self.primary.arm32.is_some() || self.primary.arm64.is_some() {
             self.hart_count() as u32
         } else {
             1
@@ -3838,6 +3855,9 @@ impl Hart {
     }
 
     pub fn program_counter(&self) -> u64 {
+        if let Some(cpu) = &self.arm64 {
+            return cpu.pc;
+        }
         self.rv64.as_ref().map_or(u64::from(self.pc), |cpu| cpu.pc)
     }
 
@@ -3894,6 +3914,9 @@ impl Hart {
     ) -> Result<Step, String> {
         if let Some(cpu) = &mut self.rv64 {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
+        }
+        if let Some(cpu) = &mut self.arm64 {
+            return cpu.step(bus, self.slot);
         }
         if let Some(cpu) = &mut self.arm32 {
             let pc = self.pc;

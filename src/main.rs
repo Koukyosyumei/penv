@@ -31,6 +31,7 @@ pub mod monitor_tokenizer;
 pub mod weak_multi_table;
 pub mod option_validation;
 mod andes_csr;
+mod arm64;
 mod bit_field;
 mod bitmanip;
 pub mod block_storage;

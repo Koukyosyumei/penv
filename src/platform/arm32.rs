@@ -12,7 +12,7 @@ pub(super) fn matches(entries: &[Entry]) -> bool {
 fn is_cpu(entry: &Entry) -> bool {
     matches!(
         entry.model.as_str(),
-        "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R"
+        "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A"
     )
 }
 
@@ -99,6 +99,9 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 Profile::RealTime
             }
             ("CPU.ARMv8R", "cortex-r52") if controller.is_some() => Profile::RealTimeV8,
+            ("CPU.ARMv8A", "cortex-a53" | "cortex-a55" | "cortex-a72" | "cortex-a78" | "cortex-a76") => {
+                Profile::Application
+            }
             _ => return Err(entry.error("unsupported AArch32 CPU type")),
         };
         let mut processor = Cpu::new(profile);
@@ -114,7 +117,11 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         cpu.monitor_cluster = cluster;
         cpu.configure_reset_vector(0);
         cpu.initialize_reset_pc();
-        cpu.arm32 = Some(Box::new(processor));
+        if entry.model == "CPU.ARMv8A" {
+            cpu.arm64 = Some(Box::default());
+        } else {
+            cpu.arm32 = Some(Box::new(processor));
+        }
         let mut single_step = None;
         for (_, command) in init {
             match command
@@ -125,7 +132,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 ["IsHalted", "true"] => cpu.monitor_halted = true,
                 ["ExecutionMode", "SingleStep"] => single_step = Some(true),
                 ["ExecutionMode", "Continuous"] => single_step = Some(false),
-                ["RegisterTCMRegion", memory, index] if cpu.arm32.as_ref().unwrap().is_v8r() => {
+                ["RegisterTCMRegion", memory, index] if cpu.arm32.as_deref().is_some_and(Cpu::is_v8r) => {
                     let index = number(index).map_err(|error| entry.error(&error))? as usize;
                     tcm.push((hart, memory.trim_start_matches("sysbus.").to_owned(), index));
                 }
@@ -140,7 +147,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     let mut mapped = false;
     for entry in entries {
         match entry.model.as_str() {
-            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" => {}
+            "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
             "CPU.Cluster" => {
                 let parent = cluster_path(entries, entry)?;
                 let path = parent.map_or_else(|| entry.name.clone(), |parent| format!("{parent}.{}", entry.name));
@@ -446,7 +453,9 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32]) -> Result<(
         });
     }
     for slot in 0..affinities.len() {
-        machine.hart_mut(slot).arm32.as_mut().unwrap().set_gic_system_registers(version == Version::V3);
+        if let Some(cpu) = machine.hart_mut(slot).arm32.as_mut() {
+            cpu.set_gic_system_registers(version == Version::V3);
+        }
     }
     let gic = Gic::new(version, shared, affinities).map_err(|error| entry.error(&error))?;
     machine
