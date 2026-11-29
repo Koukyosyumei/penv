@@ -697,9 +697,21 @@ impl Client {
         let has_multi_points = self.multiprocess.as_ref().is_some_and(|multi| {
             !multi.breakpoints.is_empty() || multi.watchpoints.values().any(|points| !points.is_empty())
         });
-        let batch = if !has_multi_points && self.history.is_none() && self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
+        let single_target = self.multiprocess.as_ref().and_then(|multi| multi.resume.as_ref())
+            .and_then(|slots| (slots.len() == 1).then(|| *slots.first().unwrap()))
+            .or(self.continue_cpu)
+            .or_else(|| (self.cpus.len() == 1).then_some(0));
+        let check_breakpoints_in_batch = self.history.is_none()
+            && single_target.is_some_and(|slot| self.architecture(slot).is_cortex_m());
+        let batch = if check_breakpoints_in_batch {
+            8192
+        } else if !has_multi_points && self.history.is_none() && self.breakpoints.is_empty() && self.watchpoints.is_empty() {
+            1024
+        } else {
+            1
+        };
         let harts = self.cpus.len();
-        for _ in 0..(1024 / batch) {
+        for _ in 0..1024u64.div_ceil(batch) {
             let mut progressed = false;
             for offset in 0..harts {
                 let slot = (self.selected + offset) % harts;
@@ -777,15 +789,18 @@ impl Client {
             crate::monitor_log::record(-1, &format!("{cpu}: Stepping {steps} step(s)"));
         }
         let architecture = machine.gdb_architecture(&[self.cpus[slot]]).unwrap_or(self.architecture(slot));
-        let points = if let Some(multi) = &mut self.multiprocess {
+        let (points, process_breakpoints) = if let Some(multi) = &mut self.multiprocess {
             let pid = multi.pid(slot);
-            multi.watchpoints.entry(pid).or_default()
+            (multi.watchpoints.entry(pid).or_default(), Some((&multi.breakpoints, pid)))
         } else {
-            &mut self.watchpoints
+            (&mut self.watchpoints, None)
         };
         machine.bus.gdb_watchpoints = std::mem::take(points);
         let result = if architecture.is_cortex_m() {
-            machine.monitor_step_debug_cortex_m(self.cpus[slot], steps, &mut io::sink())
+            machine.monitor_run_debug_cortex_m(self.cpus[slot], steps, &mut io::sink(), |pc| {
+                !single_step && process_breakpoints.map_or_else(|| self.breakpoints.contains(&pc),
+                    |(breakpoints, pid)| breakpoints.contains(&(pid, pc)))
+            })
         } else {
             machine.monitor_step_debug_native_cpu(&cpu, steps, single_step, &mut io::sink())
         };

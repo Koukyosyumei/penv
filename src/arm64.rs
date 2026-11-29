@@ -185,6 +185,26 @@ impl Cpu {
         name: &str,
         value: Option<u64>,
     ) -> Result<Option<u64>, String> {
+        if let Some((kind, index)) = name.split_at_checked(1) {
+            let bits = match kind {
+                "b" => 8,
+                "h" => 16,
+                "s" => 32,
+                "d" => 64,
+                _ => 0,
+            };
+            if bits != 0 {
+                let register = index.parse::<usize>().ok().and_then(|index| self.vector.get_mut(index))
+                    .ok_or_else(|| format!("unknown ARMv8-A register {name}"))?;
+                let mask = (1u128 << bits) - 1;
+                return if let Some(value) = value {
+                    *register = u128::from(value) & mask;
+                    Ok(None)
+                } else {
+                    Ok(Some((*register & mask) as u64))
+                };
+            }
+        }
         let (register, wide) = match name {
             "pc" | "32" => (&mut self.pc, true),
             "sp" | "31" => (self.system.stack(), true),

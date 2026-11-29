@@ -3465,6 +3465,12 @@ impl Machine {
     }
 
     pub(crate) fn monitor_step_debug_cortex_m(&mut self, slot: usize, count: u64, output: &mut impl Write) -> Result<(Stop, u64), String> {
+        self.monitor_run_debug_cortex_m(slot, count, output, |_| false)
+    }
+
+    pub(crate) fn monitor_run_debug_cortex_m(
+        &mut self, slot: usize, count: u64, output: &mut impl Write, breakpoint: impl Fn(u64) -> bool,
+    ) -> Result<(Stop, u64), String> {
         if slot == 0 {
             self.prepare_monitor_cortex_run()?;
         } else if self.elapsed_steps() == 0 && !self.hart_mut(slot).pc_written {
@@ -3475,7 +3481,7 @@ impl Machine {
         }
         let was_paused = std::mem::replace(&mut self.hart_mut(slot).monitor_paused, false);
         self.resume_cpu();
-        let result = self.run_selected(count, Some(slot), output, |_, _| false);
+        let result = self.run_selected_until_pc(count, Some(slot), output, |_, _| false, breakpoint);
         self.pause_cpu();
         self.hart_mut(slot).monitor_paused = was_paused;
         result
@@ -3739,6 +3745,17 @@ impl Machine {
         output: &mut W,
         matched: impl Fn(&Bus, &W) -> bool,
     ) -> Result<(Stop, u64), String> {
+        self.run_selected_until_pc(limit, selected, output, matched, |_| false)
+    }
+
+    fn run_selected_until_pc<W: Write>(
+        &mut self,
+        limit: u64,
+        selected: Option<usize>,
+        output: &mut W,
+        matched: impl Fn(&Bus, &W) -> bool,
+        breakpoint: impl Fn(u64) -> bool,
+    ) -> Result<(Stop, u64), String> {
         if self.boot_memory_cleared {
             return Err("Load a boot snapshot after Clear".into());
         }
@@ -3771,6 +3788,9 @@ impl Machine {
         let mut remaining = limit;
         let mut consecutive_asynchronous_entries = 0;
         while remaining != 0 {
+            if let Some(slot) = selected && breakpoint(self.hart_mut(slot).program_counter()) {
+                return Ok((Stop::Paused, retired));
+            }
             // Give newly delivered host events a regular scheduler cycle
             // before considering an idle span.
             let (quiet, repeated) = if selected.is_none() && remaining != limit {

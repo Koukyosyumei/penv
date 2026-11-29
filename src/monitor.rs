@@ -1104,6 +1104,8 @@ enum Action {
     ContextBusScalar(BusScalar, String),
     LoadScopedHex(Asset, String, PathBuf),
     LoadMonitorElf(Asset, bool, PathBuf, Option<String>),
+    LoadAtags(String, u32, u32),
+    RegisterCfiFlash(Asset, PathBuf, u32, String, crate::dma_engine::Width, bool, Option<u32>),
     LoadMonitorBinary(Asset, u64, PathBuf, Option<String>),
     ZeroMemoryRange(u64, u64),
     LoadMonitorSymbols(Asset, PathBuf, Option<String>),
@@ -1464,7 +1466,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                 Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
-                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
@@ -1638,6 +1640,35 @@ fn run_commands<'a>(
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 load_monitor_elf(machine, path, *virtual_addresses, cpu.as_deref()).map(|()| None)
             }
+            Action::LoadAtags(arguments, memory_size, address) => {
+                let mut command_line: Vec<_> = arguments.chars().map(|character| {
+                    if character.is_ascii() { character as u8 } else { b'?' }
+                }).collect();
+                command_line.push(0);
+                command_line.resize(command_line.len().next_multiple_of(4), 0);
+                let words = [5, 0x5441_0001, 1, 0x1000, 0, 4, 0x5441_0002, *memory_size, 0,
+                    (command_line.len() / 4 + 2) as u32, 0x5441_0009];
+                let mut tags: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                tags.extend(command_line);
+                tags.extend([0; 8]);
+                machine.bus.memory(*address, tags.len()).map_err(|error| error.to_string())?
+                    .copy_from_slice(&tags);
+                Ok(None)
+            }
+            Action::RegisterCfiFlash(asset, root, address, name, width, volatile, size) => {
+                use crate::{bus_translation::{PeripheralHandle, Port}, dma_engine::Width};
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                if machine.bus.translated_peripheral_by_path(name).is_some() {
+                    return Err(format!("peripheral {name:?} already registered"));
+                }
+                let flash = crate::cfi_flash::CfiFlash::open(&path, *width, *volatile, *size)?;
+                let port = Port { base: *address, length: flash.size(), region: None };
+                let handle = PeripheralHandle::default();
+                machine.bus.register_translated_port_widths(&handle,
+                    vec![(port, vec![Width::Byte, Width::Word, Width::DoubleWord])], Box::new(flash))?;
+                machine.bus.name_translated_peripheral(&handle, name)?;
+                Ok(None)
+            }
             Action::LoadMonitorSymbols(asset, root, context) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 let mut file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -1719,6 +1750,11 @@ fn run_commands<'a>(
                 result.map(|()| None)
             }
             Action::DisassembleBlock(cpu, address, length, requested_triple) => {
+                if address.is_some_and(|address| address != u64::MAX) && requested_triple == "default"
+                    && machine.monitor_assembly_target(cpu)?.1.starts_with("aarch64")
+                {
+                    return Err("Triple must be specified for addressed disassembly".into());
+                }
                 let address = match address {
                     None | Some(u64::MAX) => machine.monitor_named_pc(cpu)?,
                     Some(address) => *address,
@@ -2032,6 +2068,9 @@ fn run_commands<'a>(
                     .map(|()| None).map_err(|error| error.to_string())
             }
             Action::AssembleBlock(cpu, address, triple, source, mode) => {
+                if triple == "default" && machine.monitor_assembly_target(cpu)?.1.starts_with("aarch64") {
+                    return Err("Triple must be specified for assembly".into());
+                }
                 let address = match address {
                     AssemblyAddress::Literal(address) => *address,
                     AssemblyAddress::ProgramCounter(cpu) => machine.monitor_named_pc(cpu)?,
@@ -3574,18 +3613,21 @@ fn live_load_elf(
 }
 
 fn load_monitor_elf(machine: &mut Machine, path: PathBuf, virtual_addresses: bool, cpu: Option<&str>) -> Result<(), String> {
-    let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let open = || fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()));
     if let Some(cpu) = cpu {
-        let (slot, name) = machine.scoped_elf_cpu(cpu)?;
-        crate::image::load_scoped(machine, file, virtual_addresses, slot)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if machine.scoped_elf_architecture(slot).0 {
-            machine.initialize_scoped_cortex_reset(&name)?;
+        let targets = machine.monitor_cluster_members(cpu).unwrap_or_else(|_| vec![cpu.to_owned()]);
+        for target in targets {
+            let (slot, name) = machine.scoped_elf_cpu(&target)?;
+            crate::image::load_scoped(machine, open()?, virtual_addresses, slot)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if machine.scoped_elf_architecture(slot).0 {
+                machine.initialize_scoped_cortex_reset(&name)?;
+            }
+            machine.monitor_scoped_symbols.entry(name).or_default().push(path.clone());
         }
-        machine.monitor_scoped_symbols.entry(name).or_default().push(path);
         return Ok(());
     }
-    crate::image::load(machine, file, false, Some(virtual_addresses), false)
+    crate::image::load(machine, open()?, false, Some(virtual_addresses), false)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if machine.is_cortex_m() && machine.monitor_firmware.is_none() && machine.elapsed_steps() == 0 {
         machine.validate_entry()?;
@@ -6681,6 +6723,33 @@ fn execute(
                 context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
             ))
         }
+        ["sysbus", "LoadAtags", arguments, size, address] => Some(Action::LoadAtags(
+            monitor_string(resolve(arguments)?).ok_or("expected quoted ATAG boot arguments")?,
+            crate::parse_address(resolve(size)?)?, crate::parse_address(resolve(address)?)?,
+        )),
+        ["machine", "CFIFlashFromFile", file, address, name, options @ ..] if options.len() <= 3 => {
+            use crate::dma_engine::Width;
+            let file = monitor_path_token(resolve(file)?).ok_or("expected @flash-image")?;
+            let mut width = Width::DoubleWord;
+            let mut volatile = false;
+            let mut size = None;
+            for (index, option) in options.iter().enumerate() {
+                let token = resolve(option)?;
+                match token.split_once('=').unwrap_or((["busWidth", "nonPersistent", "size"][index], token)) {
+                    ("busWidth", value) => width = match value.rsplit('.').next().unwrap_or(value) {
+                        "Byte" => Width::Byte,
+                        "Word" => Width::Word,
+                        "DoubleWord" => Width::DoubleWord,
+                        _ => return Err("invalid CFI flash bus width".into()),
+                    },
+                    ("nonPersistent", value) => volatile = parse_tester_bool(value)?,
+                    ("size", value) => size = Some(crate::parse_address(value)?),
+                    _ => return Err("invalid CFIFlashFromFile option".into()),
+                }
+            }
+            Some(Action::RegisterCfiFlash(Asset::new(file, script), root.into(),
+                crate::parse_address(resolve(address)?)?, unquote(resolve(name)?).into(), width, volatile, size))
+        }
         ["sysbus", "LoadFdt", value, address, args, options @ ..]
             if options.len() <= 3 && (boot.started || has_ordered_image_load(boot)
                 || options.iter().any(|option| option.starts_with("context="))) => {
@@ -8005,7 +8074,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

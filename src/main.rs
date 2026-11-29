@@ -146,6 +146,7 @@ mod semihosting;
 mod snapshot;
 mod arm32;
 mod arm_gic;
+mod cfi_flash;
 mod simulation;
 mod stm32_adc;
 mod stm32_can;

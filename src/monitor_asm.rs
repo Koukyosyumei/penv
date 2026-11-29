@@ -555,7 +555,10 @@ pub(crate) fn disassemble_bus(
     let mut text = String::new();
     let mut offset = 0;
     for line in String::from_utf8_lossy(&result.stdout).lines() {
-        let Some((mnemonic, encoded)) = line.split_once("# encoding: [").or_else(|| line.split_once("@ encoding: [")) else {
+        let Some((mnemonic, encoded)) = line.split_once("# encoding: [")
+            .or_else(|| line.split_once("@ encoding: ["))
+            .or_else(|| line.split_once("// encoding: ["))
+        else {
             continue;
         };
         let Some(opcode) = encoded.strip_suffix(']').and_then(|encoded| encoded.split(',')
