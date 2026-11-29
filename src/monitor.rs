@@ -1128,7 +1128,7 @@ enum Action {
     CpuHalted(String, Option<bool>),
     ClusterHalted(String, bool),
     CpuUsing(Option<String>),
-    StartGdbServer(u16),
+    StartGdbServer(u16, Option<String>),
     GdbLogging(u16, bool),
     StopGdbServer,
     ReadCpuPc(String),
@@ -2118,16 +2118,18 @@ fn run_commands<'a>(
                     Ok(None)
                 })
             }
-            Action::StartGdbServer(port) => {
-                let Some(architecture) = machine.gdb_architecture()
+            Action::StartGdbServer(port, target) => {
+                let cpus = machine.gdb_cpu_slots(target.as_deref())?;
+                let Some(architecture) = machine.gdb_architecture(&cpus)
                     .filter(|_| session.named_machines.detached.is_empty()) else {
                     return Err("unsupported GDB target: requires homogeneous RISC-V or AArch32 CPUs".into());
                 };
-                if session.gdb_server.is_some() {
-                    return Err("GDB server is already running".into());
+                if let Some(server) = &mut session.gdb_server {
+                    server.add_cpus(*port, architecture, cpus)?;
+                } else {
+                    session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture, cpus)
+                        .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
                 }
-                session.gdb_server = Some(crate::gdb_remote::Server::bind(*port, architecture)
-                    .map_err(|error| format!("could not start GDB server on port {port}: {error}"))?);
                 Ok(None)
             }
             Action::GdbLogging(port, enabled) => {
@@ -5957,13 +5959,23 @@ fn execute(
             }
             Some(Action::LastLog(count))
         }
-        ["machine", "StartGdbServer", port] | ["machine", "StartGdbServer", port, "cpuCluster=\"all\""] => {
+        ["machine", "StartGdbServer", port, options @ ..] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
                 .map_err(|_| "GDB server port out of range")?;
             if port == 0 {
                 return Err("GDB server requires a nonzero port".into());
             }
-            Some(Action::StartGdbServer(port))
+            let target = match options {
+                [] | ["cpuCluster=\"all\""] => None,
+                [autostart, cpu] => {
+                    if !parse_tester_bool(resolve(autostart)?)? {
+                        return Err("unsupported GDB server without autostart".into());
+                    }
+                    Some(resolve(cpu)?.to_owned())
+                }
+                _ => return Err("unsupported GDB server options".into()),
+            };
+            Some(Action::StartGdbServer(port, target))
         }
         ["machine", "EnableGdbLogging", port, value] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
@@ -7386,7 +7398,7 @@ fn execute(
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
-                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(_) | Action::StopGdbServer | Action::GdbLogging(..) | Action::CpuPaused(..) | Action::CpuWait(..)
+                        | Action::ReadCpuPc(_) | Action::CpuHalted(..) | Action::ClusterHalted(..) | Action::StartGdbServer(..) | Action::StopGdbServer | Action::GdbLogging(..) | Action::CpuPaused(..) | Action::CpuWait(..)
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)

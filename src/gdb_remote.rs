@@ -6,6 +6,7 @@ use crate::machine::Machine;
 
 pub(crate) struct Server {
     listener: TcpListener,
+    cpus: Vec<usize>,
     logging: bool,
     client: Option<Client>,
     architecture: Architecture,
@@ -18,6 +19,7 @@ struct Client {
     running: bool,
     logging: bool,
     selected: usize,
+    cpus: Vec<usize>,
     continue_cpu: Option<usize>,
     watchpoints: Vec<Watchpoint>,
     breakpoints: std::collections::BTreeSet<u64>,
@@ -112,10 +114,24 @@ impl Architecture {
 }
 
 impl Server {
-    pub(crate) fn bind(port: u16, architecture: Architecture) -> io::Result<Self> {
+    pub(crate) fn bind(port: u16, architecture: Architecture, cpus: Vec<usize>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, client: None, architecture, logging: false })
+        Ok(Self { listener, client: None, architecture, cpus, logging: false })
+    }
+
+    pub(crate) fn add_cpus(&mut self, port: u16, architecture: Architecture, cpus: Vec<usize>) -> Result<(), String> {
+        if self.listener.local_addr().map_err(|error| error.to_string())?.port() != port
+            || self.architecture != architecture || self.client.is_some()
+        {
+            return Err("adding GDB CPUs requires a matching server without a connected client".into());
+        }
+        for cpu in cpus {
+            if !self.cpus.contains(&cpu) {
+                self.cpus.push(cpu);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_logging(&mut self, port: u16, enabled: bool) -> Result<(), String> {
@@ -130,7 +146,7 @@ impl Server {
     }
 
     pub(crate) fn poll(&mut self, machine: &mut Machine) {
-        if machine.gdb_architecture() != Some(self.architecture) {
+        if machine.gdb_architecture(&self.cpus) != Some(self.architecture) {
             self.client = None;
             return;
         }
@@ -140,7 +156,7 @@ impl Server {
             }
             machine.set_monitor_active(false);
             self.client = Some(Client {
-                stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, continue_cpu: None,
+                stream, input: Vec::new(), output: Vec::new(), running: false, logging: self.logging, selected: 0, cpus: self.cpus.clone(), continue_cpu: None,
                 watchpoints: Vec::new(),
                 breakpoints: std::collections::BTreeSet::new(), architecture: self.architecture,
             });
@@ -223,7 +239,7 @@ impl Client {
                 let (verb, slot) = match action.split_once(':') {
                     Some((verb, thread)) if !matches!(thread, "-1" | "0") => {
                         let slot = thread_slot(thread)?;
-                        machine.gdb_cpu_name(slot).ok_or(())?;
+                        machine.gdb_cpu_name(*self.cpus.get(slot).ok_or(())?).ok_or(())?;
                         (verb, Some(slot))
                     }
                     Some((verb, _)) => (verb, None),
@@ -242,10 +258,13 @@ impl Client {
             }
             if let Some(&first) = steps.first() {
                 for slot in steps {
-                    let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
-                    machine.monitor_step_native_cpu(&cpu, 1, &mut io::sink()).map_err(|_| ())?;
+                    let (result, hit) = self.run_cpu(machine, slot, 1);
+                    result.map_err(|_| ())?;
+                    if let Some(hit) = hit {
+                        return Ok(Some(self.watch_reply(slot, hit)));
+                    }
                 }
-                return Ok(Some(self.stop_reply(first, machine.hart_count())));
+                return Ok(Some(self.stop_reply(first, self.cpus.len())));
             }
             self.continue_cpu = resume.ok_or(())?;
             self.running = true;
@@ -254,7 +273,7 @@ impl Client {
         if let Some(thread) = body.strip_prefix("Hg").or_else(|| body.strip_prefix("Hc")) {
             let slot = if matches!(thread, "-1" | "0") { None } else {
                 let slot = thread_slot(thread)?;
-                machine.gdb_cpu_name(slot).ok_or(())?;
+                machine.gdb_cpu_name(*self.cpus.get(slot).ok_or(())?).ok_or(())?;
                 Some(slot)
             };
             if body.starts_with("Hg") {
@@ -265,15 +284,28 @@ impl Client {
             return Ok(Some("OK".into()));
         }
         if let Some(thread) = body.strip_prefix("qThreadExtraInfo,") {
-            let name = machine.gdb_cpu_name(thread_slot(thread)?).ok_or(())?;
+            let name = machine.gdb_cpu_name(*self.cpus.get(thread_slot(thread)?).ok_or(())?).ok_or(())?;
             return Ok(Some(name.bytes().map(|byte| format!("{byte:02x}")).collect()));
         }
         if let Some(thread) = body.strip_prefix('T') {
-            machine.gdb_cpu_name(thread_slot(thread)?).ok_or(())?;
+            machine.gdb_cpu_name(*self.cpus.get(thread_slot(thread)?).ok_or(())?).ok_or(())?;
             return Ok(Some("OK".into()));
         }
+        if let Some(address) = body.strip_prefix('s') {
+            let slot = self.continue_cpu.unwrap_or(self.selected);
+            let cpu = machine.gdb_cpu_name(*self.cpus.get(slot).ok_or(())?).ok_or(())?.to_owned();
+            if !address.is_empty() {
+                machine.monitor_named_register(&cpu, "pc", Some(hex_address(address)?)).map_err(|_| ())?;
+            }
+            let (result, hit) = self.run_cpu(machine, slot, 1);
+            result.map_err(|_| ())?;
+            return Ok(Some(match hit {
+                Some(hit) => self.watch_reply(slot, hit),
+                None => self.stop_reply(slot, self.cpus.len()),
+            }));
+        }
         if let Some(address) = body.strip_prefix('c') {
-            let cpu = machine.gdb_cpu_name(self.continue_cpu.unwrap_or(self.selected)).ok_or(())?.to_owned();
+            let cpu = machine.gdb_cpu_name(self.cpus[self.continue_cpu.unwrap_or(self.selected)]).ok_or(())?.to_owned();
             if !address.is_empty() {
                 machine.monitor_named_register(&cpu, "pc", Some(hex_address(address)?)).map_err(|_| ())?;
             }
@@ -314,13 +346,19 @@ impl Client {
             }
             return Ok(Some("OK".into()));
         }
-        command(machine, self.architecture, self.selected, body).map(Some)
+        if body == "qC" {
+            return Ok(Some(format!("QC{:x}", self.selected + 1)));
+        }
+        if body == "qfThreadInfo" {
+            let ids = (1..=self.cpus.len()).map(|id| format!("{id:x}")).collect::<Vec<_>>().join(",");
+            return Ok(Some(format!("m{ids}")));
+        }
+        command(machine, self.architecture, self.cpus[self.selected], body).map(Some)
     }
 
     fn run_slice(&mut self, machine: &mut Machine) -> Option<String> {
         let batch = if self.breakpoints.is_empty() && self.watchpoints.is_empty() { 1024 } else { 1 };
-        let mut output = io::sink();
-        let harts = machine.hart_count();
+        let harts = self.cpus.len();
         for _ in 0..(1024 / batch) {
             let mut progressed = false;
             for offset in 0..harts {
@@ -328,25 +366,20 @@ impl Client {
                 if self.continue_cpu.is_some_and(|selected| selected != slot) {
                     continue;
                 }
-                let cpu = machine.gdb_cpu_name(slot)?.to_owned();
-                if machine.hart_mut(slot).monitor_halted {
+                if machine.hart_mut(self.cpus[slot]).monitor_halted {
                     continue;
                 }
-                if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
+                if self.breakpoints.contains(&machine.hart_mut(self.cpus[slot]).program_counter()) {
                     return Some(self.stop_reply(slot, harts));
                 }
-                machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
-                let result = machine.monitor_step_native_cpu(&cpu, batch, &mut output);
-                self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
-                if let Some((address, kind)) = machine.bus.gdb_watch_hit.take() {
-                    self.selected = slot;
-                    let cause = match kind { 2 => "watch", 3 => "rwatch", _ => "awatch" };
-                    return Some(format!("T05thread:{:x};{cause}:{address:x};", slot + 1));
+                let (result, hit) = self.run_cpu(machine, slot, batch);
+                if let Some(hit) = hit {
+                    return Some(self.watch_reply(slot, hit));
                 }
                 match result {
                     Ok((crate::machine::Stop::Limit, count)) => {
                         progressed |= count != 0;
-                        if self.breakpoints.contains(&machine.hart_mut(slot).program_counter()) {
+                        if self.breakpoints.contains(&machine.hart_mut(self.cpus[slot]).program_counter()) {
                             return Some(self.stop_reply(slot, harts));
                         }
                     }
@@ -359,6 +392,24 @@ impl Client {
             }
         }
         None
+    }
+
+    fn run_cpu(
+        &mut self, machine: &mut Machine, slot: usize, steps: u64,
+    ) -> (Result<(crate::machine::Stop, u64), String>, Option<(u64, u8)>) {
+        let Some(cpu) = machine.gdb_cpu_name(self.cpus[slot]).map(str::to_owned) else {
+            return (Err(format!("invalid GDB CPU slot {slot}")), None);
+        };
+        machine.bus.gdb_watchpoints = std::mem::take(&mut self.watchpoints);
+        let result = machine.monitor_step_native_cpu(&cpu, steps, &mut io::sink());
+        self.watchpoints = std::mem::take(&mut machine.bus.gdb_watchpoints);
+        (result, machine.bus.gdb_watch_hit.take())
+    }
+
+    fn watch_reply(&mut self, slot: usize, (address, kind): (u64, u8)) -> String {
+        self.selected = slot;
+        let cause = match kind { 2 => "watch", 3 => "rwatch", _ => "awatch" };
+        format!("T05thread:{:x};{cause}:{address:x};", slot + 1)
     }
 
     fn stop_reply(&mut self, slot: usize, harts: usize) -> String {
@@ -471,8 +522,6 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
     match body {
         "?" => return Ok("S05".into()),
         "qAttached" => return Ok("1".into()),
-        "qC" => return Ok(format!("QC{:x}", slot + 1)),
-        "qfThreadInfo" => return Ok(format!("m{}", (1..=machine.hart_count()).map(|id| format!("{id:x}")).collect::<Vec<_>>().join(","))),
         "qsThreadInfo" => return Ok("l".into()),
         "D" => return Ok("OK".into()),
         "g" => {
@@ -551,14 +600,6 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
                 }
                 Ok(output)
             }
-        }
-        "s" => {
-            let cpu = machine.gdb_cpu_name(slot).ok_or(())?.to_owned();
-            if !arguments.is_empty() {
-                machine.monitor_named_register(&cpu, "pc", Some(hex_address(arguments)?)).map_err(|_| ())?;
-            }
-            machine.monitor_step_native_cpu(&cpu, 1, &mut io::sink()).map_err(|_| ())?;
-            Ok("S05".into())
         }
         _ => Ok(String::new()),
     }

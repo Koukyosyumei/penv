@@ -1597,7 +1597,7 @@ impl Machine {
         }
     }
 
-    pub(crate) fn gdb_architecture(&self) -> Option<crate::gdb_remote::Architecture> {
+    pub(crate) fn gdb_architecture(&self, slots: &[usize]) -> Option<crate::gdb_remote::Architecture> {
         use crate::gdb_remote::Architecture;
         let architecture = |hart: &Hart| {
             if hart.name.is_none() || hart.arm64.is_some() || hart.thumb.is_some() || hart.csr.embedded_base {
@@ -1610,9 +1610,23 @@ impl Machine {
                 None => Architecture::Rv32,
             })
         };
-        let primary = architecture(&self.primary)?;
-        (!self.cpu_less && self.secondary.iter().all(|hart| architecture(hart) == Some(primary)))
-            .then_some(primary)
+        let mut architectures = slots.iter().map(|&slot| {
+            let hart = if slot == 0 { &self.primary } else { self.secondary.get(slot - 1)? };
+            architecture(hart)
+        });
+        let primary = architectures.next()??;
+        (!self.cpu_less && architectures.all(|arch| arch == Some(primary))).then_some(primary)
+    }
+
+    pub(crate) fn gdb_cpu_slots(&mut self, target: Option<&str>) -> Result<Vec<usize>, String> {
+        if let Some(target) = target {
+            if let Ok(hart) = self.named_hart(target) {
+                return Ok(vec![hart.slot]);
+            }
+            let members = self.monitor_cluster_members(target)?;
+            return members.iter().map(|cpu| self.named_hart(cpu).map(|hart| hart.slot)).collect();
+        }
+        Ok((0..self.hart_count()).collect())
     }
 
     pub(crate) fn gdb_cpu_name(&self, slot: usize) -> Option<&str> {
