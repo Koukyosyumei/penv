@@ -2,6 +2,7 @@
 mod pmsa;
 pub(crate) mod private_timer;
 pub(crate) mod cadence_ttc;
+pub(crate) mod scu;
 mod snapshot;
 
 use std::io::Write;
@@ -897,6 +898,19 @@ impl Cpu {
         self.access_cp15(key, value)
             .map(|reply| reply.map(u64::from))
             .ok_or_else(|| format!("unknown AArch32 system register {name:?}"))
+    }
+
+    pub(crate) fn monitor_exception_vector(&mut self, cpu: &str, value: Option<u32>) -> Option<u32> {
+        let Some(value) = value else {
+            return Some(self.vbar);
+        };
+        if self.vbar != value && matches!(self.profile, Profile::RealTime) && !matches!(value, 0 | 0xffff_0000) {
+            crate::monitor_log::record(1, &format!(
+                "{cpu}: Successfully set ExceptionVectorAddress to 0x{value:X} on a CPU supporting neither VBAR nor VTOR; such customization might not be possible on hardware."
+            ));
+        }
+        self.vbar = value;
+        None
     }
 
     fn access_cp15(&mut self, key: u32, value: Option<u32>) -> Option<Option<u32>> {

@@ -50,6 +50,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
     let mut cpu_controllers = Vec::new();
     let mut tcm = Vec::new();
     let mut r5_tcm = Vec::new();
+    let mut signals_connections = Vec::new();
     for (hart, entry) in cpus.iter().enumerate() {
         let cluster = cluster_path(entries, entry)?;
         let (properties, init) = split_init(entry);
@@ -63,6 +64,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 "mpuHyperRegionsCount",
                 "cpuId",
                 "genericInterruptController",
+                "signalsUnit",
             ],
         )?;
         let mut cpu_controller = controller.map(|entry| entry.name.as_str());
@@ -78,6 +80,15 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 "mpuHyperRegionsCount" => {
                     hypervisor_regions =
                         number(value).map_err(|error| entry.error(&error))? as usize
+                }
+                "signalsUnit" => {
+                    let unit = entries.iter().find(|candidate| candidate.name == value
+                        && candidate.model == "Miscellaneous.CortexR8SignalsUnit")
+                        .ok_or_else(|| entry.error("unknown Cortex-R8 signals unit"))?;
+                    if entry.model != "CPU.ARMv7R" || !fields.contains(&("cpuType", "\"cortex-r8\"")) {
+                        return Err(entry.error("signals unit requires a Cortex-R8 CPU"));
+                    }
+                    signals_connections.push((hart, unit));
                 }
                 "genericInterruptController" => {
                     if !entries.iter().any(|entry| entry.name == value
@@ -170,6 +181,34 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
         match entry.model.as_str() {
             "CPU.ARMv7A" | "CPU.ARMv7R" | "CPU.ARMv8R" | "CPU.ARMv8A" => {}
             "CPU.Cluster" => {}
+            "Miscellaneous.CortexR8SignalsUnit" => {
+                let fields = keys_in(entry, &entry.body, &["snoopControlUnit"])?;
+                if entry.registration.as_deref() != Some("sysbus") || !fields.iter().any(|&(_, name)| {
+                    entries.iter().any(|scu| scu.name == name && scu.model == "Miscellaneous.ArmSnoopControlUnit")
+                }) {
+                    return Err(entry.error("Cortex-R8 signals unit requires a bus and SCU"));
+                }
+            }
+            "Miscellaneous.ArmSnoopControlUnit" => {
+                let fields = keys_in(entry, &entry.body, &["smpMask"])?;
+                let smp_mask = fields.first().map_or(Ok(0xff), |&(_, value)| number(value))
+                    .map_err(|error| entry.error(&error))?;
+                let mut slots: Vec<_> = signals_connections.iter().filter_map(|&(slot, unit)| {
+                    unit.body.iter().any(|(_, line)| {
+                        line.split_once(':').is_some_and(|(key, value)| {
+                            key.trim() == "snoopControlUnit" && value.trim() == entry.name
+                        })
+                    }).then_some(slot)
+                }).collect();
+                if slots.is_empty() {
+                    slots.extend(0..cpus.len());
+                    slots.sort_by_key(|&slot| affinities[slot]);
+                }
+                slots.truncate(4);
+                machine.bus.map_arm_scu(crate::arm32::scu::SnoopControlUnit::new(
+                    entry.address()?, slots, smp_mask,
+                )).map_err(|error| entry.error(&error))?;
+            }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
                 map_memory(&mut machine, entry, &mut tcm, &mut r5_tcm)?;
                 mapped = true;

@@ -7171,7 +7171,7 @@ fn execute(
             let level = level.first().map(|level| resolve(level).map(unquote).map(str::to_owned)).transpose()?;
             Some(Action::ArmExceptionState(resolve(target)?.trim_start_matches("sysbus.").into(), *property == "SecurityState", level))
         }
-        [target, property @ ("SP" | "CPSR"), value @ ..]
+        [target, property @ ("SP" | "CPSR" | "ExceptionVectorAddress"), value @ ..]
             if (boot.started || boot.has_platform()) && value.len() <= 1 =>
         {
             let value = value.first()

@@ -510,6 +510,7 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    arm_scus: Vec<crate::arm32::scu::SnoopControlUnit>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
     miv_gpios: Vec<crate::miv::Gpio>,
     miv_timers: Vec<crate::miv::Timer>,
@@ -3599,6 +3600,9 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.arm_scus.iter().any(|scu| {
+                overlaps_range(start, end, scu.base, crate::arm32::scu::SnoopControlUnit::SIZE)
+            })
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
@@ -4100,6 +4104,12 @@ impl Bus {
             let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
             Some((gic, cpu, kind, offset))
         })
+    }
+
+    pub(crate) fn map_arm_scu(&mut self, scu: crate::arm32::scu::SnoopControlUnit) -> Result<(), String> {
+        self.check_peripheral_range(scu.base, crate::arm32::scu::SnoopControlUnit::SIZE)?;
+        self.arm_scus.push(scu);
+        Ok(())
     }
 
     pub(crate) fn map_cadence_ttc(&mut self, timer: crate::arm32::cadence_ttc::CadenceTtc) -> Result<(), String> {
@@ -7678,7 +7688,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -8847,6 +8857,12 @@ impl Bus {
                 return Ok(timer.read(offset));
             }
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((scu, offset)) = self.arm_scus.iter()
+                .find_map(|scu| scu.offset(address).map(|offset| (scu, offset)))
+        {
+            return Ok(scu.read(offset));
+        }
         if N == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
             let slot = self.guest_access.map_or(0, |(slot, _)| slot);
             let now = self.monitor_time_ns(self.uart_clock_step);
@@ -9878,6 +9894,13 @@ impl Bus {
                 timer.write(offset, value);
                 return Ok(());
             }
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((scu, offset)) = self.arm_scus.iter_mut()
+                .find_map(|scu| scu.offset(address).map(|offset| (scu, offset)))
+        {
+            scu.write(offset, value, self.guest_access.map(|(slot, _)| slot));
+            return Ok(());
         }
         if width == 4 && address.is_multiple_of(4) && !self.arm_private_timers.is_empty() {
             let slot = self.guest_access.map_or(0, |(slot, _)| slot);

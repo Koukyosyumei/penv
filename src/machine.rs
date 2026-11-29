@@ -853,6 +853,10 @@ impl Machine {
         if let Some(cpu) = &mut hart.arm64 {
             return cpu.monitor_register(&register, value);
         }
+        if register == "exceptionvectoraddress" && let Some(cpu) = &mut hart.arm32 {
+            let value = value.map(u32::try_from).transpose().map_err(|_| "exception vector address exceeds ARMv7 width")?;
+            return Ok(cpu.monitor_exception_vector(name, value).map(u64::from));
+        }
         if hart.arm32.is_some() {
             let index = match register.as_str() {
                 "sp" => Some(13), "lr" => Some(14), "pc" => Some(15), "cpsr" | "xpsr" => Some(25),
