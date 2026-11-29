@@ -1937,6 +1937,10 @@ impl Cpu {
     }
 
     fn has_vfp(&self) -> bool {
+        self.has_neon() || self.model == "arm926ej-s"
+    }
+
+    fn has_neon(&self) -> bool {
         self.is_v8r() || matches!(self.model.as_str(), "cortex-r5f" | "cortex-r8"
             | "cortex-a7" | "cortex-a9" | "cortex-a15")
     }
@@ -1944,7 +1948,8 @@ impl Cpu {
     fn floating_point_enabled(&self) -> bool {
         let mode = self.cpsr & 31;
         let access = (self.cpacr >> 20) & 15;
-        self.fpexc & (1 << 30) != 0 && (mode == 0x1a || access == 15 || mode != 0x10 && access == 5)
+        self.fpexc & (1 << 30) != 0
+            && (self.model == "arm926ej-s" || mode == 0x1a || access == 15 || mode != 0x10 && access == 5)
     }
 
     fn simd_modified_immediate(&mut self, instruction: u32) -> bool {
@@ -2238,13 +2243,15 @@ impl Cpu {
             (1 + usize::from(double), updated)
         } else if rn != 15
             && ((!pre && up) || (pre && !up && writeback))
-            && (!double || immediate.is_multiple_of(2))
+            && (!double || immediate.is_multiple_of(2) || self.model == "arm926ej-s")
         {
-            (immediate as usize, if up { base } else { updated })
+            let words = if double { immediate & !1 } else { immediate };
+            (words as usize, if up { base } else { updated })
         } else {
             return Ok(Some(self.undefined(pc.wrapping_add(4), registers)));
         };
-        if count == 0 || first + count > if double { 64 } else { 32 } {
+        let register_words = if double && self.model != "arm926ej-s" { 64 } else { 32 };
+        if count == 0 || first + count > register_words {
             return Ok(Some(self.undefined(pc.wrapping_add(4), registers)));
         }
         let access = if load {
@@ -2287,11 +2294,14 @@ impl Cpu {
     ) -> u32 {
         let rn = ((instruction >> 16) & 15) as usize;
         let rd = ((instruction >> 12) & 15) as usize;
-        if self.cpsr & 31 == 0x10 || rd == 15 {
+        let read = instruction & (1 << 20) != 0;
+        let legacy = self.model == "arm926ej-s";
+        if rd == 15 || self.cpsr & 31 == 0x10 && !(legacy && rn == 0 && read) {
             return self.undefined(next, registers);
         }
-        if instruction & (1 << 20) != 0 {
+        if read {
             registers[rd] = match rn {
+                0 if legacy => 0x4101_1090,
                 0 => 0x4103_4023,
                 5 => 0x0000_0043,
                 6 => 0x1211_1111,
@@ -2721,7 +2731,7 @@ impl Cpu {
             if instruction & 0xfe5f_ffe0 == 0xf84d_0500 || instruction & 0xfe50_ffff == 0xf810_0a00
             {
                 next = self.arm_exception_frame(instruction, next, registers, bus, slot, output)?;
-            } else if self.has_vfp() && instruction & 0xff90_0000 == 0xf400_0000 {
+            } else if self.has_neon() && instruction & 0xff90_0000 == 0xf400_0000 {
                 if !self.floating_point_enabled() {
                     next = self.undefined(next, registers);
                 } else if let Some(vector) = self.simd_structure_transfer(
@@ -2729,11 +2739,11 @@ impl Cpu {
                 )? {
                     next = vector;
                 }
-            } else if self.has_vfp() && Self::is_simd_data_operation(instruction) {
+            } else if self.has_neon() && Self::is_simd_data_operation(instruction) {
                 if !self.floating_point_enabled() || !self.simd_data_processing(instruction) {
                     next = self.undefined(next, registers);
                 }
-            } else if self.has_vfp() && instruction & 0xfeb8_0090 == 0xf280_0010 {
+            } else if self.has_neon() && instruction & 0xfeb8_0090 == 0xf280_0010 {
                 if !self.floating_point_enabled() || !self.simd_modified_immediate(instruction) {
                     next = self.undefined(next, registers);
                 }
@@ -3197,23 +3207,18 @@ impl Cpu {
                         next = self.undefined(next, registers);
                     }
                 }
-                _ if self.model == "arm926ej-s" && instruction & 0x0000_0e00 == 0x0000_0a00
-                    && instruction & 0x0c00_0000 == 0x0c00_0000 =>
-                {
-                    next = self.undefined(next, registers);
-                }
                 _ if instruction & 0x0fef_0fff == 0x0ee8_0a10
                     || self.has_vfp() && instruction & 0x0fe0_0fff == 0x0ee0_0a10
                         && matches!(rn, 0 | 5..=7) =>
                 {
                     next = self.vfp_system_transfer(instruction, next, registers);
                 }
-                _ if self.has_vfp() && instruction & 0x0f90_0f5f == 0x0e80_0b10 => {
+                _ if self.has_neon() && instruction & 0x0f90_0f5f == 0x0e80_0b10 => {
                     if !self.floating_point_enabled() || !self.simd_duplicate_register(instruction, registers) {
                         next = self.undefined(next, registers);
                     }
                 }
-                _ if self.has_vfp() && instruction & 0x0f00_0f1f == 0x0e00_0b10 => {
+                _ if self.has_neon() && instruction & 0x0f00_0f1f == 0x0e00_0b10 => {
                     if !self.floating_point_enabled() || !self.simd_lane_transfer(instruction, registers) {
                         next = self.undefined(next, registers);
                     }
