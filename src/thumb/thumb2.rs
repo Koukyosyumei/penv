@@ -212,6 +212,40 @@ impl Thumb {
                     self.store_exclusive::<2>(bus, r[rn], r[rt], output)?
                 };
             }
+            0xe8d0..=0xe8de if (self.cortex_m33 || self.armv81m) && !matches!(rt, 13 | 15)
+                && matches!(low & 0xfff, 0xf8f | 0xf9f | 0xfaf | 0xfcf | 0xfdf | 0xfef) =>
+            {
+                let address = r[rn];
+                r[rt] = match low & 0xf0 {
+                    0x80 => self.data_read::<1>(bus, address)?,
+                    0x90 => self.data_read::<2>(bus, address)?,
+                    0xa0 => self.data_read::<4>(bus, address)?,
+                    0xc0 => self.load_exclusive::<1>(bus, address)?,
+                    0xd0 => self.load_exclusive::<2>(bus, address)?,
+                    _ => self.load_exclusive::<4>(bus, address)?,
+                };
+            }
+            0xe8c0..=0xe8ce if (self.cortex_m33 || self.armv81m) && !matches!(rt, 13 | 15)
+                && matches!(low & 0xfff, 0xf8f | 0xf9f | 0xfaf) =>
+            {
+                let width = match low & 0xf0 {
+                    0x80 => 1,
+                    0x90 => 2,
+                    _ => 4,
+                };
+                self.data_write(bus, r[rn], width, r[rt], output)?;
+            }
+            0xe8c0..=0xe8ce if (self.cortex_m33 || self.armv81m) && !matches!(rt, 13 | 15)
+                && !matches!(rm, 13 | 15) && rm != rn && rm != rt
+                && matches!(low & 0xff0, 0xfc0 | 0xfd0 | 0xfe0) =>
+            {
+                let address = r[rn];
+                r[rm] = match low & 0xf0 {
+                    0xc0 => self.store_exclusive::<1>(bus, address, r[rt], output)?,
+                    0xd0 => self.store_exclusive::<2>(bus, address, r[rt], output)?,
+                    _ => self.store_exclusive::<4>(bus, address, r[rt], output)?,
+                };
+            }
             0xe850..=0xe85e if low & 0xf00 == 0xf00 && !matches!(rt, 13 | 15) => {
                 let address = r[rn].wrapping_add((low & 0xff) * 4);
                 r[rt] = self.load_exclusive::<4>(bus, address)?;
