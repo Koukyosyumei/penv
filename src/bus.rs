@@ -10219,6 +10219,9 @@ impl Bus {
 
     pub fn clear_reservation(&mut self, hart: usize) {
         self.reservations[hart] = None;
+        if let Some(slot) = self.active_scoped_nvic {
+            self.rv64_reservations[slot] = None;
+        }
     }
 
     fn canonical_ram_address(&self, address: u32, width: usize) -> Option<u32> {
@@ -10315,6 +10318,11 @@ impl Bus {
         if address as usize % N != 0 {
             return Err(BusError::Misaligned(address, N).to_string());
         }
+        if let Some(slot) = self.active_scoped_nvic {
+            let value = self.thumb_read::<N>(address)?;
+            self.reserve64(slot, u64::from(address), u64::from(address), N);
+            return Ok(value);
+        }
         let canonical = self.canonical_ram_address(address, N);
         let value = if N == 4 && (self.f4_rcc.is_some() || self.h7_network_control.is_some()) {
             self.read::<N>(address)
@@ -10335,6 +10343,15 @@ impl Bus {
         self.check_thumb_access(address, N, true, false)?;
         if address as usize % N != 0 {
             return Err(BusError::Misaligned(address, N).to_string());
+        }
+        if let Some(slot) = self.active_scoped_nvic {
+            let address64 = u64::from(address);
+            let reserved = self.take_reservation64(slot);
+            if !self.matches_reservation64(slot, reserved, address64, address64, N) {
+                return Ok(1);
+            }
+            self.thumb_write(address, N, value, output)?;
+            return Ok(0);
         }
         let canonical = self
             .canonical_ram_address(address, N)

@@ -53,6 +53,7 @@ pub(super) const REGISTERS: &[(&str, u32)] = &[
     ("ID_AA64ISAR0_EL1", 0xd538_0600),
     ("ID_AA64ISAR1_EL1", 0xd538_0620),
     ("ID_AA64ISAR2_EL1", 0xd538_0640),
+    ("ID_AA64ISAR3_EL1", 0xd538_0660),
     ("ID_AA64AFR0_EL1", 0xd538_0580),
     ("ID_AA64AFR1_EL1", 0xd538_05a0),
     ("DBGAUTHSTATUS_EL1", 0xd530_7ec0),
@@ -667,7 +668,7 @@ impl System {
                 return Some(Ok(Some(bits ^ (bits >> 31))));
             }
             0xd538_0620 => return Some(read_only(0, value)),
-            0xd538_0640 => return Some(read_only(0, value)),
+            0xd538_0640 | 0xd538_0660 => return Some(read_only(0, value)),
             0xd538_0580 => return Some(read_only(0, value)),
             0xd538_05a0 => return Some(read_only(0, value)),
             0xd530_7ec0 => return Some(read_only(0, value)),
