@@ -1,12 +1,15 @@
 //! Integer execution in the A64 instruction set.
 use crate::{bus::Bus, machine::Step};
 
+pub(crate) mod timer;
+
 #[derive(Clone, Default)]
 pub(crate) struct Cpu {
     pub pc: u64,
     x: [u64; 31],
     sp: u64,
     nzcv: u8,
+    pub(crate) timer: Option<timer::Timer>,
 }
 
 impl Cpu {
@@ -80,6 +83,18 @@ impl Cpu {
     }
 
     pub(crate) fn step(&mut self, bus: &mut Bus, slot: usize) -> Result<Step, String> {
+        let timer_now = self
+            .timer
+            .as_ref()
+            .map(|_| bus.monitor_time_ns(bus.uart_clock_step));
+        if let Some(timer) = &self.timer
+            && let Some(now) = timer_now
+            && let Some((gic, local)) = bus.arm_gic_for_cpu_mut(slot)
+        {
+            for (pin, asserted) in timer.interrupts(now) {
+                gic.set_private(local, pin, asserted);
+            }
+        }
         let instruction = self.fetch(bus, slot)?;
         let rd = instruction & 31;
         let rn = (instruction >> 5) & 31;
@@ -90,6 +105,20 @@ impl Cpu {
             0xd503201f => {} // NOP
             word if word & 0xffff_f0ff == 0xd503_305f => {
                 bus.take_reservation64(slot); // CLREX
+            }
+            word if word & 0xffd0_0000 == 0xd510_0000 => {
+                let read = word & (1 << 21) != 0;
+                let input = (!read).then(|| self.read(rd, false));
+                let Some(reply) =
+                    self.timer.as_mut().zip(timer_now).and_then(|(timer, now)| {
+                        timer.access((word | (1 << 21)) & !31, now, input)
+                    })
+                else {
+                    return Err(self.unsupported(word));
+                };
+                if let Some(value) = reply {
+                    self.write(rd, value, true, false);
+                }
             }
             word if word & 0x7c00_0000 == 0x1400_0000 => {
                 if wide {

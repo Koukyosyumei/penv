@@ -335,13 +335,16 @@ fn map_timer(
         .map_err(|error| entry.error(&error))?;
     let mut frequency = None;
     let mut default_frequency = None;
-    let mut interrupts = [None; 3];
+    let aarch64 = machine.hart_mut(slot).arm64.is_some();
+    let mut interrupts = [None; 5];
     for (_, line) in &entry.body {
         if let Some((signal, destination)) = line.split_once("->") {
             let channel = match signal.trim() {
                 "EL1PhysicalTimerIRQ" | "PL1PhysicalTimerIRQ" => 0,
                 "EL1VirtualTimerIRQ" | "VirtualTimerIRQ" => 1,
                 "NonSecureEL2PhysicalTimerIRQ" | "PL2PhysicalTimerIRQ" => 2,
+                "EL3PhysicalTimerIRQ" if aarch64 => 3,
+                "NonSecureEL2VirtualTimerIRQ" if aarch64 => 4,
                 _ => return Err(entry.error("unsupported generic timer output")),
             };
             let (target, input) = destination
@@ -376,6 +379,13 @@ fn map_timer(
     }
     let frequency =
         frequency.ok_or_else(|| entry.error("generic timer requires a positive frequency"))?;
+    if let Some(cpu) = machine.hart_mut(slot).arm64.as_mut() {
+        if cpu.timer.is_some() {
+            return Err(entry.error("CPU already has a generic timer"));
+        }
+        cpu.timer = Some(crate::arm64::timer::Timer::new(frequency, default_frequency.unwrap_or(0), interrupts));
+        return Ok(());
+    }
     let cpu = machine
         .hart_mut(slot)
         .arm32
@@ -387,7 +397,7 @@ fn map_timer(
     cpu.timer = Some(GenericTimer::new(
         frequency,
         default_frequency.unwrap_or(0),
-        interrupts,
+        [interrupts[0], interrupts[1], interrupts[2]],
     ));
     Ok(())
 }
