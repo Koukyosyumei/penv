@@ -1039,6 +1039,7 @@ enum Action {
     CadenceI2cMax30208(String, u16),
     GpioOverlay(Vec<(String, u8, String, u8)>),
     Pl330Overlay(u32),
+    SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
     XilinxLedOverlay(String, String, u8),
     RamOverlay(String, Option<String>, u64, u32),
     ExternalPmpOverlay(String, String, usize),
@@ -2373,6 +2374,9 @@ fn run_commands<'a>(
                 session.attach_external_pmp(machine, cpu, name, *entries).map(|()| None),
             Action::XilinxLedOverlay(parent, name, pin) => {
                 machine.bus.add_xilinx_gpio_led(parent, name, *pin, false).map(|()| None)
+            }
+            Action::SpiFlashOverlay(parent, chip_select, model, size) => {
+                machine.bus.attach_cadence_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
             }
             Action::Pl330Overlay(base) => {
                 let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
@@ -5701,6 +5705,48 @@ fn parse_reset_hooks(mut commands: &str, hooks: &mut Vec<ResetHook>) -> Result<(
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [flash, backing] = entries.as_slice()
+        && matches!(flash.model.as_str(), "SPI.Micron_MT25Q" | "SPI.Cypress_S25H")
+        && backing.model == "Memory.MappedMemory" && backing.registration.is_none()
+    {
+        use crate::arm32::spi_nor::Model;
+        let (parent, chip_select) = flash.registration.as_deref().and_then(|value| value.split_once(' '))
+            .ok_or("SPI flash requires a controller and chip select")?;
+        let chip_select = crate::parse_address(chip_select.trim())? as usize;
+        let [(_, size)] = backing.body.as_slice() else {
+            return Err("SPI flash memory requires a size".into());
+        };
+        let size = crate::parse_address(size.strip_prefix("size:").ok_or("expected SPI flash size")?.trim())?;
+        let mut memory = None;
+        let mut extended_id = 0;
+        let mut family = 0x2b;
+        for (_, property) in &flash.body {
+            let (name, value) = property.split_once(':').ok_or("invalid SPI flash property")?;
+            match (flash.model.as_str(), name.trim()) {
+                (_, "underlyingMemory") if memory.is_none() => memory = Some(value.trim()),
+                ("SPI.Micron_MT25Q", "extendedDeviceId") => {
+                    extended_id = u8::try_from(crate::parse_address(value.trim())?).map_err(|_| "SPI flash extended ID exceeds one byte")?;
+                }
+                ("SPI.Cypress_S25H", "memoryFamily") => {
+                    family = match value.trim().rsplit('.').next() {
+                        Some("HS_T") => 0x2b,
+                        Some("HL_T") => 0x2a,
+                        _ => return Err("unknown Cypress SPI flash family".into()),
+                    };
+                }
+                _ => return Err("unsupported SPI flash property".into()),
+            }
+        }
+        if memory != Some(backing.name.as_str()) {
+            return Err("SPI flash references a different memory object".into());
+        }
+        let model = if flash.model == "SPI.Micron_MT25Q" {
+            Model::Micron { extended_id }
+        } else {
+            Model::Cypress { family }
+        };
+        return Ok(Action::SpiFlashOverlay(parent.into(), chip_select, model, size));
+    }
     if let [gpio, led] = entries.as_slice()
         && gpio.model.is_empty() && led.model == "Miscellaneous.LED" && led.body.is_empty()
         && let Some((parent, pin)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
@@ -7759,7 +7805,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::XilinxLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::SpiFlashOverlay(..) | Action::XilinxLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

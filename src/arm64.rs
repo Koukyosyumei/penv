@@ -416,6 +416,7 @@ impl Cpu {
         let mut next = self.pc.wrapping_add(4);
         match instruction {
             0xd503_201f | 0xd503_203f => {} // NOP or YIELD
+            0xd503_241f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {} // BTI on unguarded pages
             0xd503_205f if bus.arm_events & (1 << slot) != 0 => bus.arm_events &= !(1 << slot),
             0xd503_205f => self.wait = Wait::Event,
             0xd503_207f => self.wait = Wait::Interrupt,
@@ -435,6 +436,9 @@ impl Cpu {
             }
             word if word & 0xffe0_001f == 0xd400_0001 => {
                 next = self.system.exception(word, next, self.nzcv, None);
+            }
+            word if matches!(word & 0xffe0_001f, 0xd400_0002 | 0xd400_0003) => {
+                next = self.system.firmware_call(word, self.pc, self.nzcv);
             }
             word if matches!(word & 0xffff_f0ff, 0xd503_40df | 0xd503_40ff) => {
                 self.system
@@ -803,6 +807,21 @@ impl Cpu {
             }
             word if word & 0x3fa0_7c00 == 0x08a0_7c00 || word & 0xbfa0_7c00 == 0x0820_7c00 => {
                 self.compare_and_swap(bus, slot, word)?;
+            }
+            word if matches!(word & 0x3fff_fc00, 0x089f_fc00 | 0x08df_fc00) => {
+                let width = 1usize << (word >> 30);
+                let load = word & (1 << 22) != 0;
+                let address = self.read(rn, true);
+                if !address.is_multiple_of(width as u64) {
+                    return Err(format!("unaligned AArch64 acquire or release at {address:#x}"));
+                }
+                let access = if load { mmu::Access::Read } else { mmu::Access::Write };
+                let address = self.physical_range(bus, slot, address, width, access)?;
+                if load {
+                    self.write(rd, read_memory(bus, slot, address, width)?, width == 8, false);
+                } else {
+                    write_memory(bus, slot, address, width, self.read(rd, false), output)?;
+                }
             }
             word if word & 0x3f80_0000 == 0x0800_0000 => {
                 self.exclusive(bus, slot, word)?;

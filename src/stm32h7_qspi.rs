@@ -303,6 +303,10 @@ impl Qspi {
 
 // JEDEC basic flash parameter table for the modeled IS25WP features.
 fn sfdp(capacity: u8) -> [u8; 88] {
+    sfdp_with_sector_size(capacity, 18)
+}
+
+pub(crate) fn sfdp_with_sector_size(capacity: u8, sector_shift: u8) -> [u8; 88] {
     let mut data = [0xff; 88];
     data[..16].copy_from_slice(&[
         b'S', b'F', b'D', b'P', 6, 1, 0, 0xff, 0, 6, 1, 16, 24, 0, 0, 0xff,
@@ -321,7 +325,7 @@ fn sfdp(capacity: u8) -> [u8; 88] {
         0,
         0,
         0,
-        0xd812_200c,
+        0xd800_200c | (u32::from(sector_shift) << 16),
         0,
         0,
         8 << 4,

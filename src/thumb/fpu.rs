@@ -620,7 +620,7 @@ impl Thumb {
             } else {
                 self.fp[sn] = r[rt];
             }
-        } else if self.armv81m && high & 0xffb0 == 0xeeb0 && low & 0xfe0 == 0xb00 {
+        } else if (self.armv81m || self.arm_interworking) && high & 0xffb0 == 0xeeb0 && low & 0xfe0 == 0xb00 {
             let destination = (low >> 12) as usize * 2 + (((high >> 6) & 1) as usize * 32);
             if destination >= self.fp.len() {
                 return Ok(false);
@@ -628,6 +628,66 @@ impl Thumb {
             let bits = f64::from(f32::from_bits(Self::expand_fp_immediate(high, low))).to_bits();
             self.fp[destination] = bits as u32;
             self.fp[destination + 1] = (bits >> 32) as u32;
+        } else if self.arm_interworking && low & 0xf10 == 0xb00 {
+            let destination = (((low >> 12) & 15) * 2 + ((high >> 6) & 1) * 32) as usize;
+            let left = ((high & 15) * 2 + ((low >> 7) & 1) * 32) as usize;
+            let right = ((low & 15) * 2 + ((low >> 5) & 1) * 32) as usize;
+            let get = |index: usize| self.fp.get(index..index + 2)
+                .map(|words| f64::from_bits(u64::from(words[0]) | u64::from(words[1]) << 32));
+            let Some(accumulator) = get(destination) else { return Ok(false) };
+            let subtract = low & 0x40 != 0;
+            let value = if high & 0xffb0 == 0xeeb0 {
+                let Some(b) = get(right) else { return Ok(false) };
+                match (high & 15, subtract, low & 0x80 != 0) {
+                    (0, true, false) => b,
+                    (0, true, true) => b.abs(),
+                    (1, true, false) => -b,
+                    (1, true, true) => b.sqrt(),
+                    (4 | 5, true, _) => {
+                        let b = if high & 15 == 5 { 0.0 } else { b };
+                        let flags = match accumulator.partial_cmp(&b) {
+                            Some(std::cmp::Ordering::Less) => 0x8000_0000,
+                            Some(std::cmp::Ordering::Equal) => 0x6000_0000,
+                            Some(std::cmp::Ordering::Greater) => 0x2000_0000,
+                            None => 0x3000_0000,
+                        };
+                        self.fpscr = (self.fpscr & 0x0fff_ffff) | flags;
+                        accumulator
+                    }
+                    (7, true, true) => {
+                        self.fp[sd] = (b as f32).to_bits();
+                        return Ok(true);
+                    }
+                    (12 | 13, true, true) => {
+                        self.fp[sd] = if high & 15 == 12 { b as u32 } else { b as i32 as u32 };
+                        return Ok(true);
+                    }
+                    (8, true, false) => f64::from(self.fp[sm]),
+                    (8, true, true) => f64::from(self.fp[sm] as i32),
+                    _ => return Ok(false),
+                }
+            } else {
+                let (Some(a), Some(b)) = (get(left), get(right)) else { return Ok(false) };
+                match high & 0xffb0 {
+                    0xee00 if subtract => accumulator - a * b,
+                    0xee00 => accumulator + a * b,
+                    0xee20 if subtract => -(a * b),
+                    0xee20 => a * b,
+                    0xee30 if subtract => a - b,
+                    0xee30 => a + b,
+                    0xee80 if !subtract => a / b,
+                    0xeea0 if subtract => (-a).mul_add(b, accumulator),
+                    0xeea0 => a.mul_add(b, accumulator),
+                    _ => return Ok(false),
+                }
+            };
+            let bits = value.to_bits();
+            self.fp[destination..destination + 2].copy_from_slice(&[bits as u32, (bits >> 32) as u32]);
+        } else if self.arm_interworking && high & 0xffbf == 0xeeb7 && low & 0xfd0 == 0xac0 {
+            let destination = (((low >> 12) & 15) * 2 + ((high >> 6) & 1) * 32) as usize;
+            let bits = f64::from(f32::from_bits(self.fp[sm])).to_bits();
+            let Some(words) = self.fp.get_mut(destination..destination + 2) else { return Ok(false) };
+            words.copy_from_slice(&[bits as u32, (bits >> 32) as u32]);
         } else if low & 0x110 == 0 {
             let a = f32::from_bits(self.fp[sn]);
             let b = f32::from_bits(self.fp[sm]);

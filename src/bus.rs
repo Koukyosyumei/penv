@@ -553,6 +553,7 @@ pub struct Bus {
     arm_cadence_spi: Vec<crate::arm32::cadence_spi::CadenceSpi>,
     arm_sysctl: Vec<crate::arm32::sysctl::SysCtl>,
     pub(crate) arm_sysctl_reset_requested: bool,
+    arm_pl050: Vec<crate::arm32::pl050::Pl050>,
     arm_pl330: Vec<crate::arm32::pl330::Pl330>,
     zynq7000_slcrs: Vec<crate::arm32::zynq7000_slcr::Slcr>,
     xilinx_xadcs: Vec<crate::arm32::xilinx_xadc::Xadc>,
@@ -3738,6 +3739,7 @@ impl Bus {
             || self.cadence_watchdogs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_wdt::Watchdog::SIZE))
             || self.arm_cadence_spi.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::cadence_spi::CadenceSpi::SIZE))
             || self.arm_sysctl.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
+            || self.arm_pl050.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_pl330.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::pl330::Pl330::SIZE))
             || self.zynq7000_slcrs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::zynq7000_slcr::Slcr::SIZE))
             || self.xilinx_xadcs.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::xilinx_xadc::Xadc::SIZE))
@@ -4325,6 +4327,15 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn attach_cadence_spi_flash(
+        &mut self, parent: &str, chip_select: usize, model: crate::arm32::spi_nor::Model, size: u32,
+    ) -> Result<(), String> {
+        let flash = crate::arm32::spi_nor::Flash::new(model, size)?;
+        let controller = self.arm_cadence_spi.iter_mut().find(|device| device.name == parent)
+            .ok_or_else(|| format!("unknown Cadence SPI controller {parent:?}"))?;
+        controller.attach(chip_select, flash)
+    }
+
     fn refresh_cadence_spi_irq(&mut self, index: usize) {
         let level = self.arm_cadence_spi[index].irq();
         for route in 0..self.arm_cadence_spi[index].routes.len() {
@@ -4344,6 +4355,27 @@ impl Bus {
     pub(crate) fn reset_arm_sysctl(&mut self) {
         for device in &mut self.arm_sysctl {
             device.reset();
+        }
+    }
+
+    pub(crate) fn map_arm_pl050(&mut self, device: crate::arm32::pl050::Pl050) -> Result<(), String> {
+        self.check_peripheral_range(device.base, device.aperture)?;
+        self.arm_pl050.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn attach_ps2(&mut self, parent: &str, peripheral: crate::arm32::pl050::Device) -> Result<(), String> {
+        self.arm_pl050.iter_mut().find(|device| device.name == parent)
+            .ok_or_else(|| format!("unknown PS/2 controller {parent:?}"))?.attach(peripheral)
+    }
+
+    fn refresh_pl050_irq(&mut self, index: usize) {
+        let level = self.arm_pl050[index].irq();
+        for route in 0..self.arm_pl050[index].routes.len() {
+            let (slot, pin) = self.arm_pl050[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
         }
     }
 
@@ -8399,7 +8431,7 @@ impl Bus {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
             && self.arm_ehci.is_empty()
             && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
     }
@@ -9665,6 +9697,14 @@ impl Bus {
         {
             return Ok(device.read(offset, self.monitor_time_ns(self.uart_clock_step)));
         }
+        if matches!(N, 1 | 4) && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_pl050.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let value = self.arm_pl050[index].read(offset);
+            self.refresh_pl050_irq(index);
+            return Ok(value & (u32::MAX >> (32 - N * 8)));
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((device, offset)) = self.arm_pl330.iter()
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
@@ -10836,6 +10876,14 @@ impl Bus {
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
             self.arm_sysctl_reset_requested |= device.write(offset, value);
+            return Ok(());
+        }
+        if matches!(width, 1 | 4) && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_pl050.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.arm_pl050[index].write(offset, value);
+            self.refresh_pl050_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

@@ -377,7 +377,7 @@ pub(super) fn construct(
                 let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
                 let (base, _) = super::sysbus_range(entry, crate::arm32::cadence_spi::CadenceSpi::SIZE)?;
                 machine.bus.map_cadence_spi(crate::arm32::cadence_spi::CadenceSpi::new(
-                    base, routes, capacity("txFifoCapacity")?, capacity("rxFifoCapacity")?,
+                    entry.name.clone(), base, routes, capacity("txFifoCapacity")?, capacity("rxFifoCapacity")?,
                 )?)?;
             }
             "Miscellaneous.ArmSysCtl" => {
@@ -392,6 +392,16 @@ pub(super) fn construct(
                 let device = crate::constant_mmio::ConstantMmio::doubleword_at(base, aperture, 0x24, u32::MAX)?;
                 machine.bus.map_constant_mmio(device)?;
             }
+            "Input.PL050" => {
+                let properties: Vec<_> = entry.body.iter().filter(|(_, line)| !line.contains("->")).cloned().collect();
+                let fields = keys_in(entry, &properties, &["size"])?;
+                let size = fields.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(0x1000);
+                let (base, aperture) = super::sysbus_range(entry, size)?;
+                let wires = entry.body.iter().filter_map(|(_, line)| line.contains("->").then_some(line.as_str()));
+                let routes = arm_irq_routes_from(entry, &cpu_controllers, wires)?;
+                machine.bus.map_arm_pl050(crate::arm32::pl050::Pl050::new(entry.name.clone(), base, aperture, routes))?;
+            }
+            "Input.PS2Keyboard" | "Input.PS2Mouse" => {}
             "Cache.PL310" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
                 machine.bus.map_constant_mmio(crate::constant_mmio::ConstantMmio::doubleword(base, aperture, 0x410000c0)?)?;
@@ -408,6 +418,16 @@ pub(super) fn construct(
             }
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
+    }
+    for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "Input.PS2Keyboard" | "Input.PS2Mouse")) {
+        super::keys(entry, &[])?;
+        let parent = entry.registration.as_deref().ok_or_else(|| entry.error("PS/2 device requires a controller"))?;
+        let device = if entry.model == "Input.PS2Keyboard" {
+            crate::arm32::pl050::Device::Keyboard
+        } else {
+            crate::arm32::pl050::Device::Mouse
+        };
+        machine.bus.attach_ps2(parent, device)?;
     }
     for entry in entries.iter().filter(|entry| entry.model == "Mocks.EchoI2CDevice") {
         let (controller, address) = cadence_i2c_device_registration(

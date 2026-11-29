@@ -447,6 +447,27 @@ impl System {
             .wrapping_add(interrupt.map_or(0, |fiq| if fiq { 0x100 } else { 0x80 }))
     }
 
+    pub(super) fn firmware_call(&mut self, instruction: u32, current_pc: u64, flags: u8) -> u64 {
+        let level = self.level();
+        let immediate = u64::from((instruction >> 5) & 0xffff);
+        let valid = match instruction & 31 {
+            2 if matches!(level, 1 | 2) && self.el2 && !self.secure()
+                && if self.el3 { self.scr & (1 << 8) != 0 } else { self.hcr & (1 << 29) == 0 }
+                => Some((2, 0x16)),
+            3 if level == 1 && self.el2 && !self.secure() && self.hcr & (1 << 19) != 0
+                => Some((2, 0x17)),
+            3 if matches!(level, 1 | 2) && self.el3 && self.scr & (1 << 7) == 0
+                => Some((3, 0x17)),
+            _ => None,
+        };
+        let (target, syndrome, return_address) = match valid {
+            Some((target, class)) => (target, (class << 26) | (1 << 25) | immediate, current_pc.wrapping_add(4)),
+            None => (level.max(1), 1 << 25, current_pc),
+        };
+        self.esr[target] = syndrome;
+        self.enter(target, return_address, flags)
+    }
+
     fn enter(&mut self, target: usize, pc: u64, flags: u8) -> u64 {
         let offset = if self.level() < target {
             0x400
