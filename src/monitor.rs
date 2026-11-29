@@ -1106,6 +1106,8 @@ enum Action {
     RegisterPyDev(String, u32, u32, bool),
     RegisterPyDevFile(Asset, PathBuf, u32, u32, bool),
     SetCrashOnAbort(bool),
+    AddBusWatchpoint(u64, usize, u8, String),
+    RemoveBusWatchpoints(u64),
     PythonAddressHook(String, Option<u32>, String),
     InstallCustomInstruction(String, String, String),
     PythonAssignment(String, String),
@@ -1766,6 +1768,20 @@ fn run_commands<'a>(
                 let assignment = format!("${name}={result}");
                 assign_variable(&assignment, &[], session.selected_machine().map(str::to_owned).as_deref(),
                     &mut session.variables, None)?;
+                Ok(None)
+            }
+            Action::AddBusWatchpoint(address, width, access, source) => {
+                if !machine.has_aarch64_cpu() {
+                    return Err("bus Python watchpoints require an AArch64 CPU".into());
+                }
+                let hook = crate::cpu_python_hook::Hook::new(source, None, None)?;
+                machine.bus.bus_watchpoints.push(crate::cpu_python_hook::BusWatchpoint {
+                    address: *address, width: *width, access: *access, hook,
+                });
+                Ok(None)
+            }
+            Action::RemoveBusWatchpoints(address) => {
+                machine.bus.bus_watchpoints.retain(|watch| watch.address != *address);
                 Ok(None)
             }
             Action::PythonHook(cpu, symbol, source) => {
@@ -6543,6 +6559,28 @@ fn execute(
                 context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
             ))
         }
+        ["sysbus", "AddWatchpointHook", address, width, access, source] => {
+            let address = crate::parse_address64(resolve(address)?)?;
+            let width = match resolve(width)? {
+                "Byte" => 1,
+                "Word" => 2,
+                "DoubleWord" => 4,
+                "QuadWord" => 8,
+                value => usize::try_from(crate::parse_address64(value)?)
+                    .ok().filter(|width| (1..=15).contains(width)).ok_or("invalid bus watchpoint width")?,
+            };
+            let access = match resolve(access)? {
+                "Read" | "1" => 1,
+                "Write" | "2" => 2,
+                "ReadAndWrite" | "3" => 3,
+                _ => return Err("invalid bus watchpoint access".into()),
+            };
+            let source = monitor_string(resolve(source)?).ok_or("expected quoted bus watchpoint source")?;
+            Some(Action::AddBusWatchpoint(address, width, access, source))
+        }
+        ["sysbus", "RemoveAllWatchpointHooks", address] => Some(Action::RemoveBusWatchpoints(
+            crate::parse_address64(resolve(address)?)?,
+        )),
         ["sysbus", "ClearSymbols", context @ ..] if context.len() <= 1 => {
             Some(Action::ClearMonitorSymbols(
                 context.first().map(|token| symbol_context(resolve(token)?)).transpose()?,
@@ -7832,7 +7870,7 @@ fn execute(
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                        | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                        | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::EgisSysconProperty(..)

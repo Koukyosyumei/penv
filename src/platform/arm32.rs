@@ -73,10 +73,7 @@ pub(super) fn construct(
             let mut processor = crate::rv64::Rv64::new(crate::rv64::Isa::parse(&isa)?);
             processor.hart_id = hart;
             processor.set_reset_vector(0x1000);
-            if entry.model == "CPU.ARMv8A" {
-            machine.bus.aarch64_slots |= 1 << hart;
-        }
-        let cpu = machine.hart_mut(hart);
+            let cpu = machine.hart_mut(hart);
             cpu.name = Some(entry.name.clone());
             cpu.monitor_cluster = cluster;
             cpu.rv64 = Some(Box::new(processor));
@@ -166,6 +163,9 @@ pub(super) fn construct(
                 .map_err(|error| entry.error(&error))?;
         } else if entry.model == "CPU.ARMv7R" {
             processor.configure_v7_pmsa(v7_regions).map_err(|error| entry.error(&error))?;
+        }
+        if entry.model == "CPU.ARMv8A" {
+            machine.bus.aarch64_affinities[hart] = Some(affinity);
         }
         let cpu = machine.hart_mut(hart);
         cpu.name = Some(entry.name.clone());

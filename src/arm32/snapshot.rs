@@ -50,7 +50,7 @@ impl Cpu {
             }
         }
         write_words(output, &[self.executed_instructions, u64::from(self.max_block_size),
-            u64::from(self.should_enter_debug_mode), u64::from(self.domain_access_control), u64::from(self.debug_os_lock)])?;
+            u64::from(self.should_enter_debug_mode), u64::from(self.domain_access_control), u64::from(self.debug_os_lock), u64::from(self.a9_diagnostic)])?;
         Ok(())
     }
 
@@ -151,6 +151,7 @@ impl Cpu {
             let [lock] = read_words(input)?;
             self.debug_os_lock = read_bool(lock)?;
         }
+        [self.a9_diagnostic] = if version >= 20 { read_u32s(input)? } else { [0] };
         Ok(())
     }
 }

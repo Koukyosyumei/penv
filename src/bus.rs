@@ -544,7 +544,10 @@ pub struct Bus {
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
-    pub(crate) aarch64_slots: u64,
+    pub(crate) aarch64_affinities: [Option<u32>; crate::machine::MAX_HARTS],
+    pub(crate) aarch64_hook_pc: u64,
+    pub(crate) bus_watchpoints: Vec<crate::cpu_python_hook::BusWatchpoint>,
+    pub(crate) bus_hook_cpu_updates: std::collections::VecDeque<crate::cpu_python_hook::CpuUpdate>,
     pub(crate) arm64_tlb_generation: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
     arm_gic_window_scopes: BTreeMap<u32, u64>,
@@ -658,6 +661,7 @@ pub struct Bus {
     stm32_adc_name: Option<String>,
     stm32_dma: Vec<Stm32Dma>,
     policy_tags: Vec<BusTag>,
+    high_bus_tags: Vec<(std::ops::Range<u64>, u64)>,
     pub unhandled_access: Option<UnhandledAccess>,
     pub(crate) svd: Vec<crate::svd::Svd>,
     stm32f0_tags: Vec<std::ops::RangeInclusive<u32>>,
@@ -3262,6 +3266,26 @@ impl Bus {
             let offset = address.wrapping_sub(base);
             (offset < size).then_some((target + (offset / 128) * 4, 1 << ((offset / 4) & 31)))
         })
+    }
+
+    pub(crate) fn map_high_bus_tag(&mut self, start: u64, size: u64, value: u64) -> Result<(), String> {
+        let end = start.checked_add(size).filter(|end| *end > start).ok_or("invalid sysbus Tag range")?;
+        self.high_bus_tags.push((start..end, value));
+        Ok(())
+    }
+
+    pub(crate) fn unhandled_high_bus_value(&self, address: u64, width: usize) -> Option<u64> {
+        let end = address.checked_add(width as u64)?;
+        let tag = self.high_bus_tags.iter().rev()
+            .find(|(range, _)| range.contains(&address) && end <= range.end);
+        match self.unhandled_access {
+            Some(UnhandledAccess::ThrowException) => None,
+            Some(UnhandledAccess::ThrowExceptionIfNotTagged) if tag.is_none() => None,
+            _ => tag.map(|(_, value)| *value & (u64::MAX >> (64 - width * 8))).or_else(||
+                (self.renode_unmapped_data
+                    || matches!(self.unhandled_access, Some(UnhandledAccess::Report | UnhandledAccess::DoNotReport)))
+                    .then_some(0)),
+        }
     }
 
     pub fn map_bus_tag(&mut self, start: u32, end: u32, value: u32) -> Result<(), String> {
@@ -8749,7 +8773,7 @@ impl Bus {
     }
 
     fn supports_arm_snapshot_state(&self) -> bool {
-        !self.trace_instructions() && self.aliases.is_empty() && self.arm_hooks.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
+        !self.trace_instructions() && self.aliases.is_empty() && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
             && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
             && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
@@ -8978,6 +9002,24 @@ impl Bus {
         }
     }
 
+    pub(crate) fn run_aarch64_bus_watchpoints(
+        &mut self, slot: usize, address: u64, width: usize, value: u64, write: bool,
+    ) -> Result<(), String> {
+        let access = if write { 2 } else { 1 };
+        if !self.bus_watchpoints.iter().any(|watch| watch.address == address
+            && watch.width & width != 0 && watch.access & access != 0)
+        {
+            return Ok(());
+        }
+        let cpu_name = self.guest_cpu_names.get(slot).cloned().ok_or("bus watchpoint requires a named CPU")?;
+        let mut watchpoints = std::mem::take(&mut self.bus_watchpoints);
+        let result = watchpoints.iter_mut()
+            .filter(|watch| watch.address == address && watch.width & width != 0 && watch.access & access != 0)
+            .try_for_each(|watch| watch.hook.execute_bus_hook(self, self.aarch64_hook_pc, address, value, width, &cpu_name));
+        self.bus_watchpoints = watchpoints;
+        result
+    }
+
     pub(crate) fn observe_memory_store(&mut self, address: u64, width: usize, value: u64) {
         if let Some(watch) = &mut self.memory_watch {
             watch.store(address, width, value);
@@ -9089,7 +9131,7 @@ impl Bus {
         if width != 0 {
             let address = region.base + offset as u64;
             for (slot, reservation) in self.rv64_reservations.iter_mut().enumerate() {
-                let aarch64 = self.aarch64_slots & (1 << slot) != 0;
+                let aarch64 = self.aarch64_affinities[slot].is_some();
                 if (aarch64 || !self.renode_lrsc)
                     && reservation.is_some_and(|reserved| {
                         reserved.backing == backing
@@ -9151,7 +9193,7 @@ impl Bus {
         else {
             return false;
         };
-        if self.renode_lrsc && self.aarch64_slots & (1 << hart) == 0 {
+        if self.renode_lrsc && self.aarch64_affinities[hart].is_none() {
             // The fixed tlib bypasses its shared store table in a single-CPU machine.
             return reserved.guest == current.guest;
         }
@@ -13689,7 +13731,7 @@ mod memory_segment_cases {
     fn aarch64_exclusive_monitor_signals_an_event_on_remote_write() {
         let mut bus = Bus::default();
         bus.map_ram(0, 0x1000).unwrap();
-        bus.aarch64_slots = 1;
+        bus.aarch64_affinities[0] = Some(0);
         bus.reserve64(0, 0x100, 0x100, 4);
         bus.reserve64(1, 0x100, 0x100, 4);
         bus.cpu_memory64(2, 0x104, 4).unwrap().fill(1);

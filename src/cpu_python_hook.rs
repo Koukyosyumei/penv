@@ -60,6 +60,11 @@ def add_namespace(name):
     return module
 
 class RegisterValue:
+    @staticmethod
+    def Create(value, bits):
+        register = RegisterValue(value)
+        register.Bits = int(bits)
+        return register
     def __init__(self, value=0):
         self.RawValue = int(value) & ((1 << 64) - 1)
         self.ByteArrayValue = None
@@ -93,6 +98,17 @@ def monitor_hex(value):
     return result + 'L' if isinstance(value, UnsignedAddress) else result
 
 class Bus:
+    def GetCPUs(self):
+        return [
+            ARMv8A(bytes.fromhex(name).decode(), int(affinity))
+            for name, affinity in (item.split(':') for item in rpc('armv8a-cpus').split())
+        ]
+    def ReadQuadWord(self, address):
+        return int(rpc(f'quad-word {int(address)}'))
+    def InfoLog(self, message):
+        rpc('log 1 ' + str(message).encode().hex())
+    def DebugLog(self, message):
+        rpc('log 0 ' + str(message).encode().hex())
     def WhatIsAt(self, address, cpu):
         name = bytes.fromhex(rpc(f'lookup {address} {cpu.path.encode().hex()}')).decode()
         return SimpleNamespace(Peripheral=Credential(name)) if name else None
@@ -166,6 +182,30 @@ class CPU(Credential):
             message = message.format(*args)
         rpc('log ' + str(level) + ' ' + message.encode().hex())
 
+    def InfoLog(self, message, *args):
+        self.Log(1, message, *args)
+    def WarningLog(self, message, *args):
+        self.Log(2, message, *args)
+
+class MonitorCpuType(type):
+    def __str__(cls):
+        return f"<type '{cls.__name__}'>"
+
+class ARMv8A(CPU, metaclass=MonitorCpuType):
+    def __init__(self, path, affinity):
+        super().__init__(path)
+        self.MultiprocessingId = affinity
+    @CPU.PC.setter
+    def PC(self, value):
+        value = value.RawValue if isinstance(value, RegisterValue) else int(value)
+        rpc(f'hook-set-pc {self.path.encode().hex()} {value}')
+    @property
+    def IsHalted(self):
+        raise AttributeError('IsHalted can be set in a bus callback')
+    @IsHalted.setter
+    def IsHalted(self, value):
+        rpc(f'hook-set-halted {self.path.encode().hex()} {int(bool(value))}')
+
 legacy_imports = {
     'SimpleHTTPServer': 'http.server',
     'SocketServer': 'socketserver',
@@ -181,6 +221,8 @@ level = SimpleNamespace(Noisy=-1, Debug=0, Info=1, Warning=2, Error=3)
 cpu = CPU(sys.argv[2])
 scope = dict(machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
              System=sys.modules['System'],
+             emulationManager=SimpleNamespace(Instance=SimpleNamespace(CurrentEmulation=
+                 SimpleNamespace(Machines=[cpu.Machine]))),
              __builtins__=dict(vars(builtins), __import__=compatible_import))
 request = SimpleNamespace(Value=0)
 program = compile(sys.argv[1], '<CPU hook>', 'exec')
@@ -200,6 +242,9 @@ for line in sys.stdin:
         if request.IsWrite:
             request.Value = int(fields[3])
         scope['request'] = request
+    elif fields[0] == 'bus-hook':
+        cpu.path = bytes.fromhex(fields[5]).decode()
+        scope.update(pc=int(fields[1]), address=int(fields[2]), value=int(fields[3]), width=int(fields[4]), self=cpu.Bus)
     elif fields[0] == 'arm-hook':
         scope.update(pc=int(fields[1]), executed=int(fields[2]))
     elif fields[0] == 'thumb-block':
@@ -244,6 +289,18 @@ for line in sys.stdin:
         else:
             print('done', flush=True)
 "#;
+
+pub(crate) enum CpuUpdate {
+    Pc(usize, u64),
+    Halted(usize, bool),
+}
+
+pub(crate) struct BusWatchpoint {
+    pub(crate) address: u64,
+    pub(crate) width: usize,
+    pub(crate) access: u8,
+    pub(crate) hook: Hook,
+}
 
 pub(crate) type SharedHook = std::sync::Arc<std::sync::Mutex<Hook>>;
 
@@ -407,6 +464,13 @@ impl Hook {
         Ok(if raised { Err(output) } else { Ok(output) })
     }
 
+    pub(crate) fn execute_bus_hook(
+        &mut self, bus: &mut Bus, pc: u64, address: u64, value: u64, width: usize, cpu_name: &str,
+    ) -> Result<(), String> {
+        self.invoke(bus, format_args!("bus-hook {pc} {address} {value} {width} {}", encode(cpu_name)))
+            .map(|_| ())
+    }
+
     pub(crate) fn execute_arm_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
         self.invoke(bus, format_args!("arm-hook {pc} {count}")).map(|_| ())
     }
@@ -447,6 +511,28 @@ impl Hook {
                     bus.arm_hook_pause_requested = true;
                     Ok(String::new())
                 }
+                "armv8a-cpus" => Ok(bus.aarch64_affinities.iter().enumerate()
+                    .filter_map(|(slot, affinity)| Some(format!("{}:{}", encode(bus.guest_cpu_names.get(slot)?), affinity.as_ref()?)))
+                    .collect::<Vec<_>>().join(" ")),
+                "hook-set-pc" | "hook-set-halted" => (|| {
+                    let (name, value) = argument.split_once(' ').ok_or("invalid CPU update")?;
+                    let slot = bus.scoped_cpu_index(&decode(name)?)?;
+                    if bus.aarch64_affinities[slot].is_none() {
+                        return Err("bus hook CPU update requires an AArch64 CPU".into());
+                    }
+                    let value = value.parse().map_err(|_| "invalid CPU update value")?;
+                    bus.bus_hook_cpu_updates.push_back(if kind == "hook-set-pc" {
+                        CpuUpdate::Pc(slot, value)
+                    } else {
+                        CpuUpdate::Halted(slot, value != 0)
+                    });
+                    Ok(String::new())
+                })(),
+                "quad-word" => (|| {
+                    let address = argument.parse().map_err(|_| "invalid QuadWord address")?;
+                    let data = bus.ram64(address, 8).ok_or("QuadWord read requires mapped RAM")?;
+                    Ok(u64::from_le_bytes(data.try_into().unwrap()).to_string())
+                })(),
                 "elapsed-virtual-time" => Ok(crate::monitor::monitor_timestamp(
                     bus.monitor_time_ns(bus.uart_clock_step),
                 )),

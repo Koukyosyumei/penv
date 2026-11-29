@@ -589,6 +589,7 @@ pub(crate) struct Cpu {
     hsctlr: u32,
     vsctlr: u32,
     actlr: u32,
+    a9_diagnostic: u32,
     vpidr: u32,
     vmpidr: u32,
     hactlr: u32,
@@ -656,6 +657,7 @@ impl Cpu {
             vsctlr: 0,
             hsctlr: 0,
             actlr: 0,
+            a9_diagnostic: 0,
             vpidr: 0x411f_d132,
             vmpidr: 0x8000_0000,
             hactlr: 0,
@@ -1157,6 +1159,7 @@ impl Cpu {
         }
         let has_mpu = v8r || self.pmsa_v7.is_some();
         let (register, mask) = match key {
+            0x000f_0000 if self.model == "cortex-a9" => (&mut self.a9_diagnostic, u32::MAX),
             0x0001_0020 if v8r || application => (&mut self.actlr, u32::MAX),
             0x0001_0000 => (&mut self.sctlr, u32::MAX),
             0x000c_0000 => (&mut self.vbar, !31),

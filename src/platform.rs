@@ -4337,12 +4337,12 @@ fn map_sysbus_ranges(entry: &Entry, bus: &mut Bus, root: &Path, assets: Option<&
             .and_then(|text| text.split_once('>'))
             .ok_or_else(|| error("expected <start size>"))?;
         let (start, size) = if let Some((start, end)) = range.split_once(',') {
-            let start = number(start.trim()).map_err(|e| error(&e))?;
+            let start = crate::parse_address64(start.trim()).map_err(|e| error(&e))?;
             let end = end.trim();
             let size = if let Some(size) = end.strip_prefix('+') {
-                number(size.trim()).map_err(|e| error(&e))?
+                crate::parse_address64(size.trim()).map_err(|e| error(&e))?
             } else {
-                number(end).map_err(|e| error(&e))?
+                crate::parse_address64(end).map_err(|e| error(&e))?
                     .checked_sub(start)
                     .and_then(|length| length.checked_add(1))
                     .ok_or_else(|| error("invalid inclusive address range"))?
@@ -4353,9 +4353,23 @@ fn map_sysbus_ranges(entry: &Entry, bus: &mut Bus, root: &Path, assets: Option<&
             let (Some(start), Some(size), None) = (values.next(), values.next(), values.next()) else {
                 return Err(error("expected <start size> or <start, end>"));
             };
-            (number(start).map_err(|e| error(&e))?, number(size).map_err(|e| error(&e))?)
+            (crate::parse_address64(start).map_err(|e| error(&e))?, crate::parse_address64(size).map_err(|e| error(&e))?)
         };
         let tail = tail.trim();
+        if command == "Tag" && (u32::try_from(start).is_err()
+            || start.checked_add(size).is_some_and(|end| end > 1 << 32))
+        {
+            let (_, default) = tail.strip_prefix('"').and_then(|quoted| quoted.split_once('"'))
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| error("expected a quoted bus tag name"))?;
+            let value = if default.trim().is_empty() { 0 } else {
+                crate::parse_address64(default.trim()).map_err(|e| error(&e))?
+            };
+            bus.map_high_bus_tag(start, size, value).map_err(|e| error(&e))?;
+            continue;
+        }
+        let start = u32::try_from(start).map_err(|_| error("invalid 32-bit sysbus range start"))?;
+        let size = u32::try_from(size).map_err(|_| error("invalid 32-bit sysbus range size"))?;
         match command {
             "SilenceRange" if tail.is_empty() => bus.map_silencer(start, size),
             "Tag" => {

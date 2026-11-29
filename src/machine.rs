@@ -720,6 +720,25 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn apply_bus_hook_cpu_updates(&mut self) {
+        use crate::cpu_python_hook::CpuUpdate;
+        while let Some(update) = self.bus.bus_hook_cpu_updates.pop_front() {
+            match update {
+                CpuUpdate::Pc(slot, pc) => {
+                    let hart = self.hart_mut(slot);
+                    hart.arm64.as_mut().expect("validated AArch64 hook CPU").pc = pc;
+                    hart.pc_written = true;
+                }
+                CpuUpdate::Halted(slot, halted) => {
+                    self.hart_mut(slot).monitor_halted = halted;
+                    if !halted {
+                        self.halted &= !(1 << slot);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn monitor_reset_cpu(&mut self, name: &str, initial: &[Hart]) -> Result<(), String> {
         let initial = initial.iter().find(|hart| hart.name.as_deref() == Some(name))
             .ok_or_else(|| format!("unknown CPU {name:?}"))?;
@@ -4006,6 +4025,7 @@ impl Machine {
             }
             let paused = hart.monitor_paused && (index == 0 || selected.is_some());
             self.apply_zynq_power_actions()?;
+            self.apply_bus_hook_cpu_updates();
             if std::mem::take(&mut self.bus.cadence_watchdog_reset_requested) {
                 crate::monitor_log::record(1, "Cadence_WDT: Watchdog timed out. Resetting...");
                 return Ok((Stop::Reset, retired));
