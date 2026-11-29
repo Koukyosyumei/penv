@@ -278,3 +278,5 @@ impl Qspi {
         }
     }
 }
+
+crate::snapshot::device_state!(Qspi { name, base, routes, registers, config, enabled_irqs, enabled, selected, tx, rx, commands, tx_bytes, rx_bytes, dma_address, dma_remaining, dma_position, dma_interrupts, dma_irq_enable, dma_control, dma_control2, dma_completed });

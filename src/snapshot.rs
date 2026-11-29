@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
-pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x09";
-pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x16";
+pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0a";
+pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x17";
 pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
@@ -11,12 +11,12 @@ pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
 }
 
 pub(crate) fn arm64_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=9, ..] = header.strip_prefix(b"PENVAA64")? else { return None };
+    let &[version @ 1..=10, ..] = header.strip_prefix(b"PENVAA64")? else { return None };
     Some(version)
 }
 
 pub(crate) fn arm32_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=22, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
+    let &[version @ 1..=23, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
     Some(version)
 }
 
@@ -73,7 +73,7 @@ pub(crate) trait DeviceState: Sized {
 }
 
 macro_rules! device_state {
-    ($type:ident { $($field:ident),+ $(,)? }) => {
+    ($type:ident { $(@default($default:ident))? $($field:ident),+ $(,)? }) => {
         impl $crate::snapshot::DeviceState for $type {
             fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
                 $( $crate::snapshot::DeviceState::save_state(&self.$field, output)?; )+
@@ -81,7 +81,10 @@ macro_rules! device_state {
             }
 
             fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
-                Ok(Self { $($field: $crate::snapshot::DeviceState::load_state(input)?),+ })
+                Ok(Self {
+                    $($default: Default::default(),)?
+                    $($field: $crate::snapshot::DeviceState::load_state(input)?),+
+                })
             }
         }
     };

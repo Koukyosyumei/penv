@@ -208,3 +208,6 @@ impl Descriptor {
         })
     }
 }
+
+crate::snapshot::device_state!(ZynqmpDma { name, base, routes, channels });
+crate::snapshot::device_state!(Channel { pending, mask, attributes, control, enabled, state, source, destination, bytes, accounts });

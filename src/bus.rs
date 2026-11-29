@@ -335,12 +335,16 @@ struct RamAlias {
     arm_tcm: Option<ArmTcm>,
 }
 
+crate::snapshot::device_state!(RamAlias { cluster, backing, offset, harts, base, length, arm_tcm });
+
 #[derive(Debug)]
 struct ArmTcm {
     index: usize,
     register: u32,
     reset_address: u64,
 }
+
+crate::snapshot::device_state!(ArmTcm { index, register, reset_address });
 
 struct Tohost {
     address: u64,
@@ -4775,6 +4779,11 @@ impl Bus {
     pub(crate) fn pl330_peripheral_pending(&self, dma: u32, request: u8) -> bool {
         self.arm_stm32_uart_routes.iter().any(|route| route.dma == dma && route.request == request
             && self.stm32_uarts.iter().any(|uart| uart.base == route.base && uart.pending_dma() != 0))
+    }
+
+    pub(crate) fn has_timed_arm_uart_input(&self) -> bool {
+        !self.arm_stm32_uart_routes.is_empty()
+            && self.stm32_uarts.iter().any(Stm32Usart::has_pending_receive_timing)
     }
 
     fn tick_arm_stm32_uarts(&mut self) {
@@ -9519,22 +9528,13 @@ impl Bus {
         self.uart_clock_step = state.uart_clock;
     }
 
-    fn supports_arm_snapshot_state(&self) -> bool {
-        !self.trace_instructions() && self.aliases.is_empty() && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty()
-            && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.cadence_i2cs.is_empty() && self.arm_gems.is_empty() && self.xilinx_gpios.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_global_timers.is_empty() && self.xilinx_qspis.is_empty() && self.xilinx_xadcs.is_empty() && self.zynq7000_slcrs.is_empty() && self.arm_pl330.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty() && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty() && self.arm_cadence_spi.is_empty() && self.cadence_watchdogs.is_empty()
-            && self.arm_ehci.is_empty() && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.virtual_consoles.is_empty() && self.rzg_dmacs.is_empty() && self.rzg_iics.is_empty() && self.rzg_spis.is_empty() && self.rzg_gpios.is_empty() && self.rzg_irq_controllers.is_empty() && self.rzg_scifas.is_empty() && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty() && self.versatile_pci.is_empty()
-            && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_extra_gics.is_empty()
-    }
-
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         self.supports_arm32_device_snapshot()
             && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot)
     }
 
     pub(crate) fn supports_arm64_snapshot(&self) -> bool {
-        self.supports_arm_snapshot_state() && self.arm_gic.is_some() && self.arm_hooks.is_empty()
+        self.arm_gic.is_some() && self.supports_arm64_device_snapshot()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write, extended: bool) -> io::Result<()> {
@@ -9545,6 +9545,11 @@ impl Bus {
         gic.save_snapshot(output)?;
         if extended {
             gic.save_security_snapshot(output)?;
+            write_words(output, &[self.arm_extra_gics.len() as u64])?;
+            for (gic, _, _) in &self.arm_extra_gics {
+                gic.save_snapshot(output)?;
+                gic.save_security_snapshot(output)?;
+            }
             write_words(output, &[self.arm_pl031.len() as u64, u64::from(self.arm_rtc_epoch)])?;
             for rtc in &self.arm_pl031 {
                 rtc.save_snapshot(output)?;
@@ -9553,8 +9558,9 @@ impl Bus {
         for uart in &self.pl011_uarts {
             uart.save_snapshot(output)?;
         }
-        if !extended {
-            self.save_arm32_device_snapshot(output)?;
+        self.save_arm32_device_snapshot(output)?;
+        if extended {
+            self.save_arm64_device_snapshot(output)?;
         }
         self.save_sparse_memory(output)
     }
@@ -9577,19 +9583,33 @@ impl Bus {
     }
 
     pub(crate) fn load_arm_snapshot(&mut self, input: &mut impl Read, version: u8, extended: bool) -> io::Result<()> {
-        use crate::snapshot::{invalid, read_bool, read_text, read_words};
+        use crate::snapshot::{invalid, read_words};
         let [events, uart_count] = read_words(input)?;
         if uart_count != self.pl011_uarts.len() as u64 {
             return Err(invalid("snapshot PL011 count differs from the platform"));
         }
-        let device_state = !extended && version >= 21;
+        let arm64_devices = extended && version >= 23;
+        let device_state = (!extended && version >= 21) || arm64_devices;
         let testers = (version >= 2)
             .then(|| self.read_uart_testers_snapshot(input, if device_state { 256 } else { uart_count }))
             .transpose()?;
         let mut gic = self.arm_gic.as_ref().unwrap().clone();
         gic.load_snapshot(input, version)?;
+        let mut extra_gics = Vec::new();
         let rtc_state = if extended {
             gic.load_security_snapshot(input)?;
+            if arm64_devices {
+                let [count] = read_words(input)?;
+                if count != self.arm_extra_gics.len() as u64 {
+                    return Err(invalid("snapshot interrupt controller count differs from the platform"));
+                }
+                for (gic, _, _) in &self.arm_extra_gics {
+                    let mut gic = gic.clone();
+                    gic.load_snapshot(input, version)?;
+                    gic.load_security_snapshot(input)?;
+                    extra_gics.push(gic);
+                }
+            }
             let [count, epoch] = read_words(input)?;
             if count != self.arm_pl031.len() as u64 || epoch > u64::from(u32::MAX) {
                 return Err(invalid("snapshot RTC configuration differs from platform"));
@@ -9607,6 +9627,7 @@ impl Bus {
             uart.load_snapshot(input)?;
         }
         let devices = device_state.then(|| self.load_arm32_device_snapshot(input, version)).transpose()?;
+        let arm64_state = arm64_devices.then(|| self.load_arm64_device_snapshot(input)).transpose()?;
         let contents = self.read_sparse_memory(input)?;
         for (region, contents) in self.regions.iter_mut().zip(contents) {
             region.bytes = contents;
@@ -9620,6 +9641,12 @@ impl Bus {
         }
         if let Some(devices) = devices {
             self.restore_arm32_device_snapshot(devices);
+        }
+        if let Some(devices) = arm64_state {
+            self.restore_arm64_device_snapshot(devices);
+        }
+        for ((gic, _, _), saved) in self.arm_extra_gics.iter_mut().zip(extra_gics) {
+            *gic = saved;
         }
         self.arm_events = events;
         self.arm_gic = Some(gic);

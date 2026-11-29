@@ -228,3 +228,7 @@ impl Ipi {
         self.channels[channel].asserted
     }
 }
+
+crate::snapshot::device_state!(Ipi { name, base, mailbox, channels, routes, management });
+crate::snapshot::device_state!(Channel { observation, status, mask, asserted });
+crate::snapshot::device_state!(ManagementUnit { cpus, inputs, reset_state });

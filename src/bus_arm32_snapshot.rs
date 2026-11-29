@@ -1,10 +1,11 @@
-use super::{ArmStm32UartRoute, Bus, Reservation64};
+use super::{ArmStm32UartRoute, Bus, RamAlias, Reservation64};
 use crate::{
     arm32::{
         cadence_i2c::CadenceI2c, cadence_spi::CadenceSpi, cadence_ttc::CadenceTtc,
         cadence_wdt::Watchdog, ehci::Ehci, global_timer::GlobalTimer, pl330::Pl330,
         private_timer::PrivateTimer, scu::SnoopControlUnit, xilinx_gpio::XilinxGpio,
         xilinx_qspi::Qspi, xilinx_xadc::Xadc, zynq7000_slcr::Slcr,
+        zynqmp_dma::ZynqmpDma, zynqmp_ipi::Ipi, zynqmp_qspi::Qspi as ZynqQspi, zynqmp_rtc::Rtc,
     },
     cadence_uart::MappedCadenceUart,
     rv64_gem::Gem,
@@ -37,6 +38,14 @@ pub(super) struct Arm32Devices {
     arm_stm32_uart_routes: Vec<ArmStm32UartRoute>,
 }
 
+pub(super) struct Arm64Devices {
+    aliases: Vec<RamAlias>,
+    dmas: Vec<ZynqmpDma>,
+    ipis: Vec<Ipi>,
+    rtcs: Vec<Rtc>,
+    qspis: Vec<ZynqQspi>,
+}
+
 fn load_devices<T: DeviceState, Identity: Eq>(
     input: &mut impl Read, registered: &[T], same: impl Fn(&T) -> Identity,
 ) -> io::Result<Vec<T>> {
@@ -54,21 +63,67 @@ fn load_devices<T: DeviceState, Identity: Eq>(
 }
 
 impl Bus {
-    pub(super) fn supports_arm32_device_snapshot(&self) -> bool {
+    fn supports_common_arm_device_snapshot(&self) -> bool {
         !self.trace_instructions()
             && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty()
-            && self.aliases.is_empty() && self.initiator_ram.is_empty()
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
-            && self.arm_extra_gics.is_empty() && self.arm_pl031.is_empty()
-            && self.zynqmp_dmas.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
             && self.arm_sp804.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty()
             && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty()
             && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty()
             && self.rzg_gpios.is_empty() && self.rzg_iics.is_empty() && self.rzg_irq_controllers.is_empty()
             && self.rzg_dmacs.is_empty() && self.rzg_scifas.is_empty() && self.virtual_consoles.is_empty()
             && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
+            && self.versatile_pci.is_empty()
             && self.arm_gems.iter().all(|gem| !gem.connected())
             && self.uart_file_backends.is_empty() && self.ethernet.is_empty()
+    }
+
+    pub(super) fn supports_arm32_device_snapshot(&self) -> bool {
+        self.supports_common_arm_device_snapshot()
+            && self.aliases.is_empty() && self.initiator_ram.is_empty()
+            && self.arm_extra_gics.is_empty() && self.arm_pl031.is_empty()
+            && self.zynqmp_dmas.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
+    }
+
+    pub(super) fn supports_arm64_device_snapshot(&self) -> bool {
+        self.supports_common_arm_device_snapshot() && self.zynq_power_actions.is_empty()
+    }
+
+    pub(super) fn save_arm64_device_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+        self.aliases.save_state(output)?;
+        self.zynqmp_dmas.save_state(output)?;
+        self.zynq_ipis.save_state(output)?;
+        self.zynq_rtcs.save_state(output)?;
+        self.zynq_qspis.save_state(output)
+    }
+
+    pub(super) fn load_arm64_device_snapshot(&self, input: &mut impl Read) -> io::Result<Arm64Devices> {
+        let aliases = load_devices(input, &self.aliases, |alias| {
+            (alias.cluster, alias.backing, alias.offset, alias.harts, alias.length,
+                alias.arm_tcm.as_ref().map(|tcm| (tcm.index, tcm.reset_address)))
+        })?;
+        for (alias, registered) in aliases.iter().zip(&self.aliases) {
+            if alias.arm_tcm.is_none() && alias.base != registered.base
+                || alias.base.checked_add(alias.length as u64).is_none()
+            {
+                return Err(invalid("invalid snapshot RAM alias address"));
+            }
+        }
+        Ok(Arm64Devices {
+            aliases,
+            dmas: load_devices(input, &self.zynqmp_dmas, |d| (d.name.clone(), d.base, d.routes.clone()))?,
+            ipis: load_devices(input, &self.zynq_ipis, |d| (d.name.clone(), d.base, d.routes.clone()))?,
+            rtcs: load_devices(input, &self.zynq_rtcs, |d| (d.base, d.routes.clone()))?,
+            qspis: load_devices(input, &self.zynq_qspis, |d| (d.name.clone(), d.base, d.routes.clone()))?,
+        })
+    }
+
+    pub(super) fn restore_arm64_device_snapshot(&mut self, devices: Arm64Devices) {
+        self.aliases = devices.aliases;
+        self.zynqmp_dmas = devices.dmas;
+        self.zynq_ipis = devices.ipis;
+        self.zynq_rtcs = devices.rtcs;
+        self.zynq_qspis = devices.qspis;
     }
 
     pub(super) fn save_arm32_device_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -91,7 +146,11 @@ impl Bus {
         self.xilinx_qspis.save_state(output)?;
         self.arm_ehci.save_state(output)?;
         self.stm32_uarts.save_state(output)?;
-        self.arm_stm32_uart_routes.save_state(output)
+        self.arm_stm32_uart_routes.save_state(output)?;
+        for uart in &self.stm32_uarts {
+            uart.receive_timeout.save_state(output)?;
+        }
+        Ok(())
     }
 
     pub(super) fn load_arm32_device_snapshot(&self, input: &mut impl Read, version: u8) -> io::Result<Arm32Devices> {
@@ -136,6 +195,11 @@ impl Bus {
         if version >= 22 {
             devices.stm32_uarts = Vec::load_state(input)?;
             devices.arm_stm32_uart_routes = Vec::load_state(input)?;
+            if version >= 23 {
+                for uart in &mut devices.stm32_uarts {
+                    uart.receive_timeout = DeviceState::load_state(input)?;
+                }
+            }
             if devices.stm32_uarts.len() != devices.arm_stm32_uart_routes.len() {
                 return Err(invalid("snapshot STM32 UART does not have an interrupt route"));
             }

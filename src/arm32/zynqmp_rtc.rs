@@ -118,3 +118,5 @@ impl Rtc {
         }
     }
 }
+
+crate::snapshot::device_state!(Rtc { base, routes, oscillator, calibration, calibration_rate, last_ns, remainder, time, last_written, alarm, pending, enabled, battery });

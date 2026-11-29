@@ -11,6 +11,16 @@ const IDLE: u32 = 1 << 4;
 const RXNE: u32 = 1 << 5;
 const TC: u32 = 1 << 6;
 const TXE: u32 = 1 << 7;
+const RTOF: u32 = 1 << 11;
+const RTOIE: u32 = 1 << 26;
+
+#[derive(Default)]
+pub(crate) struct ReceiveTimeout {
+    remaining: Option<u64>,
+    occurred: bool,
+}
+
+crate::snapshot::device_state!(ReceiveTimeout { remaining, occurred });
 
 #[derive(Clone, Copy)]
 pub enum Stm32Irq {
@@ -77,6 +87,7 @@ pub struct Stm32Usart {
     // Counts down to delivery of the next byte, or IDLE when the queue is empty.
     receive_deadline: Option<u64>,
     idle: bool,
+    pub(crate) receive_timeout: ReceiveTimeout,
     pub frequency: Option<u32>,
     registers: [u32; 12],
     complete: bool,
@@ -110,6 +121,7 @@ impl Stm32Usart {
             tester_input_before_enable: VecDeque::new(),
             receive_deadline: None,
             idle: false,
+            receive_timeout: ReceiveTimeout::default(),
             frequency: None,
             registers: [0; 12],
             complete: true,
@@ -128,6 +140,7 @@ impl Stm32Usart {
         self.receive.clear();
         self.cancel_receive();
         self.idle = false;
+        self.receive_timeout = ReceiveTimeout::default();
         self.registers.fill(0);
         self.complete = true;
         self.legacy_rxne_cleared = false;
@@ -153,7 +166,7 @@ impl Stm32Usart {
         self.registers[0] & enables == enables
     }
 
-    fn frame_ticks(&self) -> Option<u64> {
+    fn bit_period_ratio(&self) -> Option<(u64, u64)> {
         let low_power = matches!(self.layout, UsartLayout::F7 { low_power: true });
         const PRESCALERS: [u64; 16] = [
             1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256, 256, 256, 256, 256,
@@ -179,6 +192,12 @@ impl Stm32Usart {
         if divisor == 0 {
             return None;
         }
+        Some((CORTEX_M_STEP_HZ * u64::from(divisor) * prescaler, frequency * multiplier))
+    }
+
+    fn frame_ticks(&self) -> Option<u64> {
+        let (numerator, denominator) = self.bit_period_ratio()?;
+        let control = self.registers[0];
         let word_bits = match (control & (1 << 28) != 0, control & (1 << 12) != 0) {
             (false, true) => 9,
             (true, false) => 7,
@@ -188,9 +207,7 @@ impl Stm32Usart {
         // so the calculation also covers fractional stop-bit settings.
         let stop_half_bits = [2, 1, 4, 3][(self.registers[1] >> 12 & 3) as usize];
         let frame_half_bits = 2 + 2 * word_bits + stop_half_bits;
-        let ticks = (CORTEX_M_STEP_HZ * u64::from(divisor) * prescaler * frame_half_bits)
-            .div_ceil(2 * frequency * multiplier);
-        Some(ticks)
+        Some((numerator * frame_half_bits).div_ceil(2 * denominator))
     }
 
     fn tester_frame_ticks(&self) -> Option<u64> {
@@ -209,6 +226,28 @@ impl Stm32Usart {
     fn cancel_receive(&mut self) {
         self.pending_receive.clear();
         self.receive_deadline = None;
+        self.receive_timeout.remaining = None;
+    }
+
+    fn arm_receive_timeout(&mut self) {
+        if matches!(self.layout, UsartLayout::F7 { .. }) && self.registers[0] & RTOIE != 0
+            && let Some((numerator, denominator)) = self.bit_period_ratio()
+        {
+            let count = u128::from(self.registers[5] & 0x00ff_ffff);
+            let ticks = (8 * u128::from(numerator) * count).div_ceil(u128::from(denominator));
+            self.receive_timeout.remaining = Some(u64::try_from(ticks.max(1)).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn advance_receive_timeout(&mut self, cycles: u64) {
+        if let Some(remaining) = self.receive_timeout.remaining {
+            if cycles >= remaining {
+                self.receive_timeout.remaining = None;
+                self.receive_timeout.occurred = true;
+            } else {
+                self.receive_timeout.remaining = Some(remaining - cycles);
+            }
+        }
     }
 
     pub fn queue_input(&mut self, bytes: impl IntoIterator<Item = u8>) {
@@ -239,15 +278,23 @@ impl Stm32Usart {
             self.pending_receive.extend(bytes);
         } else {
             self.receive.extend(bytes);
+            self.arm_receive_timeout();
             self.legacy_rxne_cleared = false;
         }
     }
 
     pub(crate) fn has_pending_receive_timing(&self) -> bool {
-        self.receive_deadline.is_some() || !self.tester_input_before_enable.is_empty()
+        self.receive_deadline.is_some()
+            || self.receive_timeout.remaining.is_some()
+            || !self.tester_input_before_enable.is_empty()
     }
 
     pub fn tick(&mut self) {
+        self.advance_receive_timeout(1);
+        self.tick_receive();
+    }
+
+    fn tick_receive(&mut self) {
         if !self.tester_input_before_enable.is_empty() && self.receiver_enabled() {
             self.queue_tester_input(std::iter::empty());
         }
@@ -260,6 +307,7 @@ impl Stm32Usart {
         }
         if let Some(byte) = self.pending_receive.pop_front() {
             self.receive.push_back(byte);
+            self.arm_receive_timeout();
             self.legacy_rxne_cleared = false;
             // The same interval measures the next queued frame or the
             // idle period that starts after the last byte is delivered.
@@ -284,9 +332,11 @@ impl Stm32Usart {
                 break;
             }
             cycles -= remaining;
+            self.advance_receive_timeout(remaining);
             self.receive_deadline = Some(1);
-            self.tick();
+            self.tick_receive();
         }
+        self.advance_receive_timeout(cycles);
     }
 
     fn status(&self) -> u32 {
@@ -299,6 +349,7 @@ impl Stm32Usart {
             UsartLayout::F4 => flags,
             UsartLayout::F7 { low_power } => {
                 flags
+                    | (u32::from(self.receive_timeout.occurred && control & RTOIE != 0) * RTOF)
                     | (if low_power { 0 } else { 1 << 29 })
                     | (u32::from(control & TE != 0) << 21)
                     | (u32::from(control & RE != 0) << 22)
@@ -312,6 +363,7 @@ impl Stm32Usart {
             return false;
         }
         self.status() & control & (RXNE | TXE | TC) != 0
+            || (self.receiver_enabled() && self.status() & RTOF != 0)
             || (self.receiver_enabled() && self.idle && control & IDLE != 0)
     }
 
@@ -503,6 +555,9 @@ impl Stm32Usart {
                 if !self.receiver_enabled() {
                     self.cancel_receive();
                 } else {
+                    if self.registers[0] & RTOIE == 0 {
+                        self.receive_timeout.remaining = None;
+                    }
                     let ticks = self.frame_ticks();
                     if ticks != old_ticks && self.receive_deadline.is_some() {
                         self.receive_deadline = ticks;
@@ -524,6 +579,9 @@ impl Stm32Usart {
                 if value & IDLE != 0 {
                     self.idle = false;
                 }
+                if value & RTOF != 0 {
+                    self.receive_timeout.occurred = false;
+                }
             }
             0x28 if offset & 3 == 0 => self.transmit(value, transmit)?,
             _ => {}
@@ -537,6 +595,8 @@ fn width_mask(width: usize) -> u32 {
 }
 
 crate::snapshot::device_state!(Stm32Usart {
+    @default(receive_timeout)
+
     name, dma_rx, dma_tx, base, observed, irq, clock, receive, pending_receive,
     tester_input_before_enable, receive_deadline, idle, frequency, registers,
     complete, layout, legacy_layout, mapped_size, legacy_rxne_cleared,
@@ -691,6 +751,23 @@ mod tests {
 
     fn assert_empty(uart: &mut Stm32Usart) {
         assert_eq!(uart.read(ISR, 4) & RXNE, 0);
+    }
+
+    #[test]
+    fn receiver_timeout_interrupt_follows_dma_input_and_clears_on_icr_write() {
+        let mut uart = configured_uart(UE | RE | RTOIE);
+        write(&mut uart, 0x14, 4);
+        uart.queue_input([b'A']);
+        run_us(&mut uart, 10);
+        assert_eq!(uart.read(0x24, 4), u32::from(b'A'));
+        run_us(&mut uart, 31);
+        assert!(!uart.interrupt_pending());
+        run_us(&mut uart, 1);
+        assert_ne!(uart.read(ISR, 4) & RTOF, 0);
+        assert!(uart.interrupt_pending());
+        write(&mut uart, 0x20, RTOF);
+        assert_eq!(uart.read(ISR, 4) & RTOF, 0);
+        assert!(!uart.interrupt_pending());
     }
 
     // STM32_UART.robot, with CR1/ISR/RDR translated to the F072 layout.

@@ -2886,8 +2886,13 @@ impl Machine {
     }
 
     pub(crate) fn arm64_snapshot_platform(&self) -> Result<&std::path::Path, String> {
-        if self.primary.arm64.is_none() || !self.secondary.is_empty()
-            || self.bus.has_redirects() || !self.bus.supports_arm64_snapshot()
+        if self.primary.arm64.is_none() || !self.bus.supports_arm64_snapshot()
+            || !self.external_cpus.is_empty()
+            || std::iter::once(&self.primary).chain(&self.secondary).any(|hart| {
+                (hart.arm64.is_none() && hart.arm32.is_none()) || hart.busy_wait.is_some()
+                    || hart.reset_release.is_some() || !hart.monitor_hooks.is_empty()
+                    || hart.arm_function_log.is_some()
+            })
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()
@@ -2898,7 +2903,7 @@ impl Machine {
     }
 
     fn write_arm64_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        use crate::snapshot::{ARM64_MAGIC, write_text, write_words};
+        use crate::snapshot::{ARM64_MAGIC, DeviceState, write_text, write_words};
         let platform = self.arm64_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         let mut write = || -> std::io::Result<()> {
             output.write_all(ARM64_MAGIC)?;
@@ -2913,13 +2918,33 @@ impl Machine {
                 self.bus.monitor_step_hz() / 1_000_000 / u64::from(self.monitor_cpu_rate_divisor()),
             ])?;
             self.primary.arm64.as_ref().unwrap().save_snapshot(output)?;
+            write_words(output, &[self.hart_count() as u64, self.next_hart as u64])?;
+            [self.cpu_paused, self.cpu_halted, self.cpu_clock_stopped].save_state(output)?;
+            for (index, hart) in std::iter::once(&self.primary).chain(&self.secondary).enumerate() {
+                write_text(output, hart.name.as_deref().unwrap_or_default())?;
+                [hart.monitor_paused, hart.monitor_halted, hart.monitor_single_step, hart.pc_written,
+                    hart.cpu_wait_asserted, hart.waiting_for_interrupt, hart.reset_held, hart.reset_pc_written]
+                    .save_state(output)?;
+                hart.scoped_reset_vector.save_state(output)?;
+                if index == 0 {
+                    continue;
+                }
+                hart.arm64.is_some().save_state(output)?;
+                if let Some(cpu) = &hart.arm64 {
+                    cpu.save_snapshot(output)?;
+                } else if let Some(cpu) = &hart.arm32 {
+                    hart.pc.save_state(output)?;
+                    hart.registers.save_state(output)?;
+                    cpu.save_snapshot(output)?;
+                }
+            }
             self.bus.save_arm_snapshot(output, true)
         };
         write().map_err(|error| error.to_string())
     }
 
     fn read_arm64_snapshot(&mut self, input: &mut impl Read, version: u8) -> Result<(), String> {
-        use crate::snapshot::{invalid, read_bool, read_text, read_words};
+        use crate::snapshot::{DeviceState, invalid, read_bool, read_text, read_words};
         let platform = self.arm64_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         let mut read = || -> std::io::Result<()> {
             if std::path::Path::new(&read_text(input)?) != platform
@@ -2931,7 +2956,7 @@ impl Machine {
                 single_step, step_blocking, pc_written, rate] = read_words(input)?;
             let halted = u8::try_from(halted).map_err(std::io::Error::other)?;
             let rate = u32::try_from(rate).map_err(std::io::Error::other)?;
-            if halted > 1 || rate == 0 {
+            if u32::from(halted) >= 1 << self.hart_count() || rate == 0 {
                 return Err(invalid("invalid AArch64 snapshot scheduler configuration"));
             }
             let flags = [active, stop_when_halted, paused, hart_halted, single_step, step_blocking, pc_written]
@@ -2940,16 +2965,57 @@ impl Machine {
             let flags = [active?, stop_when_halted?, paused?, hart_halted?, single_step?, step_blocking?, pc_written?];
             let mut arm64 = self.primary.arm64.as_ref().unwrap().clone();
             arm64.load_snapshot(input, version)?;
-            self.bus.load_arm_snapshot(input, 16, true)?;
+            let mut primary = self.primary.clone();
+            primary.arm64 = Some(arm64);
+            let mut secondary = self.secondary.clone();
+            let (next_hart, cpu_flags) = if version >= 10 {
+                let [count, next] = read_words(input)?;
+                if count != self.hart_count() as u64 || next >= count {
+                    return Err(invalid("invalid AArch64 snapshot CPU count or scheduler position"));
+                }
+                let cpu_flags: [bool; 3] = DeviceState::load_state(input)?;
+                for (index, hart) in std::iter::once(&mut primary).chain(&mut secondary).enumerate() {
+                    if hart.name.as_deref().unwrap_or_default() != read_text(input)? {
+                        return Err(invalid("invalid AArch64 snapshot CPU name"));
+                    }
+                    [hart.monitor_paused, hart.monitor_halted, hart.monitor_single_step, hart.pc_written,
+                        hart.cpu_wait_asserted, hart.waiting_for_interrupt, hart.reset_held, hart.reset_pc_written] =
+                        DeviceState::load_state(input)?;
+                    hart.scoped_reset_vector = Option::load_state(input)?;
+                    if index == 0 {
+                        continue;
+                    }
+                    if bool::load_state(input)? != hart.arm64.is_some() {
+                        return Err(invalid("invalid AArch64 snapshot CPU architecture"));
+                    }
+                    if let Some(cpu) = &mut hart.arm64 {
+                        cpu.load_snapshot(input, version)?;
+                    } else if let Some(cpu) = &mut hart.arm32 {
+                        hart.pc = u32::load_state(input)?;
+                        hart.registers = DeviceState::load_state(input)?;
+                        cpu.load_snapshot(input, 22)?;
+                    }
+                }
+                (next as usize, cpu_flags)
+            } else {
+                if !secondary.is_empty() {
+                    return Err(invalid("single-CPU snapshot cannot restore a multiprocessor platform"));
+                }
+                (0, [false; 3])
+            };
+            self.bus.load_arm_snapshot(input, if version >= 10 { 23 } else { 16 }, true)?;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.set_monitor_cpu_rate(rate).map_err(std::io::Error::other)?;
             self.bus.monitor_clock_step = steps;
             self.bus.monitor_clock_ns = u128::from(ns_low) | (u128::from(ns_high) << 64);
             self.halted = halted;
+            self.primary = primary;
+            self.secondary = secondary;
+            self.next_hart = next_hart;
+            [self.cpu_paused, self.cpu_halted, self.cpu_clock_stopped] = cpu_flags;
             [self.monitor_active, self.stop_when_halted, self.primary.monitor_paused,
                 self.primary.monitor_halted, self.primary.monitor_single_step, self.monitor_single_step_blocking,
                 self.primary.pc_written] = flags;
-            self.primary.arm64 = Some(arm64);
             self.boot_memory_cleared = false;
             Ok(())
         };
@@ -2957,7 +3023,7 @@ impl Machine {
     }
 
     pub(crate) fn write_boot_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        if self.bus.has_redirects() && self.primary.arm32.is_none() {
+        if self.bus.has_redirects() && self.primary.arm32.is_none() && self.primary.arm64.is_none() {
             return Err("unsupported snapshot platform with bus redirects".into());
         }
         if self.boot_memory_cleared {
@@ -3712,7 +3778,7 @@ impl Machine {
     }
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
-        if self.bus.rzg_timer_running() || remaining <= 1
+        if self.bus.rzg_timer_running() || self.bus.has_timed_arm_uart_input() || remaining <= 1
             || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
                 && self.primary.arm64.as_ref().is_none_or(|cpu| !cpu.sleeping())
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
