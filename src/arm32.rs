@@ -3,6 +3,7 @@ mod pmsa;
 pub(crate) mod private_timer;
 pub(crate) mod cadence_ttc;
 pub(crate) mod scu;
+pub(crate) mod zynqmp_dma;
 mod snapshot;
 
 use std::io::Write;

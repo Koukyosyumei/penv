@@ -210,7 +210,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 )).map_err(|error| entry.error(&error))?;
             }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
-                map_memory(&mut machine, entry, &mut tcm, &mut r5_tcm)?;
+                map_memory(&mut machine, entry, entries, &mut tcm, &mut r5_tcm)?;
                 mapped = true;
             }
             "UART.PL011" => {
@@ -229,6 +229,7 @@ pub(super) fn construct(entries: &[Entry], require_ram: bool) -> Result<Machine,
                 }
             }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
+            "DMA.ZynqMP_DMA" => map_zynqmp_dma(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.Cadence_TTC" => map_cadence_ttc(entry, &cpu_controllers, &mut machine.bus)?,
             "Timers.ARM_GenericTimer" => map_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
             "Timers.ARM_PrivateTimer" => map_private_timer(&mut machine, entry, &cpu_controllers, &affinities)?,
@@ -312,18 +313,45 @@ fn map_cadence_uart(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate
     }).map_err(|error| entry.error(&error))
 }
 
+fn map_zynqmp_dma(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let properties: Vec<_> = entry.body.iter().filter(|(_, text)| !text.contains("->")).cloned().collect();
+    let fields = keys_in(entry, &properties, &["numberOfChannels"])?;
+    let channels = fields.first().map_or(Ok(8), |&(_, value)| number(value))
+        .map_err(|error| entry.error(&error))? as usize;
+    if !(1..=8).contains(&channels) {
+        return Err(entry.error("invalid ZynqMP DMA channel count"));
+    }
+    let mut routes = Vec::new();
+    for (_, connection) in &entry.body {
+        let Some((source, destination)) = connection.split_once("->") else { continue };
+        let (target, pins) = destination.trim().split_once('@')
+            .ok_or_else(|| entry.error("ZynqMP DMA requires a GIC interrupt destination"))?;
+        let cpu = controllers.iter().position(|&controller| controller == Some(target.trim()))
+            .ok_or_else(|| entry.error("unknown ZynqMP DMA interrupt controller"))?;
+        let source = interrupt_range(source, channels).map_err(|error| entry.error(error))?;
+        let pins = interrupt_range(pins, 988).map_err(|error| entry.error(error))?;
+        if source.len() != pins.len() {
+            return Err(entry.error("ZynqMP DMA interrupt ranges differ in length"));
+        }
+        routes.extend(source.zip(pins).map(|(channel, pin)| (channel, cpu, pin)));
+    }
+    bus.map_zynqmp_dma(crate::arm32::zynqmp_dma::ZynqmpDma::new(
+        entry.name.clone(), entry.address()?, channels, routes,
+    )).map_err(|error| entry.error(&error))
+}
+
 fn map_cadence_ttc(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
     let mut frequency = 33_330_000;
     let mut routes = Vec::new();
     for (_, line) in &entry.body {
         if let Some((source, destinations)) = line.split_once("->") {
-            let source = ttc_range(source, 3).map_err(|error| entry.error(error))?;
+            let source = interrupt_range(source, 3).map_err(|error| entry.error(error))?;
             for destination in destinations.split('|') {
                 let (name, pins) = destination.trim().split_once('@')
                     .ok_or_else(|| entry.error("expected Cadence TTC GIC destination"))?;
                 let cpu = controllers.iter().position(|&controller| controller == Some(name.trim()))
                     .ok_or_else(|| entry.error("unknown Cadence TTC interrupt controller"))?;
-                let pins = ttc_range(pins, 988).map_err(|error| entry.error(error))?;
+                let pins = interrupt_range(pins, 988).map_err(|error| entry.error(error))?;
                 if source.len() != pins.len() {
                     return Err(entry.error("Cadence TTC interrupt ranges differ in length"));
                 }
@@ -343,17 +371,17 @@ fn map_cadence_ttc(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate:
     )).map_err(|error| entry.error(&error))
 }
 
-fn ttc_range(text: &str, limit: usize) -> Result<std::ops::Range<usize>, &'static str> {
+fn interrupt_range(text: &str, limit: usize) -> Result<std::ops::Range<usize>, &'static str> {
     let text = text.trim();
     let (first, last) = if let Some(range) = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
-        range.split_once('-').ok_or("invalid Cadence TTC interrupt range")?
+        range.split_once('-').ok_or("invalid interrupt range")?
     } else {
         (text, text)
     };
-    let first: usize = first.trim().parse().map_err(|_| "invalid Cadence TTC interrupt range")?;
-    let last: usize = last.trim().parse().map_err(|_| "invalid Cadence TTC interrupt range")?;
+    let first: usize = first.trim().parse().map_err(|_| "invalid interrupt range")?;
+    let last: usize = last.trim().parse().map_err(|_| "invalid interrupt range")?;
     if first > last || last >= limit {
-        return Err("Cadence TTC interrupt range is out of bounds");
+        return Err("interrupt range is out of bounds");
     }
     Ok(first..last + 1)
 }
@@ -612,6 +640,7 @@ fn map_gic(machine: &mut Machine, entry: &Entry, affinities: &[u32], slots: Vec<
 fn map_memory(
     machine: &mut Machine,
     entry: &Entry,
+    entries: &[Entry],
     tcm: &mut Vec<(usize, String, usize)>,
     r5_tcm: &mut Vec<(usize, String, usize)>,
 ) -> Result<(), String> {
@@ -628,6 +657,7 @@ fn map_memory(
         .or_else(|| entry.registration.as_deref().map(|point| vec![point]))
         .ok_or_else(|| entry.error("ARMv7 memory requires a sysbus registration"))?;
     let mut windows = Vec::new();
+    let mut initiator_windows = Vec::new();
     for registration in registrations {
         let point = registration
             .strip_prefix("sysbus")
@@ -640,6 +670,7 @@ fn map_memory(
         {
             let mut address = None;
             let mut scope = None;
+            let mut initiators = None;
             for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
                 match key {
                     "address" if address.is_none() => {
@@ -663,15 +694,36 @@ fn map_memory(
                         }
                         scope = Some((mask, true));
                     }
+                    "condition" if initiators.is_none() => {
+                        let expression = crate::repl_syntax::quoted_string(value)
+                            .ok_or_else(|| entry.error("expected a quoted ARM bus condition"))?;
+                        let names = expression.split("||").map(|term| {
+                            let (field, name) = term.split_once("==")
+                                .ok_or_else(|| entry.error("unsupported ARM bus condition"))?;
+                            if field.trim() != "initiator" {
+                                return Err(entry.error("unsupported ARM bus condition field"));
+                            }
+                            let name = name.trim();
+                            entries.iter().find(|candidate| candidate.name == name
+                                && matches!(candidate.model.as_str(), "DMA.ZynqMP_DMA" | "Network.CadenceGEM"))
+                                .map(|candidate| candidate.name.as_str())
+                                .ok_or_else(|| entry.error("unknown ARM bus initiator"))
+                        }).collect::<Result<Vec<_>, _>>()?;
+                        initiators = Some(names);
+                    }
                     _ => return Err(entry.error("invalid ARMv7 bus registration field")),
                 }
             }
-            let (mask, cluster) = scope.unwrap_or((0, false));
-            windows.push((
-                address.ok_or_else(|| entry.error("missing address"))?,
-                mask,
-                cluster,
-            ));
+            let address = address.ok_or_else(|| entry.error("missing address"))?;
+            if let Some(initiators) = initiators {
+                if scope.is_some() {
+                    return Err(entry.error("ARM bus registration combines CPU scope and initiator conditions"));
+                }
+                initiator_windows.extend(initiators.into_iter().map(|name| (address, name)));
+            } else {
+                let (mask, cluster) = scope.unwrap_or((0, false));
+                windows.push((address, mask, cluster));
+            }
         } else {
             windows.push((
                 crate::parse_address64(point).map_err(|error| entry.error(&error))?,
@@ -680,7 +732,7 @@ fn map_memory(
             ));
         }
     }
-    if windows.is_empty() || size == 0 {
+    if (windows.is_empty() && initiator_windows.is_empty()) || size == 0 {
         return Err(entry.error("empty ARMv7 memory registration"));
     }
     let primary = windows.iter().position(|(_, mask, _)| *mask == 0);
@@ -708,6 +760,10 @@ fn map_memory(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| entry.error(&error))?;
         machine.bus.fill_arm_memory(backing, &bytes);
+    }
+    for (address, name) in initiator_windows {
+        machine.bus.map_initiator_ram(name, backing, address, size)
+            .map_err(|error| entry.error(&error))?;
     }
     for (address, mask, cluster) in windows {
         machine

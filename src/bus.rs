@@ -303,6 +303,13 @@ struct PwmLed {
     routes: [Option<(u32, u8)>; 16],
 }
 
+struct InitiatorRamAlias {
+    name: String,
+    base: u64,
+    length: usize,
+    backing: usize,
+}
+
 #[derive(Debug)]
 struct RamAlias {
     cluster: bool,
@@ -444,6 +451,7 @@ pub struct Bus {
     regions: Vec<Region>,
     silencers: Vec<(u32, u32)>,
     tags: Vec<(u32, u32)>,
+    initiator_ram: Vec<InitiatorRamAlias>,
     aliases: Vec<RamAlias>,
     redirects: Vec<(std::ops::Range<u64>, u64)>,
     pub rv64_devices: crate::rv64_devices::Devices,
@@ -510,6 +518,7 @@ pub struct Bus {
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
+    zynqmp_dmas: Vec<crate::arm32::zynqmp_dma::ZynqmpDma>,
     arm_scus: Vec<crate::arm32::scu::SnoopControlUnit>,
     arm_private_timers: Vec<crate::arm32::private_timer::PrivateTimer>,
     miv_gpios: Vec<crate::miv::Gpio>,
@@ -1102,6 +1111,61 @@ impl Bus {
             length,
             arm_tcm: None,
         });
+        Ok(())
+    }
+
+    pub(crate) fn map_initiator_ram(
+        &mut self, name: &str, backing: usize, base: u64, length: usize,
+    ) -> Result<(), String> {
+        let end = base.checked_add(length as u64).ok_or("RAM range overflow")?;
+        if length == 0 || length > self.regions[backing].bytes.len()
+            || self.initiator_ram.iter().any(|alias| {
+                alias.name == name && base < alias.base + alias.length as u64 && alias.base < end
+            })
+        {
+            return Err("invalid or overlapping initiator-scoped RAM".into());
+        }
+        self.initiator_ram.push(InitiatorRamAlias { name: name.into(), base, length, backing });
+        Ok(())
+    }
+
+    fn initiator_ram_location(&self, name: &str, address: u64, width: usize) -> Option<(usize, usize)> {
+        let end = address.checked_add(width as u64)?;
+        if let Some(alias) = self.initiator_ram.iter().find(|alias| {
+            alias.name == name && address < alias.base + alias.length as u64 && alias.base < end
+        }) {
+            let offset = address.checked_sub(alias.base)?;
+            return (end <= alias.base + alias.length as u64).then_some((alias.backing, offset as usize));
+        }
+        self.ram_location64(address, width)
+    }
+
+    pub(crate) fn read_initiator_ram(&self, name: &str, address: u64, width: usize) -> Option<&[u8]> {
+        let (backing, offset) = self.initiator_ram_location(name, address, width)?;
+        Some(&self.regions[backing].bytes[offset..offset + width])
+    }
+
+    pub(crate) fn copy_initiator_ram(
+        &mut self, name: &str, source: u64, destination: u64, width: usize,
+    ) -> Result<(), bool> {
+        if width == 0 {
+            return Ok(());
+        }
+        let (src, src_offset) = self.initiator_ram_location(name, source, width).ok_or(true)?;
+        let (dst, dst_offset) = self.initiator_ram_location(name, destination, width).ok_or(false)?;
+        self.ram_write_location(dst, dst_offset, width, None);
+        if src == dst {
+            self.regions[src].bytes.copy_within(src_offset..src_offset + width, dst_offset);
+        } else {
+            let (low, high) = self.regions.split_at_mut(src.max(dst));
+            let (source, destination) = if src < dst {
+                (&low[src], &mut high[0])
+            } else {
+                (&high[0], &mut low[dst])
+            };
+            destination.bytes[dst_offset..dst_offset + width]
+                .copy_from_slice(&source.bytes[src_offset..src_offset + width]);
+        }
         Ok(())
     }
 
@@ -3600,6 +3664,7 @@ impl Bus {
             || self.cadence_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::cadence_ttc::CadenceTtc::SIZE)
             })
+            || self.zynqmp_dmas.iter().any(|dma| overlaps_range(start, end, dma.base, dma.size()))
             || self.arm_scus.iter().any(|scu| {
                 overlaps_range(start, end, scu.base, crate::arm32::scu::SnoopControlUnit::SIZE)
             })
@@ -4104,6 +4169,12 @@ impl Bus {
             let cpu = slot.and_then(|slot| slots.iter().position(|&candidate| candidate == slot)).unwrap_or(0);
             Some((gic, cpu, kind, offset))
         })
+    }
+
+    pub(crate) fn map_zynqmp_dma(&mut self, dma: crate::arm32::zynqmp_dma::ZynqmpDma) -> Result<(), String> {
+        self.check_peripheral_range(dma.base, dma.size())?;
+        self.zynqmp_dmas.push(dma);
+        Ok(())
     }
 
     pub(crate) fn map_arm_scu(&mut self, scu: crate::arm32::scu::SnoopControlUnit) -> Result<(), String> {
@@ -7688,7 +7759,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         !self.trace_instructions() && self.aliases.is_empty() && self.rv64_reservations.iter().all(Option::is_none)
-            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
+            && self.pydevs.is_empty() && self.cadence_uarts.is_empty() && self.arm_private_timers.is_empty() && self.arm_scus.is_empty() && self.zynqmp_dmas.is_empty() && self.initiator_ram.is_empty() && self.cadence_timers.is_empty() && self.arm_gic.is_some() && self.arm_extra_gics.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -7960,6 +8031,10 @@ impl Bus {
         hart: Option<usize>,
     ) -> Option<&mut [u8]> {
         let (backing, offset) = self.ram_location(address, width, hart)?;
+        Some(self.ram_write_location(backing, offset, width, hart))
+    }
+
+    fn ram_write_location(&mut self, backing: usize, offset: usize, width: usize, hart: Option<usize>) -> &mut [u8] {
         let region = &mut self.regions[backing];
         if width != 0 {
             let address = region.base + offset as u64;
@@ -7986,7 +8061,7 @@ impl Bus {
                 }
             }
         }
-        Some(region.bytes_mut(offset, width))
+        region.bytes_mut(offset, width)
     }
 
     pub fn reserve64(&mut self, hart: usize, guest: u64, address: u64, width: usize) {
@@ -8856,6 +8931,12 @@ impl Bus {
                 timer.advance(now);
                 return Ok(timer.read(offset));
             }
+        }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((dma, channel, offset)) = self.zynqmp_dmas.iter_mut()
+                .find_map(|dma| dma.offset(address).map(|(channel, offset)| (dma, channel, offset)))
+        {
+            return Ok(dma.read(channel, offset));
         }
         if N == 4 && address.is_multiple_of(4)
             && let Some((scu, offset)) = self.arm_scus.iter()
@@ -9894,6 +9975,21 @@ impl Bus {
                 timer.write(offset, value);
                 return Ok(());
             }
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, channel, offset)) = self.zynqmp_dmas.iter().enumerate()
+                .find_map(|(index, dma)| dma.offset(address).map(|(channel, offset)| (index, channel, offset)))
+        {
+            let mut dma = self.zynqmp_dmas.remove(index);
+            dma.write(channel, offset, value, self);
+            let level = dma.irq(channel);
+            for &(_, cpu, input) in dma.routes.iter().filter(|&&(source, _, _)| source == channel) {
+                if let Some((gic, _)) = self.arm_gic_for_cpu_mut(cpu) {
+                    gic.set_shared(input, level);
+                }
+            }
+            self.zynqmp_dmas.insert(index, dma);
+            return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
             && let Some((scu, offset)) = self.arm_scus.iter_mut()
