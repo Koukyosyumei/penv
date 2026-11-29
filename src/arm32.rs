@@ -1991,6 +1991,22 @@ impl Cpu {
                 return Ok(Step::Trap);
             }
             let raw = self.load(bus, slot, *pc, 2)?;
+            if raw & 0xffe8 == 0xb660 {
+                if bus.trace_instructions() {
+                    bus.trace_instruction(slot, u64::from(*pc), u64::from(raw), 2, true)?;
+                }
+                self.thumb.set_apsr(self.cpsr);
+                if self.thumb.instruction_condition() && self.cpsr & 31 != 0x10 {
+                    let mask = (raw & 7) << 6;
+                    if raw & 0x10 == 0 {
+                        self.cpsr &= !mask;
+                    } else {
+                        self.cpsr |= mask;
+                    }
+                }
+                *pc = pc.wrapping_add(2);
+                return Ok(Step::Retired);
+            }
             if raw & 0xff00 == 0xdf00 {
                 if bus.trace_instructions() {
                     bus.trace_instruction(slot, u64::from(*pc), u64::from(raw), 2, true)?;
@@ -2004,7 +2020,9 @@ impl Cpu {
                 };
                 return Ok(Step::Retired);
             }
-            if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00 {
+            if matches!(raw & 0xffc0, 0xe800 | 0xe980) || raw & 0xff00 == 0xee00
+                || matches!(raw, 0xf3ef | 0xf3ff)
+            {
                 if let Some(vector) = self.check_protection(
                     pc.wrapping_add(2),
                     2,
@@ -2017,6 +2035,30 @@ impl Cpu {
                 }
                 let low = self.load(bus, slot, pc.wrapping_add(2), 2)?;
                 let instruction = (raw << 16) | low;
+                if matches!(raw, 0xf3ef | 0xf3ff) && low & 0xf0ff == 0x8000 {
+                    if bus.trace_instructions() {
+                        bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
+                    }
+                    self.thumb.set_apsr(self.cpsr);
+                    let rd = ((low >> 8) & 15) as usize;
+                    let next = pc.wrapping_add(4);
+                    let bank = Self::bank_for(self.cpsr).unwrap();
+                    *pc = if !self.thumb.instruction_condition() {
+                        next
+                    } else if rd == 15 || raw == 0xf3ff && bank == 0 {
+                        self.undefined(next, registers)
+                    } else {
+                        registers[rd] = if raw == 0xf3ff {
+                            self.banks[bank].spsr
+                        } else if self.cpsr & 31 == 0x10 {
+                            self.cpsr & (FLAGS | (1 << 27) | 0xf0000)
+                        } else {
+                            self.cpsr
+                        };
+                        next
+                    };
+                    return Ok(Step::Retired);
+                }
                 if instruction & 0xffef_0fff == 0xeee8_0a10 {
                     if bus.trace_instructions() {
                         bus.trace_instruction(slot, u64::from(*pc), u64::from(instruction), 4, true)?;
