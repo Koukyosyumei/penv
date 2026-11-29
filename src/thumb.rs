@@ -1686,46 +1686,70 @@ impl Thumb {
         next: &mut u32,
         r: &mut [u32; 32],
         bus: &mut Bus,
+        output: &mut impl Write,
     ) -> Result<(), String> {
         let bytes = mask.count_ones() * 4;
         let sp = r[13];
         if sp & 3 != 0 {
             return Err(format!("unaligned stack pointer {sp:#010x}"));
         }
-        if let Some((slot, _, _)) = self.arm_memory_context {
+        if let Some((slot, hypervisor, _)) = self.arm_memory_context {
+            let start = if pop { sp } else { sp.wrapping_sub(bytes) };
             let width = bytes as usize;
+            let contiguous = bus.arm_vmsa_thumb.is_none()
+                && bus.arm_tcm_permits(slot, start, hypervisor)
+                && bus.cpu_ram64(slot, u64::from(start), width).is_some();
+            let access = if pop { crate::arm32::pmsa::Access::Read } else { crate::arm32::pmsa::Access::Write };
+            if contiguous {
+                bus.check_arm_v7_thumb_mpu(start, width, access)?;
+            }
+            let mut target = None;
             if pop {
-                bus.check_arm_v7_thumb_mpu(sp, width, crate::arm32::pmsa::Access::Read)?;
-                let memory = bus.cpu_ram64(slot, u64::from(sp), width)
-                    .ok_or_else(|| format!("unmapped ARM stack read at {sp:#010x} ({width} bytes)"))?;
-                let mut target = None;
-                for word in memory.chunks_exact(4) {
+                let mut restored = *r;
+                let mut address = start;
+                while mask != 0 {
                     let register = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let value = u32::from_le_bytes(word.try_into().unwrap());
+                    let value = if contiguous {
+                        let bytes = bus.cpu_ram64(slot, u64::from(address), 4).expect("validated stack RAM");
+                        u32::from_le_bytes(bytes.try_into().unwrap())
+                    } else {
+                        self.data_read::<4>(bus, address)?
+                    };
                     if register == 15 {
                         target = Some(value);
                     } else {
-                        r[register] = value;
+                        restored[register] = value;
+                    }
+                    address = address.wrapping_add(4);
+                }
+                restored[13] = sp.wrapping_add(bytes);
+                if contiguous {
+                    bus.observe_gdb_access(u64::from(start), width, false);
+                }
+                if let Some(target) = target {
+                    *next = self.branch(target, &mut restored, bus)?;
+                }
+                *r = restored;
+            } else {
+                if contiguous {
+                    let memory = bus.cpu_memory64(slot, u64::from(start), width).expect("validated stack RAM");
+                    for word in memory.as_chunks_mut::<4>().0 {
+                        let register = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        *word = r[register].to_le_bytes();
+                    }
+                    bus.observe_gdb_access(u64::from(start), width, true);
+                } else {
+                    let mut address = start;
+                    while mask != 0 {
+                        let register = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        self.data_write(bus, address, 4, r[register], output)?;
+                        address = address.wrapping_add(4);
                     }
                 }
-                r[13] = sp.wrapping_add(bytes);
-                bus.observe_gdb_access(u64::from(sp), width, false);
-                if let Some(target) = target {
-                    *next = self.branch(target, r, bus)?;
-                }
-            } else {
-                let new_sp = sp.wrapping_sub(bytes);
-                bus.check_arm_v7_thumb_mpu(new_sp, width, crate::arm32::pmsa::Access::Write)?;
-                let memory = bus.cpu_memory64(slot, u64::from(new_sp), width)
-                    .ok_or_else(|| format!("unmapped ARM stack write at {new_sp:#010x} ({width} bytes)"))?;
-                for word in memory.as_chunks_mut::<4>().0 {
-                    let register = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    *word = r[register].to_le_bytes();
-                }
-                r[13] = new_sp;
-                bus.observe_gdb_access(u64::from(new_sp), width, true);
+                r[13] = start;
             }
             return Ok(());
         }
@@ -2296,7 +2320,7 @@ impl Thumb {
                 if inst & 0x100 != 0 {
                     mask |= 1 << if pop { 15 } else { 14 };
                 }
-                self.stack_transfer(mask, pop, &mut next, r, bus)?;
+                self.stack_transfer(mask, pop, &mut next, r, bus, output)?;
             }
             0xb661 | 0xb663 | 0xb671 | 0xb673 if self.thumb2 => {
                 self.faultmask = inst & 0x10 != 0;
@@ -2566,7 +2590,7 @@ impl Thumb {
                     && low & (1 << 13) == 0
                     && (low & (1 << 15) == 0 || (inst == 0xe8bd && low & (1 << 14) == 0))
                 {
-                    self.stack_transfer(low, inst == 0xe8bd, &mut next, r, bus)?;
+                    self.stack_transfer(low, inst == 0xe8bd, &mut next, r, bus, output)?;
                 } else {
                     let vector = self.armv81m.then(|| mve::VectorTransfer::decode(inst, low)).flatten();
                     let arithmetic = self.armv81m.then(|| mve::VectorArithmetic::decode(inst, low)).flatten();
