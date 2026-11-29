@@ -98,3 +98,5 @@ impl SysCtl {
         self.configuration = [0; 2];
     }
 }
+
+crate::snapshot::device_state!(SysCtl { base, aperture, processor_id, leds, lock, flags, nonvolatile_flags, reset_level, configuration, data, control, status });

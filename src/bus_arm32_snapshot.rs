@@ -5,9 +5,15 @@ use crate::{
         cadence_wdt::Watchdog, ehci::Ehci, global_timer::GlobalTimer, pl330::Pl330,
         private_timer::PrivateTimer, scu::SnoopControlUnit, xilinx_gpio::XilinxGpio,
         xilinx_qspi::Qspi, xilinx_xadc::Xadc, zynq7000_slcr::Slcr,
+        isp1761::Isp1761, pl050::Pl050, pl110::Pl110, smc91x::Smc91x, sp804::Sp804,
+        sysctl::SysCtl, versatile_irq::{Vic, Sic}, versatile_pci::VersatilePci,
         zynqmp_dma::ZynqmpDma, zynqmp_ipi::Ipi, zynqmp_qspi::Qspi as ZynqQspi, zynqmp_rtc::Rtc,
     },
+    bus_translation::{PeripheralHandle, Port, Registration},
     cadence_uart::MappedCadenceUart,
+    cfi_flash::CfiFlash,
+    dma_engine::Width,
+    rv64_ethernet::{LocalPort, LocalSwitch},
     rv64_gem::Gem,
     snapshot::{DeviceState, invalid},
     stm32_gpio_board::GpioLed,
@@ -46,6 +52,19 @@ pub(super) struct Arm64Devices {
     qspis: Vec<ZynqQspi>,
 }
 
+pub(super) struct VersatileDevices {
+    vics: Vec<Vic>,
+    sics: Vec<Sic>,
+    pci: Vec<VersatilePci>,
+    ethernet: Vec<Smc91x>,
+    timers: Vec<Sp804>,
+    inputs: Vec<Pl050>,
+    usb: Vec<Isp1761>,
+    display: Vec<Pl110>,
+    system: Vec<SysCtl>,
+    flash: Vec<Registration>,
+}
+
 fn load_devices<T: DeviceState, Identity: Eq>(
     input: &mut impl Read, registered: &[T], same: impl Fn(&T) -> Identity,
 ) -> io::Result<Vec<T>> {
@@ -67,13 +86,10 @@ impl Bus {
         !self.trace_instructions()
             && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty()
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
-            && self.arm_sp804.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty()
-            && self.arm_pl110.is_empty() && self.emulator_controllers.is_empty() && self.arm_sysctl.is_empty()
+            && self.emulator_controllers.is_empty()
             && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty()
             && self.rzg_gpios.is_empty() && self.rzg_iics.is_empty() && self.rzg_irq_controllers.is_empty()
             && self.rzg_dmacs.is_empty() && self.rzg_scifas.is_empty() && self.virtual_consoles.is_empty()
-            && self.versatile_vics.is_empty() && self.versatile_sics.is_empty() && self.smc91x.is_empty()
-            && self.versatile_pci.is_empty()
             && self.arm_gems.iter().all(|gem| !gem.connected())
             && self.uart_file_backends.is_empty() && self.ethernet.is_empty()
     }
@@ -81,12 +97,17 @@ impl Bus {
     pub(super) fn supports_arm32_device_snapshot(&self) -> bool {
         self.supports_common_arm_device_snapshot()
             && self.aliases.is_empty() && self.initiator_ram.is_empty()
+            && self.translated_peripherals.iter().all(|device| device.cfi_flash().is_some() && device.ports.len() == 1)
             && self.arm_extra_gics.is_empty() && self.arm_pl031.is_empty()
             && self.zynqmp_dmas.is_empty() && self.zynq_ipis.is_empty() && self.zynq_rtcs.is_empty() && self.zynq_qspis.is_empty()
     }
 
     pub(super) fn supports_arm64_device_snapshot(&self) -> bool {
         self.supports_common_arm_device_snapshot() && self.zynq_power_actions.is_empty()
+            && self.arm_sp804.is_empty() && self.arm_pl050.is_empty() && self.arm_isp1761.is_empty()
+            && self.arm_pl110.is_empty() && self.arm_sysctl.is_empty() && self.versatile_vics.is_empty()
+            && self.versatile_sics.is_empty() && self.smc91x.is_empty() && self.versatile_pci.is_empty()
+            && self.translated_peripherals.is_empty()
     }
 
     pub(super) fn save_arm64_device_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
@@ -124,6 +145,93 @@ impl Bus {
         self.zynq_ipis = devices.ipis;
         self.zynq_rtcs = devices.rtcs;
         self.zynq_qspis = devices.qspis;
+    }
+
+    pub(super) fn save_versatile_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+        self.versatile_vics.save_state(output)?;
+        self.versatile_sics.save_state(output)?;
+        self.versatile_pci.save_state(output)?;
+        self.smc91x.save_state(output)?;
+        self.arm_sp804.save_state(output)?;
+        self.arm_pl050.save_state(output)?;
+        self.arm_isp1761.save_state(output)?;
+        self.arm_pl110.save_state(output)?;
+        self.arm_sysctl.save_state(output)?;
+        self.translated_peripherals.len().save_state(output)?;
+        for device in &self.translated_peripherals {
+            device.name.clone().save_state(output)?;
+            device.ports[0].base.save_state(output)?;
+            device.cfi_flash().unwrap().save_snapshot(output)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_versatile_snapshot(&self, input: &mut impl Read) -> io::Result<VersatileDevices> {
+        let mut devices = VersatileDevices {
+            vics: load_devices(input, &self.versatile_vics, |d| (d.name.clone(), d.base, d.slot))?,
+            sics: load_devices(input, &self.versatile_sics, |d| (d.name.clone(), d.base, d.parent.clone()))?,
+            pci: load_devices(input, &self.versatile_pci, |d| d.windows.clone())?,
+            ethernet: load_devices(input, &self.smc91x, |d| (d.name.clone(), d.base, d.vic_base, d.pin))?,
+            timers: load_devices(input, &self.arm_sp804, |d| (d.base, d.routes.clone()))?,
+            inputs: load_devices(input, &self.arm_pl050, |d| (d.name.clone(), d.base, d.aperture, d.routes.clone()))?,
+            usb: load_devices(input, &self.arm_isp1761, |d| (d.name.clone(), d.base, d.aperture, d.routes.clone()))?,
+            display: load_devices(input, &self.arm_pl110, |d| (d.base, d.aperture))?,
+            system: load_devices(input, &self.arm_sysctl, |d| (d.base, d.aperture))?,
+            flash: Vec::new(),
+        };
+        let count = usize::load_state(input)?;
+        if count > 256 {
+            return Err(invalid("invalid snapshot CFI flash count"));
+        }
+        for _ in 0..count {
+            let name = Option::<String>::load_state(input)?;
+            let base = u32::load_state(input)?;
+            let flash = CfiFlash::load_snapshot(input)?;
+            let (start, end) = (u64::from(base), u64::from(base) + u64::from(flash.size()));
+            let already_registered = self.translated_peripherals.iter().any(|device| {
+                device.name == name && device.ports[0].base == base && device.ports[0].length == flash.size()
+            });
+            if end > 1 << 32 || (self.overlaps(start, end) && !already_registered)
+                || devices.flash.iter().any(|device| device.name == name
+                    || super::overlaps_range(start, end, device.ports[0].base, device.ports[0].length))
+            {
+                return Err(invalid("invalid or overlapping snapshot CFI flash"));
+            }
+            let port = Port { base, length: flash.size(), region: None };
+            let mut device = Registration::new(PeripheralHandle::default(),
+                vec![(port, vec![Width::Byte, Width::Word, Width::DoubleWord])], Box::new(flash));
+            device.name = name;
+            devices.flash.push(device);
+        }
+        Ok(devices)
+    }
+
+    pub(super) fn restore_versatile_snapshot(&mut self, devices: VersatileDevices) {
+        self.versatile_vics = devices.vics;
+        self.versatile_sics = devices.sics;
+        self.versatile_pci = devices.pci;
+        self.smc91x = devices.ethernet;
+        self.arm_sp804 = devices.timers;
+        self.arm_pl050 = devices.inputs;
+        self.arm_isp1761 = devices.usb;
+        self.arm_pl110 = devices.display;
+        self.arm_sysctl = devices.system;
+        self.translated_peripherals = devices.flash;
+    }
+
+    pub(crate) fn snapshot_smc91x_link(&self) -> Option<(&str, &LocalPort)> {
+        let mut links = self.smc91x.iter().filter_map(|d| Some((d.name.as_str(), d.local_port()?)));
+        let link = links.next()?;
+        links.next().is_none().then_some(link)
+    }
+
+    pub(crate) fn restore_snapshot_smc91x_link(
+        &mut self, name: &str, switch: &LocalSwitch, input: &mut impl Read,
+    ) -> io::Result<()> {
+        let device = self.smc91x.iter_mut().find(|d| d.name == name)
+            .ok_or_else(|| invalid("snapshot Ethernet peripheral is missing"))?;
+        device.connect(switch);
+        device.local_port().unwrap().load_queue(input)
     }
 
     pub(super) fn save_arm32_device_snapshot(&self, output: &mut impl Write) -> io::Result<()> {

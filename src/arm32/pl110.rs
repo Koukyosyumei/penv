@@ -83,3 +83,5 @@ impl Pl110 {
         output.flush().map_err(|error| error.to_string())
     }
 }
+
+crate::snapshot::device_state!(Pl110 { base, aperture, buffer, frame_bytes, width, height });

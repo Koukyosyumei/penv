@@ -100,7 +100,7 @@ pub(crate) struct Isp1761 {
     pub(crate) aperture: u32,
     pub(crate) routes: Vec<(usize, usize)>,
     hub: Option<Hub>,
-    payload: Box<[u8]>,
+    payload: Box<[u8; 0x10000]>,
     regs: BTreeMap<u32, u32>,
     port: u32,
     interrupt: u32,
@@ -116,7 +116,7 @@ impl Isp1761 {
             aperture,
             routes,
             hub: None,
-            payload: vec![0; 0x10000].into_boxed_slice(),
+            payload: vec![0; 0x10000].into_boxed_slice().try_into().expect("fixed USB payload size"),
             regs: BTreeMap::new(),
             port: 0,
             interrupt: 0,
@@ -288,6 +288,27 @@ impl Isp1761 {
             self.done |= 1 << slot;
             self.interrupt |= ATL_INTERRUPT;
             self.status |= 1;
+        }
+    }
+}
+
+crate::snapshot::device_state!(Hub { port_count, devices, address, configuration, port_change, control_input, input_offset });
+crate::snapshot::device_state!(Isp1761 { name, base, aperture, routes, hub, payload, regs, port, interrupt, status, done });
+
+impl crate::snapshot::DeviceState for UsbInput {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let value: u8 = match self {
+            Self::Keyboard => 0,
+            Self::Mouse => 1,
+        };
+        value.save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => Ok(Self::Keyboard),
+            1 => Ok(Self::Mouse),
+            _ => Err(crate::snapshot::invalid("invalid UsbInput in snapshot")),
         }
     }
 }

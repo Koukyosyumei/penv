@@ -119,3 +119,23 @@ impl Pl050 {
         self.notified = true;
     }
 }
+
+crate::snapshot::device_state!(Pl050 { name, base, aperture, routes, control, clock_divisor, data, peripheral, command_parameter, input, notified });
+
+impl crate::snapshot::DeviceState for Device {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let value: u8 = match self {
+            Self::Keyboard => 0,
+            Self::Mouse => 1,
+        };
+        value.save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => Ok(Self::Keyboard),
+            1 => Ok(Self::Mouse),
+            _ => Err(crate::snapshot::invalid("invalid Device in snapshot")),
+        }
+    }
+}

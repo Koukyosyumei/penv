@@ -134,6 +134,7 @@ const SESSION_SNAPSHOT_V5: &[u8; 9] = b"PENVSESS\x05";
 const SESSION_SNAPSHOT_V6: &[u8; 9] = b"PENVSESS\x06";
 const SESSION_SNAPSHOT_V7: &[u8; 9] = b"PENVSESS\x07";
 const SESSION_SNAPSHOT: &[u8; 9] = b"PENVSESS\x08";
+const SINGLE_SWITCH_SNAPSHOT: &[u8; 9] = b"PENVSWCH\x01";
 const MULTI_SNAPSHOT: &[u8; 9] = b"PENVMULT\x02";
 
 fn multi_snapshot_version(header: &[u8]) -> Option<u8> {
@@ -734,7 +735,19 @@ impl Session {
             } else if self.rv64_switches.is_empty() {
                 machine.write_boot_snapshot(file)
             } else {
-                Err("unsupported snapshot of a single machine with an attached local switch".into())
+                let owner = self.machine.as_ref().ok_or("local switch requires a named machine")?;
+                let switch = self.rv64_switch_links.get(owner).ok_or("local switch has no attached machine")?;
+                let (device, port) = machine.bus.snapshot_smc91x_link()
+                    .ok_or("single-machine switch snapshot requires one SMC91x link")?;
+                if self.rv64_switches.len() != 1 {
+                    return Err("single-machine switch snapshot requires one switch".into());
+                }
+                machine.write_boot_snapshot(file)?;
+                use crate::snapshot::write_text;
+                file.write_all(SINGLE_SWITCH_SNAPSHOT).map_err(|e| e.to_string())?;
+                write_text(file, switch).map_err(|e| e.to_string())?;
+                write_text(file, device).map_err(|e| e.to_string())?;
+                port.save_queue(file).map_err(|e| e.to_string())
             }
         })
     }
@@ -933,6 +946,17 @@ impl Session {
                 self.load_named_machines(machine, &mut input, &selected, &root, version)?;
             } else {
                 machine.read_boot_snapshot(&mut input)?;
+                if input.fill_buf().map_err(|error| error.to_string())?.starts_with(SINGLE_SWITCH_SNAPSHOT) {
+                    use crate::snapshot::read_text;
+                    input.consume(SINGLE_SWITCH_SNAPSHOT.len());
+                    let switch_name = read_text(&mut input).map_err(|error| error.to_string())?;
+                    let device = read_text(&mut input).map_err(|error| error.to_string())?;
+                    let switch = crate::rv64_ethernet::LocalSwitch::default();
+                    machine.bus.restore_snapshot_smc91x_link(&device, &switch, &mut input)
+                        .map_err(|error| error.to_string())?;
+                    self.rv64_switches = HashMap::from([(switch_name.clone(), switch)]);
+                    self.rv64_switch_links = HashMap::from([(selected.clone(), switch_name)]);
+                }
             }
             if let Some(mips) = cpu_mips {
                 machine.set_monitor_cpu_rate(mips)?;

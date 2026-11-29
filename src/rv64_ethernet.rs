@@ -73,6 +73,38 @@ impl LocalSwitch {
 }
 
 impl LocalPort {
+    pub(crate) fn save_queue(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        use crate::snapshot::write_words;
+        let ports = self.ports.lock().expect("Ethernet switch lock");
+        let queue = ports[self.index].as_ref().expect("connected Ethernet port");
+        write_words(output, &[queue.len() as u64])?;
+        for frame in queue {
+            write_words(output, &[frame.len() as u64])?;
+            output.write_all(frame)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_queue(&self, input: &mut impl std::io::Read) -> std::io::Result<()> {
+        use crate::snapshot::{invalid, read_words};
+        let [count] = read_words(input)?;
+        if count > 128 {
+            return Err(invalid("invalid Ethernet switch queue length"));
+        }
+        let mut frames = VecDeque::new();
+        for _ in 0..count {
+            let [length] = read_words(input)?;
+            if !(14..=(MAX_FRAME - 4) as u64).contains(&length) {
+                return Err(invalid("invalid Ethernet switch frame length"));
+            }
+            let mut frame = vec![0; length as usize];
+            input.read_exact(&mut frame)?;
+            frames.push_back(frame);
+        }
+        self.ports.lock().expect("Ethernet switch lock")[self.index] = Some(frames);
+        Ok(())
+    }
+
     pub(crate) fn send(&self, frame: &[u8]) {
         let mut ports = self.ports.lock().expect("Ethernet switch lock");
         for (index, queue) in ports.iter_mut().enumerate() {
@@ -715,43 +747,21 @@ impl Bus {
     }
 
     pub(crate) fn save_local_ethernet_queue(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
-        use crate::snapshot::{invalid, write_words};
+        use crate::snapshot::invalid;
         let [mac] = self.rv64_devices.ethernet.as_slice() else {
             return Err(invalid("local switch requires one Ethernet MAC"));
         };
         let port = mac.local.as_ref().ok_or_else(|| invalid("Ethernet is not connected to a local switch"))?;
-        let ports = port.ports.lock().expect("Ethernet switch lock");
-        let queue = ports[port.index].as_ref().expect("connected Ethernet port");
-        write_words(output, &[queue.len() as u64])?;
-        for frame in queue {
-            write_words(output, &[frame.len() as u64])?;
-            output.write_all(frame)?;
-        }
-        Ok(())
+        port.save_queue(output)
     }
 
     pub(crate) fn load_local_ethernet_queue(&mut self, input: &mut impl std::io::Read) -> std::io::Result<()> {
-        use crate::snapshot::{invalid, read_words};
+        use crate::snapshot::invalid;
         let [mac] = self.rv64_devices.ethernet.as_mut_slice() else {
             return Err(invalid("local switch requires one Ethernet MAC"));
         };
         let port = mac.local.as_ref().ok_or_else(|| invalid("Ethernet is not connected to a local switch"))?;
-        let [count] = read_words(input)?;
-        if count > 128 {
-            return Err(invalid("invalid Ethernet switch queue length"));
-        }
-        let mut frames = VecDeque::new();
-        for _ in 0..count {
-            let [length] = read_words(input)?;
-            if !(14..=(MAX_FRAME - 4) as u64).contains(&length) {
-                return Err(invalid("invalid Ethernet switch frame length"));
-            }
-            let mut frame = vec![0; length as usize];
-            input.read_exact(&mut frame)?;
-            frames.push_back(frame);
-        }
-        port.ports.lock().expect("Ethernet switch lock")[port.index] = Some(frames);
-        Ok(())
+        port.load_queue(input)
     }
 
     pub fn connect_rv64_ethernet(&mut self, local: u16, peer: u16) -> Result<(), String> {

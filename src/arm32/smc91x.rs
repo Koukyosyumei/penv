@@ -86,6 +86,10 @@ impl Smc91x {
         self.status = TX_EMPTY;
     }
 
+    pub(crate) fn local_port(&self) -> Option<&LocalPort> {
+        self.link.as_ref()
+    }
+
     pub(crate) fn connect(&mut self, switch: &LocalSwitch) {
         self.link = Some(switch.connect());
     }
@@ -328,3 +332,8 @@ mod tests {
         assert!(!rx.irq());
     }
 }
+
+crate::snapshot::device_state!(Smc91x {
+    @default(link)
+    name, base, vic_base, pin, bank, registers, packets, rx, tx, sent, selected, allocation, pointer, status, mask,
+});

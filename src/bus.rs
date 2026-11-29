@@ -9530,7 +9530,7 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         self.supports_arm32_device_snapshot()
-            && self.arm_gic.as_ref().is_some_and(crate::arm_gic::Gic::supports_snapshot)
+            && self.arm_gic.as_ref().map_or(!self.versatile_vics.is_empty(), crate::arm_gic::Gic::supports_snapshot)
     }
 
     pub(crate) fn supports_arm64_snapshot(&self) -> bool {
@@ -9541,10 +9541,16 @@ impl Bus {
         use crate::snapshot::write_words;
         write_words(output, &[self.arm_events, self.pl011_uarts.len() as u64])?;
         self.save_uart_testers(output)?;
-        let gic = self.arm_gic.as_ref().unwrap();
-        gic.save_snapshot(output)?;
+        if !extended {
+            write_words(output, &[u64::from(self.arm_gic.is_some())])?;
+        }
+        if let Some(gic) = &self.arm_gic {
+            gic.save_snapshot(output)?;
+            if extended {
+                gic.save_security_snapshot(output)?;
+            }
+        }
         if extended {
-            gic.save_security_snapshot(output)?;
             write_words(output, &[self.arm_extra_gics.len() as u64])?;
             for (gic, _, _) in &self.arm_extra_gics {
                 gic.save_snapshot(output)?;
@@ -9561,6 +9567,8 @@ impl Bus {
         self.save_arm32_device_snapshot(output)?;
         if extended {
             self.save_arm64_device_snapshot(output)?;
+        } else {
+            self.save_versatile_snapshot(output)?;
         }
         self.save_sparse_memory(output)
     }
@@ -9583,7 +9591,7 @@ impl Bus {
     }
 
     pub(crate) fn load_arm_snapshot(&mut self, input: &mut impl Read, version: u8, extended: bool) -> io::Result<()> {
-        use crate::snapshot::{invalid, read_words};
+        use crate::snapshot::{invalid, read_bool, read_words};
         let [events, uart_count] = read_words(input)?;
         if uart_count != self.pl011_uarts.len() as u64 {
             return Err(invalid("snapshot PL011 count differs from the platform"));
@@ -9593,11 +9601,19 @@ impl Bus {
         let testers = (version >= 2)
             .then(|| self.read_uart_testers_snapshot(input, if device_state { 256 } else { uart_count }))
             .transpose()?;
-        let mut gic = self.arm_gic.as_ref().unwrap().clone();
-        gic.load_snapshot(input, version)?;
+        let has_gic = extended || version < 24 || read_bool(read_words::<1>(input)?[0])?;
+        if has_gic != self.arm_gic.is_some() {
+            return Err(invalid("snapshot interrupt controller differs from the platform"));
+        }
+        let mut gic = self.arm_gic.clone();
+        if let Some(gic) = &mut gic {
+            gic.load_snapshot(input, version)?;
+            if extended {
+                gic.load_security_snapshot(input)?;
+            }
+        }
         let mut extra_gics = Vec::new();
         let rtc_state = if extended {
-            gic.load_security_snapshot(input)?;
             if arm64_devices {
                 let [count] = read_words(input)?;
                 if count != self.arm_extra_gics.len() as u64 {
@@ -9628,6 +9644,7 @@ impl Bus {
         }
         let devices = device_state.then(|| self.load_arm32_device_snapshot(input, version)).transpose()?;
         let arm64_state = arm64_devices.then(|| self.load_arm64_device_snapshot(input)).transpose()?;
+        let versatile = (!extended && version >= 24).then(|| self.load_versatile_snapshot(input)).transpose()?;
         let contents = self.read_sparse_memory(input)?;
         for (region, contents) in self.regions.iter_mut().zip(contents) {
             region.bytes = contents;
@@ -9649,7 +9666,10 @@ impl Bus {
             *gic = saved;
         }
         self.arm_events = events;
-        self.arm_gic = Some(gic);
+        self.arm_gic = gic;
+        if let Some(devices) = versatile {
+            self.restore_versatile_snapshot(devices);
+        }
         self.pl011_uarts = uarts;
         Ok(())
     }

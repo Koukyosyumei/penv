@@ -109,3 +109,26 @@ impl VersatilePci {
         Some(())
     }
 }
+
+crate::snapshot::device_state!(Slot { device, bars });
+crate::snapshot::device_state!(VersatilePci { windows, slots });
+
+impl crate::snapshot::DeviceState for Window {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let value: u8 = match self {
+            Self::Host => 0,
+            Self::Devices => 1,
+            Self::Io => 2,
+        };
+        value.save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => Ok(Self::Host),
+            1 => Ok(Self::Devices),
+            2 => Ok(Self::Io),
+            _ => Err(crate::snapshot::invalid("invalid Window in snapshot")),
+        }
+    }
+}

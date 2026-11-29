@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::FileExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::{bus_translation::NativePeripheral, dma_engine::Width};
@@ -28,6 +28,7 @@ enum Mode {
 
 pub(crate) struct CfiFlash {
     file: File,
+    path: PathBuf,
     size: u32,
     width: usize,
     block: u32,
@@ -48,8 +49,43 @@ impl CfiFlash {
         if size < 256 || !size.is_power_of_two() {
             return Err("CFI flash size must be a power of two and at least 256 bytes".into());
         }
-        Ok(Self { file, size, width: width as usize, block: size.min(256 * 1024), volatile,
+        Ok(Self { file, path: path.to_owned(), size, width: width as usize, block: size.min(256 * 1024), volatile,
             status: 0, mode: Mode::Array, cache: None, dirty: BTreeMap::new(), buffer_start: 0 })
+    }
+
+    pub(crate) fn save_snapshot(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        use crate::snapshot::{DeviceState, invalid};
+        if !self.volatile {
+            return Err(invalid("cannot snapshot a writable CFI backing file"));
+        }
+        self.path.to_str().ok_or_else(|| invalid("CFI backing path is not UTF-8"))?.to_owned().save_state(output)?;
+        self.size.save_state(output)?;
+        self.width.save_state(output)?;
+        self.status.save_state(output)?;
+        self.mode.save_state(output)?;
+        self.dirty.save_state(output)?;
+        self.buffer_start.save_state(output)
+    }
+
+    pub(crate) fn load_snapshot(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        use crate::snapshot::{DeviceState, invalid};
+        let path = String::load_state(input)?;
+        let size = u32::load_state(input)?;
+        let width = match usize::load_state(input)? {
+            1 => Width::Byte,
+            2 => Width::Word,
+            4 => Width::DoubleWord,
+            _ => return Err(invalid("invalid CFI width in snapshot")),
+        };
+        let mut flash = Self::open(Path::new(&path), width, true, Some(size)).map_err(std::io::Error::other)?;
+        flash.status = u8::load_state(input)?;
+        flash.mode = Mode::load_state(input)?;
+        flash.dirty = BTreeMap::load_state(input)?;
+        flash.buffer_start = u64::load_state(input)?;
+        if flash.dirty.keys().any(|&address| address >= u64::from(size) || address % PAGE as u64 != 0) {
+            return Err(invalid("invalid CFI dirty page in snapshot"));
+        }
+        Ok(flash)
     }
 
     pub(crate) fn size(&self) -> u32 {
@@ -136,6 +172,10 @@ impl CfiFlash {
 }
 
 impl NativePeripheral for CfiFlash {
+    fn cfi_flash(&self) -> Option<&CfiFlash> {
+        Some(self)
+    }
+
     fn read(&mut self, region: Option<&str>, offset: u64) -> u64 {
         self.read_width(region, offset, Width::DoubleWord)
     }
@@ -213,5 +253,43 @@ impl NativePeripheral for CfiFlash {
                 _ => mode,
             },
         };
+    }
+}
+
+
+impl crate::snapshot::DeviceState for Mode {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let tag: u8 = match self {
+            Self::Array => 0,
+            Self::Query => 1,
+            Self::Identification => 2,
+            Self::Status => 3,
+            Self::Erase => 4,
+            Self::Program => 5,
+            Self::BufferCount => 6,
+            Self::BufferData(..) => 7,
+            Self::BufferConfirm(..) => 8,
+        };
+        tag.save_state(output)?;
+        match self {
+            Self::BufferData(count, bytes) => { count.save_state(output)?; bytes.save_state(output) },
+            Self::BufferConfirm(address, bytes) => { address.save_state(output)?; bytes.save_state(output) },
+            _ => Ok(()),
+        }
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        Ok(match u8::load_state(input)? {
+            0 => Self::Array,
+            1 => Self::Query,
+            2 => Self::Identification,
+            3 => Self::Status,
+            4 => Self::Erase,
+            5 => Self::Program,
+            6 => Self::BufferCount,
+            7 => Self::BufferData(usize::load_state(input)?, Vec::load_state(input)?),
+            8 => Self::BufferConfirm(u64::load_state(input)?, Vec::load_state(input)?),
+            _ => return Err(crate::snapshot::invalid("invalid CFI command state")),
+        })
     }
 }

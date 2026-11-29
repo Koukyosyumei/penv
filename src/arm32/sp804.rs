@@ -155,3 +155,6 @@ impl Sp804 {
         }
     }
 }
+
+crate::snapshot::device_state!(Counter { load, value, control, background, pending, phase });
+crate::snapshot::device_state!(Sp804 { base, routes, counters, frequency, previous_ns, integration, test_output });

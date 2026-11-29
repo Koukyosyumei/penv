@@ -169,3 +169,6 @@ impl Sic {
         }
     }
 }
+
+crate::snapshot::device_state!(Vic { name, base, slot, lines, wired, software, enabled, fiq, protection, vectors, controls, default_vector, servicing });
+crate::snapshot::device_state!(Sic { name, base, parent, pending, enabled, passthrough });

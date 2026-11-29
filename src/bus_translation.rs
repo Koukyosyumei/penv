@@ -30,6 +30,7 @@ pub enum RegistrationError {
 pub trait NativePeripheral {
     fn read(&mut self, region: Option<&str>, offset: u64) -> u64;
     fn write(&mut self, region: Option<&str>, offset: u64, value: u64);
+    fn cfi_flash(&self) -> Option<&crate::cfi_flash::CfiFlash> { None }
     fn start(&mut self) {}
     fn pause(&mut self) {}
     fn resume(&mut self) {}
@@ -80,6 +81,10 @@ impl Registration {
             widths,
             peripheral,
         }
+    }
+
+    pub(crate) fn cfi_flash(&self) -> Option<&crate::cfi_flash::CfiFlash> {
+        self.peripheral.cfi_flash()
     }
 
     pub fn external_call(
