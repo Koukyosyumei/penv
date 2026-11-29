@@ -1075,6 +1075,8 @@ enum Action {
     RzgAdxl345Sample(String, [i16; 3], i32),
     GpioOverlay(Vec<(String, u8, String, u8)>),
     Pl330Overlay(u32),
+    XadcSource(String, String, u16, u32),
+    XadcVoltage(String, String, f64),
     ArmStm32UartOverlay(crate::bus::ArmStm32Uart),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
     ArmGpioLedOverlay(String, String, u8),
@@ -2511,6 +2513,10 @@ fn run_commands<'a>(
             }
             Action::ArmStm32UartOverlay(settings) =>
                 machine.bus.map_arm_stm32_uart(settings).map(|()| None),
+            Action::XadcSource(parent, name, channel, microvolts) => machine.bus.xilinx_xadc_mut(parent)?
+                .attach_source(name.clone(), *channel, *microvolts).map(|()| None),
+            Action::XadcVoltage(parent, name, volts) => machine.bus.xilinx_xadc_mut(parent)?
+                .set_voltage(name, *volts).map(|()| None),
             Action::Pl330Overlay(base) => {
                 let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
                 machine.bus.map_arm_pl330(device).map(|()| None)
@@ -5472,7 +5478,9 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                 set_script_machine_selection(state, false, path, line + 1);
             }
             ["mach" | "machine", "clear"] => set_script_machine_selection(state, true, path, line + 1),
-            ["RestoreMonitorSnapshot", value] => {
+            [verb @ ("RestoreMonitorSnapshot" | "Load"), value]
+                if *verb == "RestoreMonitorSnapshot" || !state.machine && !state.boot.has_platform() =>
+            {
                 if state.machine || state.boot.has_platform() || state.boot.started || !state.boot.runtime.is_empty() {
                     return Err(error("snapshot bootstrap requires a fresh monitor"));
                 }
@@ -5687,7 +5695,7 @@ fn nonregular_snapshot(path: &Path) -> String {
     format!("Parameters did not match the signature: snapshot input is not a regular file: {}", path.display())
 }
 
-fn open_snapshot_input(path: &Path) -> Result<io::BufReader<fs::File>, String> {
+fn open_snapshot_input(path: &Path) -> Result<io::BufReader<Box<dyn Read>>, String> {
     let describe_error = |error: io::Error| {
         if error.kind() == io::ErrorKind::NotFound {
             missing_snapshot(path)
@@ -5702,7 +5710,14 @@ fn open_snapshot_input(path: &Path) -> Result<io::BufReader<fs::File>, String> {
     if !file.metadata().map_err(describe_error)?.is_file() {
         return Err(nonregular_snapshot(path));
     }
-    Ok(io::BufReader::new(file))
+    let mut input = io::BufReader::new(file);
+    let gzip = input.fill_buf().map_err(describe_error)?.starts_with(&[0x1f, 0x8b]);
+    let reader: Box<dyn Read> = if gzip {
+        Box::new(flate2::bufread::GzDecoder::new(input))
+    } else {
+        Box::new(input)
+    };
+    Ok(io::BufReader::new(reader))
 }
 
 fn missing_snapshot(path: &Path) -> String {
@@ -6007,6 +6022,18 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     }
     if let [entry] = entries.as_slice() && entry.model == "UART.STM32F7_USART" {
         return Ok(Action::ArmStm32UartOverlay(crate::platform::arm_stm32_uart_from_repl(&entry.name, entry.address()?, &entry.body)?));
+    }
+    if let [entry] = entries.as_slice() && entry.model == "Analog.ADCChannelSource" {
+        let (parent, channel) = entry.registration.as_deref().and_then(|value| value.split_once(' '))
+            .ok_or("ADC channel source requires a parent and channel")?;
+        let channel = u16::try_from(crate::parse_address(channel.trim())?).map_err(|_| "invalid ADC channel")?;
+        let microvolts = match entry.body.as_slice() {
+            [] => 0,
+            [(_, value)] => crate::parse_address(value.strip_prefix("defaultValueMicroVolts:")
+                .ok_or("unsupported ADC channel source property")?.trim())?,
+            _ => return Err("unsupported ADC channel source properties".into()),
+        };
+        return Ok(Action::XadcSource(parent.into(), entry.name.clone(), channel, microvolts));
     }
     if let [entry] = entries.as_slice() && entry.model == "DMA.PL330_DMA" && entry.body.is_empty() {
         return Ok(Action::Pl330Overlay(entry.address()?));
@@ -8162,16 +8189,13 @@ fn execute(
         [channel, "Volts", voltage] => {
             let target = resolve(channel)?;
             let target = target.strip_prefix("sysbus.").unwrap_or(target);
-            let (name, channel) = target
-                .split_once(".adc-channel")
-                .ok_or("expected ADC channel path")?;
-            Some(Action::Adc(
-                name.to_owned(),
-                channel.parse().map_err(|_| "invalid ADC channel number")?,
-                resolve(voltage)?
-                    .parse()
-                    .map_err(|_| "invalid ADC voltage")?,
-            ))
+            let volts = resolve(voltage)?.parse().map_err(|_| "invalid ADC voltage")?;
+            if let Some((name, channel)) = target.split_once(".adc-channel") {
+                Some(Action::Adc(name.to_owned(), channel.parse().map_err(|_| "invalid ADC channel number")?, volts))
+            } else {
+                let (parent, name) = target.split_once('.').ok_or("expected ADC channel path")?;
+                Some(Action::XadcVoltage(parent.into(), name.into(), volts))
+            }
         }
         _ => None,
     };
@@ -8189,7 +8213,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

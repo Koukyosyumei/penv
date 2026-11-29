@@ -264,6 +264,9 @@ impl Bus {
         for uart in &self.stm32_uarts {
             uart.receive_timeout.save_state(output)?;
         }
+        for adc in &self.xilinx_xadcs {
+            adc.save_conversion(output)?;
+        }
         Ok(())
     }
 
@@ -335,6 +338,9 @@ impl Bus {
                     return Err(invalid("overlapping snapshot STM32 UART"));
                 }
             }
+        }
+        for (saved, configured) in devices.xilinx_xadcs.iter_mut().zip(&self.xilinx_xadcs) {
+            saved.load_conversion(configured, input, version >= 27)?;
         }
         Ok(devices)
     }

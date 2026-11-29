@@ -4835,6 +4835,11 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn xilinx_xadc_mut(&mut self, name: &str) -> Result<&mut crate::arm32::xilinx_xadc::Xadc, String> {
+        self.xilinx_xadcs.iter_mut().find(|device| device.name() == name.trim_start_matches("sysbus."))
+            .ok_or_else(|| format!("unknown XADC peripheral {name:?}"))
+    }
+
     fn refresh_xilinx_xadc_irq(&mut self, index: usize) {
         let level = self.xilinx_xadcs[index].irq();
         for route in 0..self.xilinx_xadcs[index].routes.len() {

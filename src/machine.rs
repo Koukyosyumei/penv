@@ -3022,7 +3022,7 @@ impl Machine {
                 }
                 (0, [false; 3])
             };
-            self.bus.load_arm_snapshot(input, if version >= 10 { 23 } else { 16 }, true)?;
+            self.bus.load_arm_snapshot(input, match version { 12.. => 27, 10.. => 23, _ => 16 }, true)?;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.set_monitor_cpu_rate(rate).map_err(std::io::Error::other)?;
             self.bus.monitor_clock_step = steps;

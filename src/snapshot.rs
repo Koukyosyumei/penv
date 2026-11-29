@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
-pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0b";
-pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1a";
+pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0c";
+pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1b";
 pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
@@ -11,12 +11,12 @@ pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
 }
 
 pub(crate) fn arm64_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=11, ..] = header.strip_prefix(b"PENVAA64")? else { return None };
+    let &[version @ 1..=12, ..] = header.strip_prefix(b"PENVAA64")? else { return None };
     Some(version)
 }
 
 pub(crate) fn arm32_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=26, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
+    let &[version @ 1..=27, ..] = header.strip_prefix(b"PENVARM3")? else { return None };
     Some(version)
 }
 

@@ -488,7 +488,7 @@ pub(super) fn construct(
                 use crate::arm32::xilinx_xadc::Xadc;
                 let (base, _) = super::sysbus_range(entry, Xadc::SIZE)?;
                 let routes = arm_irq_routes(entry, &cpu_controllers)?;
-                machine.bus.map_xilinx_xadc(Xadc::new(base, routes))?;
+                machine.bus.map_xilinx_xadc(Xadc::new(entry.name.clone(), base, routes))?;
             }
             "SPI.XilinxQSPI" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
