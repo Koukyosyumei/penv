@@ -563,7 +563,9 @@ fn map_timer(
         if cpu.timer.is_some() {
             return Err(entry.error("CPU already has a generic timer"));
         }
-        cpu.timer = Some(crate::arm64::timer::Timer::new(frequency, default_frequency.unwrap_or(0), interrupts));
+        let mut timer = crate::arm64::timer::Timer::new(frequency, default_frequency.unwrap_or(0), interrupts);
+        timer.name = format!("{parent}.{}", entry.name);
+        cpu.timer = Some(timer);
         return Ok(());
     }
     let cpu = machine

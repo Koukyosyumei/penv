@@ -1149,6 +1149,7 @@ enum Action {
     EnableOpcodeCatalog(String, PathBuf, crate::rv64::opcode_catalog::Selection),
     ArmSystemRegister(String, String, Option<u64>),
     Aarch64SystemRegisters(String),
+    Aarch64TimerCountLogging(String, bool),
     Aarch64AvailableLevels(String, bool, bool),
     ArmExceptionState(String, bool, Option<String>),
     ExecutionMode(String, Option<bool>),
@@ -2361,7 +2362,11 @@ fn run_commands<'a>(
             }
             Action::PeripheralLog(target, level) => {
                 let name = target.strip_prefix("sysbus.").unwrap_or(target);
-                if machine.monitor_named_pc(name).is_ok() {
+                if let Some(timer) = machine.monitor_aarch64_timer(name) {
+                    timer.log_reads = *level <= 0;
+                    crate::monitor_log::set_target_level(name, *level);
+                    Ok(None)
+                } else if machine.monitor_named_pc(name).is_ok() {
                     crate::monitor_log::set_target_level(name, *level);
                     Ok(None)
                 } else {
@@ -2499,6 +2504,11 @@ fn run_commands<'a>(
                 {
                     writeln!(output.reply(), "0x{value:x}").map_err(|error| error.to_string())?;
                 }
+                Ok(None)
+            }
+            Action::Aarch64TimerCountLogging(target, enabled) => {
+                machine.monitor_aarch64_timer(target).ok_or_else(|| format!("unknown generic timer {target:?}"))?
+                    .log_counts = *enabled;
                 Ok(None)
             }
             Action::Aarch64SystemRegisters(cpu) => {
@@ -7189,6 +7199,9 @@ fn execute(
             resolve(target)?.trim_start_matches("sysbus.").into(),
             unquote(resolve(register)?).into(),
             Some(crate::parse_address64(resolve(value)?)?),
+        )),
+        [target, "EnableCountReadLogs", enabled] => Some(Action::Aarch64TimerCountLogging(
+            resolve(target)?.into(), parse_tester_bool(resolve(enabled)?)?,
         )),
         [target, "GetAllSystemRegisterValues"] =>
             Some(Action::Aarch64SystemRegisters(resolve(target)?.trim_start_matches("sysbus.").into())),

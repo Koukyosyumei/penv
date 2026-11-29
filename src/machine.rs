@@ -823,6 +823,12 @@ impl Machine {
         processor.monitor_system_register(register, value)
     }
 
+    pub(crate) fn monitor_aarch64_timer(&mut self, name: &str) -> Option<&mut crate::arm64::timer::Timer> {
+        let name = name.trim_start_matches("sysbus.");
+        let (cpu, _) = name.rsplit_once('.')?;
+        self.named_hart(cpu).ok()?.arm64.as_mut()?.timer.as_mut().filter(|timer| timer.name == name)
+    }
+
     pub(crate) fn monitor_aarch64_system_registers(&mut self, cpu: &str) -> Result<Vec<(&'static str, u64)>, String> {
         let cpu = self.named_hart(cpu)?.arm64.as_mut().ok_or("AArch64 system register inventory requires ARMv8-A")?;
         Ok(cpu.monitor_system_registers())
