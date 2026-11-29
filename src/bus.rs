@@ -217,11 +217,13 @@ enum TesterPort {
     Samd5(usize),
 }
 
+#[derive(Clone)]
 enum TesterHistory {
     Text(UartHistory),
     Binary(BinaryUartHistory),
 }
 
+#[derive(Clone)]
 struct UartTester {
     target: String,
     port: TesterPort,
@@ -422,6 +424,11 @@ struct ReverseMemoryWrite {
     bytes: Vec<u8>,
 }
 
+struct ReverseUartOutput {
+    testers: UartTestersSnapshot,
+    analyzer_lines: Vec<(TesterPort, String, Vec<u8>)>,
+}
+
 pub(crate) struct ReverseBusState {
     clint: Option<Clint>,
     plics: Vec<(String, Plic)>,
@@ -432,6 +439,7 @@ pub(crate) struct ReverseBusState {
     clock_ns: u128,
     uart_clock: u64,
     writes: Vec<ReverseMemoryWrite>,
+    uart_output: Option<ReverseUartOutput>,
 }
 
 #[derive(Default)]
@@ -439,6 +447,7 @@ pub struct Bus {
     monitor_log_level: Option<i8>,
     pub(crate) guest_access: Option<(usize, u32)>,
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
+    reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
     unimplemented_register_peripherals: Vec<(u32, String)>,
     subobject_testers: Vec<(u32, String, u32)>,
@@ -7235,6 +7244,16 @@ impl Bus {
         if bytes.is_empty() || (self.uart_testers.is_empty() && self.uart_logs.is_empty() && self.uart_file_backends.is_empty()) {
             return;
         }
+        if self.reverse_writes.is_some() && self.reverse_uart_output.is_none() {
+            self.reverse_uart_output = Some(ReverseUartOutput {
+                testers: UartTestersSnapshot {
+                    testers: self.uart_testers.clone(), selected: self.default_uart_tester,
+                    timeout: self.default_uart_timeout, echo: self.default_uart_echo,
+                    next_line: self.default_uart_next_line, pause: self.default_uart_pause,
+                },
+                analyzer_lines: self.uart_logs.clone(),
+            });
+        }
         let timestamp = self.monitor_time_ns(self.uart_clock_step);
         Self::observe_uart(&mut self.uart_testers, &mut self.uart_logs, &mut self.uart_file_backends, port, bytes, console, timestamp);
     }
@@ -7885,13 +7904,13 @@ impl Bus {
             && self.rv64_devices.ethernet.is_empty() && !self.rv64_devices.uarts.is_empty()
             && self.nvic.is_none() && self.clic.is_none() && self.miv_uart.is_none() && self.litex_uart.is_none() && self.uart.is_none()
             && self.ethernet.is_empty() && self.pydevs.is_empty() && !self.trace_instructions()
-            && self.uart_testers.is_empty() && self.aliases.is_empty() && self.memory_watch.is_none()
+            && self.uart_file_backends.is_empty() && self.aliases.is_empty() && self.memory_watch.is_none()
             && self.regions.iter().all(|region| region.flash_pages.is_none())
     }
 
     pub(crate) fn begin_rv32_reverse_step(&mut self) -> Result<ReverseBusState, String> {
         if !self.supports_rv32_reverse_execution() || self.reverse_writes.is_some() {
-            return Err("reverse execution requires supported RV32 peripherals and no pending trace or tester".into());
+            return Err("reverse execution requires supported RV32 peripherals without external output backends".into());
         }
         let devices = self.rv64_devices.capture_reverse_state();
         self.reverse_writes = Some(Vec::new());
@@ -7899,18 +7918,23 @@ impl Bus {
             clint: self.clint.clone(), plics: self.plics.clone(), gpios: self.sifive_gpios.clone(),
             devices, reservations: self.reservations,
             clock_step: self.monitor_clock_step, clock_ns: self.monitor_clock_ns,
-            uart_clock: self.uart_clock_step, writes: Vec::new(),
+            uart_clock: self.uart_clock_step, writes: Vec::new(), uart_output: None,
         })
     }
 
     pub(crate) fn end_rv32_reverse_step(&mut self, state: &mut ReverseBusState) {
         state.writes = self.reverse_writes.take().unwrap_or_default();
+        state.uart_output = self.reverse_uart_output.take();
     }
 
     pub(crate) fn rewind_rv32_step(&mut self, state: ReverseBusState) {
         for write in state.writes.into_iter().rev() {
             let region = &mut self.regions[write.backing];
             region.bytes[write.offset..write.offset + write.bytes.len()].copy_from_slice(&write.bytes);
+        }
+        if let Some(output) = state.uart_output {
+            self.restore_uart_testers_snapshot(output.testers);
+            self.uart_logs = output.analyzer_lines;
         }
         self.clint = state.clint;
         self.plics = state.plics;

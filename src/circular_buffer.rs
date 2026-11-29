@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+#[derive(Clone)]
 pub struct CircularBuffer<T> {
     items: VecDeque<T>,
     capacity: usize,

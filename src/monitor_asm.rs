@@ -70,24 +70,18 @@ pub(crate) fn assemble_source(
             rest = comment.split_once("*/").ok_or("unterminated ARM assembly comment")?.1;
         }
         cleaned.push_str(rest);
-        cleaned = cleaned.lines().map(|line| {
-            let line = line.split_once("//").map_or(line, |(code, _)| code);
-            line.split_once("  # ").map_or(line, |(code, _)| code)
-        })
-            .collect::<Vec<_>>().join("\n");
     }
     let source = if arm || aarch64 { cleaned.as_str() } else { source };
-    let comment = if arm || aarch64 { '@' } else { '#' };
     let instructions: Vec<_> = source
         .lines()
-        .map(|line| line.split_once(comment).map_or(line, |(code, _)| code))
-        .flat_map(|line| line.split(';'))
+        .flat_map(|line| assembly_statements(line, arm || aarch64))
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    if instructions.is_empty()
+    if instructions.is_empty() || instructions.iter().any(|line| line.ends_with('\\'))
         || instructions.iter().any(|line| {
-            if let Some((label, instruction)) = line.split_once(':') {
+            let syntax = unquoted_assembly(line);
+            if let Some((label, instruction)) = syntax.split_once(':') {
                 label.is_empty()
                     || !label
                         .chars()
@@ -106,12 +100,16 @@ pub(crate) fn assemble_source(
             "assembler triple {requested_triple} is unavailable for {triple}"
         ));
     }
-    let has_data = arm && instructions.iter().any(|line| {
-        let instruction = line.split_once(':').map_or(*line, |(_, text)| text.trim_start());
-        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".align" | ".balign"))
+    let has_data = instructions.iter().any(|line| {
+        let syntax = unquoted_assembly(line);
+        let instruction = syntax.split_once(':').map_or(syntax.as_str(), |(_, text)| text.trim_start());
+        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".string" | ".align" | ".balign"))
     });
     let labels: std::collections::HashSet<_> = instructions.iter()
-        .filter_map(|line| line.split_once(':').map(|(label, _)| label))
+        .filter_map(|line| {
+            let syntax = unquoted_assembly(line);
+            syntax.split_once(':').map(|(label, _)| &line[..label.len()])
+        })
         .collect();
     // A mode directive at a label applies to the instructions at that
     // address. Mark Thumb entry labels so ARM BLX relocations interwork.
@@ -186,17 +184,52 @@ fn lower_arm_symbol_move(line: &str, labels: &std::collections::HashSet<&str>) -
     line.to_owned()
 }
 
+// LLVM accepts semicolon-separated statements and quoted strings. Only
+// split on delimiters outside literals so data reaches the assembler intact.
+fn assembly_statements(line: &str, arm: bool) -> Vec<&str> {
+    let syntax = unquoted_assembly(line);
+    let comment = [syntax.find("//"), if arm { syntax.find('@') } else { syntax.find('#') },
+        if arm { syntax.find("  # ") } else { None }]
+        .into_iter().flatten().min().unwrap_or(line.len());
+    let mut begin = 0;
+    let mut statements = Vec::new();
+    for (end, _) in syntax[..comment].match_indices(';') {
+        statements.push(&line[begin..end]);
+        begin = end + 1;
+    }
+    statements.push(&line[begin..comment]);
+    statements
+}
+
+fn unquoted_assembly(line: &str) -> String {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut syntax = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter && !escaped {
+                quote = None;
+            }
+            escaped = ch == '\\' && !escaped;
+            syntax.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            syntax.push(' ');
+        } else {
+            syntax.push(ch);
+        }
+    }
+    syntax
+}
+
 fn unsupported_assembly_directive(instruction: &str, thumb: bool) -> bool {
     if !instruction.starts_with('.') || instruction.starts_with(".insn r ") {
         return false;
     }
-    if !thumb {
-        return true;
-    }
     let mut words = instruction.split_ascii_whitespace();
     match words.next() {
-        Some(".word" | ".short" | ".byte" | ".asciz") => false,
-        Some(".thumb" | ".arm") => words.next().is_some(),
+        Some(".equ" | ".word" | ".short" | ".byte" | ".asciz" | ".string") => false,
+        Some(".thumb" | ".arm") if thumb => words.next().is_some(),
         Some(".align") => !words.next().and_then(|word| word.parse::<u8>().ok())
             .is_some_and(|alignment| alignment <= 12 && words.next().is_none()),
         Some(".balign") => !words.next().and_then(|word| word.parse::<u32>().ok())

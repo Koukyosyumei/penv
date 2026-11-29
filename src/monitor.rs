@@ -5892,9 +5892,24 @@ fn execute(
         }
         [cpu, "AssembleBlock", address, source, options @ ..] => {
             let source = resolve(source)?;
-            let source = source.strip_prefix("\"\"\"").and_then(|s| s.strip_suffix("\"\"\""))
-                .or_else(|| source.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                .ok_or("expected quoted AssembleBlock source")?;
+            let source = if let Some(body) = source.strip_prefix("\"\"\"")
+                .and_then(|body| body.strip_suffix("\"\"\""))
+            {
+                body.to_owned()
+            } else {
+                let body = source.strip_prefix('"').and_then(|body| body.strip_suffix('"'))
+                    .ok_or("expected quoted AssembleBlock source")?;
+                let mut decoded = String::with_capacity(body.len());
+                let mut chars = body.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                        decoded.push(chars.next().unwrap());
+                    } else {
+                        decoded.push(ch);
+                    }
+                }
+                decoded
+            };
             let triple = assembly_option_triple(options)?;
             let token = resolve(address)?;
             let address = if let Some(expression) = token.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
@@ -5908,7 +5923,7 @@ fn execute(
             };
             Some(Action::AssembleBlock(
                 cpu.trim_start_matches("sysbus.").to_owned(), address,
-                triple.to_owned(), source.to_owned(), boot.session.number_mode,
+                triple.to_owned(), source, boot.session.number_mode,
             ))
         }
         [command, ..] if crate::monitor_log::is_command(command) => {

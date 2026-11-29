@@ -333,6 +333,7 @@ pub enum UartWaitMode {
     Prompt,
 }
 
+#[derive(Clone)]
 struct UartLineMatch {
     end: u8,
     prompt: bool,
@@ -437,6 +438,7 @@ impl FailingUartPattern {
     }
 }
 
+#[derive(Clone)]
 struct MultilineWait {
     patterns: Vec<FailingUartPattern>,
     candidates: Vec<usize>,
@@ -509,7 +511,7 @@ impl MultilineWait {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct UartHistory {
     carriage_return: bool,
     unread: VecDeque<(u8, u128)>,
@@ -822,7 +824,7 @@ impl UartHistory {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BinaryUartHistory {
     unread: VecDeque<u8>,
     wait: Option<BinaryWait>,
@@ -834,11 +836,13 @@ pub enum BinaryUartPattern {
     Regex(regex::bytes::Regex),
 }
 
+#[derive(Clone)]
 pub struct BinaryUartMatch {
     pub content: Vec<u8>,
     pub groups: Vec<Option<Vec<u8>>>,
 }
 
+#[derive(Clone)]
 struct BinaryWait {
     pattern: BinaryUartPattern,
     match_start: bool,
