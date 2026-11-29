@@ -7340,12 +7340,14 @@ fn execute(
         ["sysbus", "LoadBinary" | "LoadFdt", _, _] | ["sysbus", "LoadSymbolsFrom", _]
     ) && boot.runtime.iter().all(|entry| matches!(
         entry.action, Action::CpuHalted(_, Some(_)) | Action::CpuPaused(_, Some(_))
+            | Action::SetAdvanceImmediately { .. }
     ) || is_console_action(&entry.action) || is_log_capture_setup(&entry.action));
     if boot.started || !static_image_after_cpu_state
         && !matches!(words, ["showAnalyzer", _]) && boot.runtime.iter().any(|entry|
         !is_console_action(&entry.action) && !is_log_capture_setup(&entry.action)
             && !matches!(entry.action, Action::EmulationSeed(_) | Action::AllowPrivates(_) | Action::ExecutePython(_)
-                | Action::PythonAssignment(..) | Action::SetCrashOnAbort(_)))
+                | Action::PythonAssignment(..) | Action::SetCrashOnAbort(_)
+                | Action::SetAdvanceImmediately { .. }))
     {
         if matches!(
             boot.runtime.last().map(|entry| &entry.action),
