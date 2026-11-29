@@ -398,9 +398,17 @@ impl Rv64 {
         self.privilege.set_monitor_mstatus(value, self.misa());
     }
 
+    pub(crate) fn register_inventory(&self) -> ([u64; 32], u64, u64) {
+        (self.registers, self.pc, self.privilege.retired_instructions())
+    }
+
     pub(crate) fn translate_read(&self, bus: &mut Bus, address: u64) -> Result<u64, String> {
+        self.translate_debug_address(bus, address, READ)
+    }
+
+    pub(crate) fn translate_debug_address(&self, bus: &mut Bus, address: u64, access: u8) -> Result<u64, String> {
         self.translations
-            .translate(bus, &self.privilege, address, 1, READ)
+            .translate(bus, &self.privilege, address, 1, access)
             .map_err(|fault| {
                 format!(
                     "Failed to translate address {address:#x}: {}",

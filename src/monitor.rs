@@ -1125,6 +1125,8 @@ enum Action {
     CpuCondition(String, u32),
     CpuBlockSize(String, u32),
     CpuBlockHook(String, bool, String),
+    CpuWfiHook(String, String),
+    CpuExecutedInstructions(String),
     CpuWillExecuteIt(String, u8),
     NvicPriorityBoost(String, bool),
     CpuXpsr(String),
@@ -1139,7 +1141,7 @@ enum Action {
     GdbReverseExecution(bool),
     AutoSnapshot(Option<u64>),
     AutoSnapshotCount(NumberMode),
-    Rv32RegisterInventory(String, bool),
+    RiscvRegisterInventory(String, bool),
     StopGdbServer,
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
@@ -1444,7 +1446,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                 Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
-                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                    | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
@@ -1771,7 +1773,6 @@ fn run_commands<'a>(
                 let thumb = machine.cortex_m_cpu(cpu)?;
                 match property.as_str() {
                     "IsLockedUp" => writeln!(output.reply(), "{}", if thumb.locked_up() { "True" } else { "False" }),
-                    "ExecutedInstructions" => writeln!(output.reply(), "0x{:016X}", thumb.executed_instructions()),
                     "SecureState" => writeln!(output.reply(), "{}", if thumb.secure_state() { "True" } else { "False" }),
                     "GetItState" => writeln!(output.reply(), "{}", thumb.it_state()),
                     "FPCAR" | "FPCCR" | "FaultStatus" => {
@@ -1809,7 +1810,11 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::CpuTranslateAddress(cpu, address, write, execute) => {
+            Action::CpuTranslateAddress(cpu, address, write, execute) => (|| {
+                if let Some(physical) = machine.monitor_riscv_translate(cpu, u64::from(*address), *write, *execute)? {
+                    writeln!(output.reply(), "0x{physical:X}").map_err(|error| error.to_string())?;
+                    return Ok(None);
+                }
                 let unprivileged = machine.cortex_m_cpu(cpu)?.unprivileged();
                 let nvic = machine.bus.nvic.as_ref().ok_or("CPU has no NVIC")?;
                 let private = (0xe000_0000..0xe010_0000).contains(address);
@@ -1828,7 +1833,7 @@ fn run_commands<'a>(
                 let translated = if allowed { *address } else { u32::MAX };
                 writeln!(output.reply(), "0x{translated:08X}").map_err(|error| error.to_string())?;
                 Ok(None)
-            }
+            })(),
             Action::CpuSecurityState(cpu, secure) => {
                 machine.set_cortex_m_security(cpu, *secure)?;
                 Ok(None)
@@ -2119,16 +2124,37 @@ fn run_commands<'a>(
                 if *count == 0 {
                     return Err("MaximumBlockSize requires a positive instruction count".into());
                 }
-                machine.cortex_m_cpu(cpu)?;
+                if !machine.monitor_arm64_block_size(cpu, *count)? {
+                    machine.cortex_m_cpu(cpu)?;
+                }
                 Ok(None)
             }
             Action::CpuBlockHook(cpu, end, source) => {
-                machine.cortex_m_cpu(cpu)?;
+                let slot = machine.monitor_arm64_hook_slot(cpu)?;
+                if slot.is_none() {
+                    machine.cortex_m_cpu(cpu)?;
+                }
                 let hook = crate::cpu_python_hook::Hook::with_cpu(
                     source, machine.monitor_firmware.clone(), Some(cpu.clone()), cpu,
                 )?;
-                machine.bus.thumb_block_hooks[usize::from(*end)] = Some(hook);
+                if let Some(slot) = slot {
+                    machine.bus.arm64_hooks.insert((slot, u8::from(*end)), hook);
+                } else {
+                    machine.bus.thumb_block_hooks[usize::from(*end)] = Some(hook);
+                }
                 Ok(None)
+            }
+            Action::CpuWfiHook(cpu, source) => {
+                let slot = machine.monitor_arm64_hook_slot(cpu)?.ok_or("WFI state hooks require AArch64")?;
+                let hook = crate::cpu_python_hook::Hook::with_cpu(
+                    source, machine.monitor_firmware.clone(), Some(cpu.clone()), cpu,
+                )?;
+                machine.bus.arm64_hooks.insert((slot, 2), hook);
+                Ok(None)
+            }
+            Action::CpuExecutedInstructions(cpu) => {
+                let count = machine.native_instruction_count(cpu)?;
+                writeln!(output.reply(), "0x{count:016X}").map(|()| None).map_err(|error| error.to_string())
             }
             Action::CpuWillExecuteIt(cpu, it) => {
                 let thumb = machine.cortex_m_cpu(cpu)?;
@@ -2211,8 +2237,8 @@ fn run_commands<'a>(
             }
             Action::AutoSnapshotCount(mode) => mode.print(machine.auto_snapshot_count() as u64, 4, &mut output.reply())
                 .map(|()| None),
-            Action::Rv32RegisterInventory(cpu, instructions) => {
-                let (registers, pc, retired) = machine.monitor_rv32_registers(cpu)?;
+            Action::RiscvRegisterInventory(cpu, instructions) => {
+                let (registers, pc, retired) = machine.monitor_riscv_registers(cpu)?;
                 if *instructions {
                     writeln!(output.reply(), "{retired}").map_err(|error| error.to_string())?;
                 } else {
@@ -6170,7 +6196,7 @@ fn execute(
         ["emulation", "SnapshotTracker", "Count"] => Some(Action::AutoSnapshotCount(boot.session.number_mode)),
         ["reverseExecMode", enabled] => Some(Action::GdbReverseExecution(parse_tester_bool(resolve(enabled)?)?)),
         [cpu, operation @ ("GetCurrentInstructionsCount" | "GetRegistersValues")] =>
-            Some(Action::Rv32RegisterInventory(resolve(cpu)?.trim_start_matches("sysbus.").into(), *operation == "GetCurrentInstructionsCount")),
+            Some(Action::RiscvRegisterInventory(resolve(cpu)?.trim_start_matches("sysbus.").into(), *operation == "GetCurrentInstructionsCount")),
         ["machine", "EnableGdbLogging", port, value] => {
             let port = u16::try_from(crate::parse_address(resolve(port)?)?)
                 .map_err(|_| "GDB server port out of range")?;
@@ -7210,6 +7236,12 @@ fn execute(
         [target, "MaximumBlockSize", count] => Some(Action::CpuBlockSize(
             resolve(target)?.trim_start_matches("sysbus.").into(), crate::parse_address(resolve(count)?)?,
         )),
+        [target, "ExecutedInstructions"] =>
+            Some(Action::CpuExecutedInstructions(resolve(target)?.trim_start_matches("sysbus.").into())),
+        [target, "AddHookAtWfiStateChange", source] => Some(Action::CpuWfiHook(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            monitor_string(resolve(source)?).ok_or("expected quoted WFI state hook")?,
+        )),
         [target, property @ ("SetHookAtBlockBegin" | "SetHookAtBlockEnd"), source] => {
             let source = monitor_string(resolve(source)?).ok_or("expected quoted block hook")?;
             Some(Action::CpuBlockHook(
@@ -7551,7 +7583,7 @@ fn execute(
                 .parse()
                 .map_err(|_| "expected NVIC Clocked true or false")?,
         )),
-        [target, property @ ("IsLockedUp" | "ExecutedInstructions" | "GetItState" | "FPCAR" | "FPCCR" | "FaultStatus" | "SecureState")] => {
+        [target, property @ ("IsLockedUp" | "GetItState" | "FPCAR" | "FPCCR" | "FaultStatus" | "SecureState")] => {
             Some(Action::CpuStatus(resolve(target)?.trim_start_matches("sysbus.").into(), (*property).into()))
         }
         [target, "DoLazyFloatingPointStatePreservation", option @ ..] if option.len() <= 1 => Some(Action::CpuPreserveFp(
@@ -7653,7 +7685,7 @@ fn execute(
                         | Action::ExecutionMode(..) | Action::ArmFunctionLog(..)
                         | Action::CpuPc(..)
                         | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuMips(..)
-                        | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
+                        | Action::CpuBlockSize(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                         | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..) | Action::ReadCpuMips(..)
                         | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)

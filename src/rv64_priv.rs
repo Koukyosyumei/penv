@@ -246,6 +246,10 @@ impl Privilege {
         self.inhibit & 4 == 0
     }
 
+    pub(crate) fn retired_instructions(&self) -> u64 {
+        self.retired
+    }
+
     pub fn retire(&mut self) {
         self.retired = self.retired.wrapping_add(1);
     }

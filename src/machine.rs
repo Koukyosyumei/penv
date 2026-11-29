@@ -1805,12 +1805,43 @@ impl Machine {
         Ok(true)
     }
 
-    pub(crate) fn monitor_rv32_registers(&mut self, cpu: &str) -> Result<([u32; 32], u32, u64), String> {
+    pub(crate) fn monitor_riscv_registers(&mut self, cpu: &str) -> Result<([u64; 32], u64, u64), String> {
         let hart = self.named_hart(cpu)?;
-        if hart.rv64.is_some() || hart.arm32.is_some() || hart.arm64.is_some() || hart.thumb.is_some() {
-            return Err("register inventory requires RV32".into());
+        if let Some(rv64) = &hart.rv64 {
+            return Ok(rv64.register_inventory());
         }
-        Ok((hart.registers, hart.pc, hart.csr.retired_instructions()))
+        if hart.arm32.is_some() || hart.arm64.is_some() || hart.thumb.is_some() {
+            return Err("register inventory requires RISC-V".into());
+        }
+        Ok((hart.registers.map(u64::from), u64::from(hart.pc), hart.csr.retired_instructions()))
+    }
+
+    pub(crate) fn native_instruction_count(&mut self, name: &str) -> Result<u64, String> {
+        let hart = self.named_hart(name)?;
+        if let Some(cpu) = &hart.arm64 {
+            return Ok(cpu.executed_instructions);
+        }
+        if let Some(cpu) = &hart.thumb {
+            return Ok(cpu.executed_instructions());
+        }
+        if let Some(cpu) = &hart.rv64 {
+            return Ok(cpu.privilege.retired_instructions());
+        }
+        if hart.rv64.is_none() && hart.arm32.is_none() {
+            return Ok(hart.csr.retired_instructions());
+        }
+        Err("instruction count is unavailable on this CPU".into())
+    }
+
+    pub(crate) fn monitor_arm64_block_size(&mut self, name: &str, size: u32) -> Result<bool, String> {
+        let Some(cpu) = &mut self.named_hart(name)?.arm64 else { return Ok(false) };
+        cpu.max_block_size = size;
+        Ok(true)
+    }
+
+    pub(crate) fn monitor_arm64_hook_slot(&mut self, name: &str) -> Result<Option<usize>, String> {
+        let hart = self.named_hart(name)?;
+        Ok(hart.arm64.as_ref().map(|_| hart.slot))
     }
 
     pub(crate) fn gdb_architecture(&self, slots: &[usize]) -> Option<crate::gdb_remote::Architecture> {
@@ -1852,25 +1883,82 @@ impl Machine {
         Ok((0..self.hart_count()).collect())
     }
 
-    pub(crate) fn gdb_arm64_memory(&mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>) -> Result<Vec<u8>, ()> {
-        let hart = if slot == 0 { &self.primary } else { self.secondary.get(slot - 1).ok_or(())? };
-        let cpu = hart.arm64.as_ref().ok_or(())?;
+    pub(crate) fn monitor_riscv_translate(
+        &mut self, cpu: &str, address: u64, write: bool, execute: bool,
+    ) -> Result<Option<u64>, String> {
+        let slot = self.named_hart(cpu)?.slot;
+        let hart = if slot == 0 { &mut self.primary } else { &mut self.secondary[slot - 1] };
+        let access = if execute { crate::pmp::EXECUTE } else if write { crate::pmp::WRITE } else { crate::pmp::READ };
+        if let Some(rv64) = &hart.rv64 {
+            return rv64.translate_debug_address(&mut self.bus, address, access).map(Some);
+        }
+        if hart.arm64.is_none() && hart.arm32.is_none() && hart.thumb.is_none() {
+            let address = u32::try_from(address).map_err(|_| "RV32 address exceeds 32 bits")?;
+            return hart.translate(&mut self.bus, address, 1, access).map(|physical| Some(u64::from(physical)))
+                .map_err(|error| error.to_string());
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn gdb_memory(
+        &mut self, slot: usize, address: u64, count: usize, write: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ()> {
+        let hart = if slot == 0 { &mut self.primary } else { self.secondary.get_mut(slot - 1).ok_or(())? };
+        let access = if write.is_some() { crate::pmp::WRITE } else { crate::pmp::READ };
         let mut ranges = Vec::new();
         let mut offset = 0;
         while offset < count {
-            let virtual_address = address.checked_add(offset as u64).ok_or(())?;
-            let size = (count - offset).min(4096 - (virtual_address & 0xfff) as usize);
-            let physical = cpu.debug_address(&self.bus, slot, virtual_address, write.is_some()).ok_or(())?;
-            self.bus.cpu_ram64(slot, physical, size).ok_or(())?;
-            ranges.push((physical, offset, size));
+            let va = address.checked_add(offset as u64).ok_or(())?;
+            let size = (count - offset).min(4096 - (va & 0xfff) as usize);
+            let physical = if let Some(cpu) = &hart.arm64 {
+                cpu.debug_address(&self.bus, slot, va, write.is_some()).ok_or(())?
+            } else if let Some(cpu) = &hart.rv64 {
+                cpu.translate_debug_address(&mut self.bus, va, access).map_err(|_| ())?
+            } else if hart.arm32.is_none() && hart.thumb.is_none() {
+                let va = u32::try_from(va).map_err(|_| ())?;
+                u64::from(hart.translate(&mut self.bus, va, 1, access).map_err(|_| ())?)
+            } else {
+                va
+            };
+            let ram = self.bus.cpu_ram64(slot, physical, size).is_some();
+            if !ram && physical.checked_add(size as u64).is_none_or(|end| end > 1 << 32) {
+                return Err(());
+            }
+            ranges.push((physical, offset, size, ram));
             offset += size;
         }
-        let mut result = Vec::with_capacity(if write.is_some() { 0 } else { count });
-        for (physical, offset, size) in ranges {
-            if let Some(bytes) = write {
-                self.bus.cpu_memory64(slot, physical, size).ok_or(())?.copy_from_slice(&bytes[offset..offset + size]);
+        let mut result = Vec::with_capacity(if write.is_none() { count } else { 0 });
+        for (physical, offset, size, ram) in ranges {
+            if ram {
+                if let Some(bytes) = write {
+                    self.bus.cpu_memory64(slot, physical, size).ok_or(())?
+                        .copy_from_slice(&bytes[offset..offset + size]);
+                } else {
+                    result.extend_from_slice(self.bus.cpu_ram64(slot, physical, size).ok_or(())?);
+                }
             } else {
-                result.extend_from_slice(self.bus.cpu_ram64(slot, physical, size).ok_or(())?);
+                let mut cursor = 0;
+                while cursor < size {
+                    let address = (physical + cursor as u64) as u32;
+                    let width = [4, 2, 1].into_iter()
+                        .find(|&width| width <= size - cursor && address.is_multiple_of(width as u32))
+                        .unwrap();
+                    if let Some(bytes) = write {
+                        let start = offset + cursor;
+                        let mut value = [0; 4];
+                        value[..width].copy_from_slice(&bytes[start..start + width]);
+                        self.bus.write_scalar(address, width, u32::from_le_bytes(value), &mut std::io::sink(), true)
+                            .map_err(|_| ())?;
+                    } else {
+                        let value = match width {
+                            4 => self.bus.read_scalar::<4>(address, true),
+                            2 => self.bus.read_scalar::<2>(address, true),
+                            _ => self.bus.read_scalar::<1>(address, true),
+                        }.map_err(|_| ())?;
+                        result.extend_from_slice(&value.to_le_bytes()[..width]);
+                    }
+                    cursor += width;
+                }
             }
         }
         Ok(result)

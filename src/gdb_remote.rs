@@ -975,42 +975,17 @@ fn command(machine: &mut Machine, arch: Architecture, slot: usize, body: &str) -
             if count > MAX_PACKET / 2 {
                 return Err(());
             }
-            if arch == Architecture::Arm64 {
-                if verb == "M" {
-                    let bytes = hex_bytes(data.ok_or(())?.as_bytes())?;
-                    if bytes.len() != count {
-                        return Err(());
-                    }
-                    machine.gdb_arm64_memory(slot, address, count, Some(&bytes))?;
-                    return Ok("OK".into());
-                }
-                let mut output = String::new();
-                for byte in machine.gdb_arm64_memory(slot, address, count, None)? {
-                    write!(output, "{byte:02x}").map_err(|_| ())?;
-                }
-                return Ok(output);
-            }
             if verb == "M" {
                 let bytes = hex_bytes(data.ok_or(())?.as_bytes())?;
                 if bytes.len() != count {
                     return Err(());
                 }
-                if arch == Architecture::Rv64 {
-                    machine.bus.cpu_memory64(slot, address, count).ok_or(())?.copy_from_slice(&bytes);
-                } else {
-                    machine.bus.write_bytes(u32::try_from(address).map_err(|_| ())?, &bytes, &mut io::sink()).map_err(|_| ())?;
-                }
+                machine.gdb_memory(slot, address, count, Some(&bytes))?;
                 Ok("OK".into())
             } else {
                 let mut output = String::new();
-                if arch == Architecture::Rv64 {
-                    for byte in machine.bus.cpu_ram64(slot, address, count).ok_or(())? {
-                        write!(output, "{byte:02x}").map_err(|_| ())?;
-                    }
-                } else {
-                    for byte in machine.bus.read_bytes(u32::try_from(address).map_err(|_| ())?, count).map_err(|_| ())? {
-                        write!(output, "{:02x}", byte.map_err(|_| ())?).map_err(|_| ())?;
-                    }
+                for byte in machine.gdb_memory(slot, address, count, None)? {
+                    write!(output, "{byte:02x}").map_err(|_| ())?;
                 }
                 Ok(output)
             }

@@ -457,6 +457,7 @@ pub struct Bus {
     pub(crate) instruction_hooks: Vec<(usize, u32, u32, crate::cpu_python_hook::Hook)>,
     pub(crate) rv64_instruction_hooks: Vec<(usize, String, u64, u64, crate::cpu_python_hook::Hook)>,
     pub(crate) rv64_opcode_counters: std::collections::HashMap<usize, crate::thumb::opcode_counter::OpcodeCounters>,
+    pub(crate) arm64_hooks: BTreeMap<(usize, u8), crate::cpu_python_hook::Hook>,
     pub(crate) thumb_block_hooks: [Option<crate::cpu_python_hook::Hook>; 2],
     pub(crate) stack_access_hooks: BTreeMap<usize, crate::cpu_python_hook::Hook>,
     traceable_memory: Vec<(String, Vec<u32>, u32)>,
@@ -8182,7 +8183,7 @@ impl Bus {
     }
 
     pub(crate) fn supports_arm64_snapshot(&self) -> bool {
-        self.supports_arm_snapshot_state() && self.arm_gic.is_some()
+        self.supports_arm_snapshot_state() && self.arm_gic.is_some() && self.arm64_hooks.is_empty()
     }
 
     pub(crate) fn save_arm_snapshot(&self, output: &mut impl Write, extended: bool) -> io::Result<()> {
@@ -9015,6 +9016,17 @@ impl Bus {
             log.record(pc, opcode, width, thumb)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_arm64_hooks(&self, slot: usize) -> bool {
+        !self.arm64_hooks.is_empty() && self.arm64_hooks.range((slot, 0)..=(slot, 2)).next().is_some()
+    }
+
+    pub(crate) fn execute_arm64_hook(&mut self, slot: usize, event: u8, pc: u64, count: u64) -> Result<(), String> {
+        let Some(mut hook) = self.arm64_hooks.remove(&(slot, event)) else { return Ok(()) };
+        let result = hook.execute_arm64_hook(self, pc, count);
+        self.arm64_hooks.insert((slot, event), hook);
+        result
     }
 
     pub(crate) fn execute_thumb_block_hook(&mut self, end: bool, pc: u32, it: u8) -> Result<(), String> {

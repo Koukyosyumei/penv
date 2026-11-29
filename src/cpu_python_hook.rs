@@ -145,6 +145,9 @@ class CPU(Credential):
     @property
     def PC(self):
         return HexValue(scope['pc'])
+    @property
+    def ExecutedInstructions(self):
+        return scope.get('executed', 0)
     def DisassembleBlock(self, address, length):
         return bytes.fromhex(rpc(f'disassemble {int(address)} {int(length)}')).decode()
     def RemoveHooksAt(self, address):
@@ -195,6 +198,8 @@ for line in sys.stdin:
         if request.IsWrite:
             request.Value = int(fields[3])
         scope['request'] = request
+    elif fields[0] == 'arm64-hook':
+        scope.update(pc=int(fields[1]), executed=int(fields[2]))
     elif fields[0] == 'thumb-block':
         scope.update(pc=int(fields[1]), itstate=int(fields[2]))
     elif is_instruction:
@@ -398,6 +403,10 @@ impl Hook {
         let raised = self.invoke(bus, format_args!("monitor-value {}", encode(source)))?.is_some();
         let output = std::mem::take(&mut self.monitor_output);
         Ok(if raised { Err(output) } else { Ok(output) })
+    }
+
+    pub(crate) fn execute_arm64_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
+        self.invoke(bus, format_args!("arm64-hook {pc} {count}")).map(|_| ())
     }
 
     pub(crate) fn execute_thumb_block(&mut self, bus: &mut Bus, pc: u32, it: u8) -> Result<(), String> {

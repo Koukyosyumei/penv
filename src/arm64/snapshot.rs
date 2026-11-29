@@ -23,6 +23,7 @@ impl Cpu {
         if let Some(timer) = &self.timer {
             timer.save_snapshot(output)?;
         }
+        write_words(output, &[self.executed_instructions, u64::from(self.max_block_size)])?;
         Ok(())
     }
 
@@ -48,6 +49,18 @@ impl Cpu {
         if let Some(timer) = &mut self.timer {
             timer.load_snapshot(input)?;
         }
+        if version >= 3 {
+            let [executed, max_block_size] = read_words(input)?;
+            self.executed_instructions = executed;
+            self.max_block_size = u32::try_from(max_block_size).map_err(io::Error::other)?;
+            if self.max_block_size == 0 {
+                return Err(invalid("AArch64 maximum block size is zero"));
+            }
+        } else {
+            self.executed_instructions = 0;
+            self.max_block_size = 256;
+        }
+        self.block_instructions = 0;
         self.memory_fault = None;
         self.tlb.invalidate();
         Ok(())

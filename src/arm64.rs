@@ -19,6 +19,10 @@ enum Wait {
 #[derive(Clone)]
 pub(crate) struct Cpu {
     pub pc: u64,
+    pub(crate) executed_instructions: u64,
+    pub(crate) max_block_size: u32,
+    block_instructions: u32,
+    ends_block: bool,
     x: [u64; 31],
     vector: [u128; 32],
     system: system::System,
@@ -33,6 +37,10 @@ impl Default for Cpu {
     fn default() -> Self {
         Self {
             pc: 0,
+            executed_instructions: 0,
+            max_block_size: 256,
+            block_instructions: 0,
+            ends_block: false,
             x: [0; 31],
             vector: [0; 32],
             system: system::System::default(),
@@ -280,10 +288,31 @@ impl Cpu {
         slot: usize,
         output: &mut impl Write,
     ) -> Result<Step, String> {
-        let result = self.step_guest(bus, slot, output);
+        let was_waiting = self.sleeping();
+        let hooked = bus.has_arm64_hooks(slot);
+        if hooked && self.block_instructions == 0 && !was_waiting {
+            bus.execute_arm64_hook(slot, 0, self.pc, self.executed_instructions)?;
+        }
+        let result = self.step_guest(bus, slot, output, hooked);
         if let Some(fault) = self.memory_fault.take() {
             self.pc = self.system.memory_abort(fault, self.pc, self.nzcv);
+            self.block_instructions = 0;
             return Ok(Step::Trap);
+        }
+        if matches!(result, Ok(Step::Retired)) {
+            self.executed_instructions = self.executed_instructions.wrapping_add(1);
+            if hooked {
+                self.block_instructions += 1;
+                if self.ends_block || self.block_instructions >= self.max_block_size {
+                    self.block_instructions = 0;
+                    bus.execute_arm64_hook(slot, 1, self.pc, self.executed_instructions)?;
+                }
+                if was_waiting != self.sleeping() {
+                    bus.execute_arm64_hook(slot, 2, self.pc, self.executed_instructions)?;
+                }
+            }
+        } else if hooked {
+            self.block_instructions = 0;
         }
         result
     }
@@ -293,6 +322,7 @@ impl Cpu {
         bus: &mut Bus,
         slot: usize,
         output: &mut impl Write,
+        hooked: bool,
     ) -> Result<Step, String> {
         bus.refresh_arm_gic_inputs();
         let timer_now = self
@@ -331,6 +361,15 @@ impl Cpu {
         }
         let physical = self.physical_range(bus, slot, self.pc, 4, mmu::Access::Fetch)?;
         let instruction = self.fetch_at(bus, slot, physical)?;
+        if hooked {
+            self.ends_block = matches!(instruction, 0xd503_205f | 0xd503_207f | 0xd69f_03e0)
+                || instruction & 0x7c00_0000 == 0x1400_0000
+                || matches!(instruction & 0x7e00_0000, 0x3400_0000 | 0x3600_0000)
+                || matches!(instruction & 0xff00_0000, 0x5400_0000 | 0xd400_0000 | 0xd600_0000);
+        }
+        if bus.trace_instructions() {
+            bus.trace_instruction(slot, self.pc, u64::from(instruction), 4, false)?;
+        }
         if fp_access(instruction)
             && let Some(vector) = self.system.trap_fp_access(self.pc, self.nzcv)
         {
