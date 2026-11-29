@@ -1979,6 +1979,11 @@ impl Cpu {
                 || matches!(instruction & 0xff70_f010, 0xf650_f000 | 0xf710_f000 | 0xf750_f000)
             {
                 // Prefetch hints have no architectural effect on coherent backing memory.
+            } else if instruction & 0xffff_fdff == 0xf101_0000 {
+                // Renode raises an undefined instruction for the unimplemented BE8 mode.
+                if instruction & (1 << 9) != 0 {
+                    next = self.undefined(next, registers);
+                }
             } else if !matches!(
                 instruction & 0xffff_fff0,
                 0xf57f_f040 | 0xf57f_f050 | 0xf57f_f060
