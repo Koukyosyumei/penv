@@ -1099,6 +1099,7 @@ enum Action {
     ExecutePython(String),
     InvalidPythonSource(String),
     RegisterPyDev(String, u32, u32, bool),
+    RegisterPyDevFile(Asset, PathBuf, u32, u32, bool),
     SetCrashOnAbort(bool),
     PythonAddressHook(String, Option<u32>, String),
     InstallCustomInstruction(String, String, String),
@@ -1456,7 +1457,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
                     | Action::PythonAssignment(..) | Action::ExecutePython(..)
-                    | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
+                    | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                     | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..) | Action::PythonAddressHook(..) | Action::WaitForTesterLines(..)
                     | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                     | Action::MonitorAssignment(..) | Action::MonitorEcho(..) | Action::MonitorAlias(..) | Action::MonitorMacro(..) | Action::SetMachineCleared(_) | Action::InvokeMonitorMacro(..) | Action::InvokeMonitorScript(..) | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::AutoSnapshot(_) | Action::AutoSnapshotCount(_) | Action::SaveMemory(..) | Action::ClearMemory | Action::LoadMemory(_)
@@ -1730,6 +1731,14 @@ fn run_commands<'a>(
             Action::RegisterPyDev(source, address, size, initable) => machine.bus
                 .map_pydev(source, *address, *size, *initable)
                 .map(|()| None),
+            Action::RegisterPyDevFile(asset, root, address, size, initable) => {
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                let source = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                if source.len() > MAX_MONITOR_PAYLOAD {
+                    return Err("Python peripheral source exceeds the monitor input limit".into());
+                }
+                machine.bus.map_pydev(&source, *address, *size, *initable).map(|()| None)
+            }
             Action::SetCrashOnAbort(enabled) => {
                 machine.bus.suppress_cpu_abort = !enabled;
                 Ok(None)
@@ -4738,7 +4747,7 @@ fn is_empty_machine_action(action: &Action) -> bool {
         | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::RunFor(_) | Action::RunUntil(_)
         | Action::RunToSyncPoint | Action::SetEmulationPaused(_)
         | Action::ClearMemory | Action::DescribeSnapshotPlatform | Action::InvalidPythonSource(..)
-        | Action::RegisterPyDev(..) | Action::SetCrashOnAbort(..))
+        | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..) | Action::SetCrashOnAbort(..))
 }
 
 pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), String> {
@@ -6310,6 +6319,15 @@ fn execute(
                 None => Action::InvalidPythonSource(text.to_owned()),
             })
         }
+        ["machine", "PyDevFromFile", file, address, size, initable] => {
+            let file = resolve(file)?.strip_prefix('@').ok_or("expected an @path to the Python peripheral")?;
+            Some(Action::RegisterPyDevFile(
+                Asset::new(file, script), root.to_owned(),
+                crate::parse_address(resolve(address)?)?,
+                crate::parse_address(resolve(size)?)?,
+                parse_tester_bool(resolve(initable)?)?,
+            ))
+        }
         ["machine", "PyDevFromString", source, address, size, initable] => Some(Action::RegisterPyDev(
             monitor_string(resolve(source)?).ok_or("expected quoted PyDev source")?,
             crate::parse_address(resolve(address)?)?,
@@ -7615,7 +7633,7 @@ fn execute(
                     action,
                     Action::BusScalar(_) | Action::BusRedirect(..) | Action::ContextBusScalar(..) | Action::CpuVectorTable(..) | Action::CpuStatus(..) | Action::NvicSignal(..)
                         | Action::DisassembleBlock(..) | Action::BusEndianness | Action::BusWhatIsAt(..) | Action::ExecutePython(..) | Action::PythonHook(..)
-                        | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..)
+                        | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
                         | Action::RamOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
