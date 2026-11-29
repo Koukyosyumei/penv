@@ -121,6 +121,22 @@ impl Cpu {
                     self.write(rd, value, true, false);
                 }
             }
+            word if word & 0x7fe0_e000 == 0x1ac0_4000 => {
+                let size = (word >> 10) & 3;
+                if wide != (size == 3) {
+                    return Err(self.unsupported(word));
+                }
+                let mut result = self.read(rn, false) as u32;
+                let data = self.read(rm, false).to_le_bytes();
+                let polynomial = if word & (1 << 12) == 0 { 0xedb8_8320 } else { 0x82f6_3b78 };
+                for &byte in &data[..1 << size] {
+                    result ^= u32::from(byte);
+                    for _ in 0..8 {
+                        result = (result >> 1) ^ (polynomial & 0u32.wrapping_sub(result & 1));
+                    }
+                }
+                self.write(rd, u64::from(result), false, false);
+            }
             word if word & 0x7c00_0000 == 0x1400_0000 => {
                 if wide {
                     self.x[30] = next;
