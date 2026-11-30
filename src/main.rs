@@ -148,6 +148,8 @@ mod snapshot;
 mod arm32;
 mod arm_gic;
 mod cfi_flash;
+mod cosimulation;
+mod virtio_block;
 mod simulation;
 mod stm32_adc;
 mod stm32_can;
@@ -584,6 +586,14 @@ fn run() -> Result<ExitCode, String> {
         }
         Some(Some("-V" | "--version")) => {
             println!("penv {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Some("cosimulation-worker")) => {
+            let library = args.next().ok_or("missing co-simulation library")?;
+            if args.next().is_some() {
+                return Err("unexpected co-simulation worker argument".into());
+            }
+            crate::cosimulation::run_worker(std::path::Path::new(&library))?;
             return Ok(ExitCode::SUCCESS);
         }
         Some(Some("switch")) => {

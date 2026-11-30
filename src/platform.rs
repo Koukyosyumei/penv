@@ -3725,13 +3725,75 @@ fn map_pl011(entry: &Entry, nvic: Option<&Entry>, bus: &mut Bus) -> Result<(), S
     bus.map_pl011(uart).map_err(|error| entry.error(&error))
 }
 
+pub(crate) fn cosimulation_configuration<Source>(
+    name: &str, registration: Option<&str>, body: &[(Source, String)],
+) -> Result<crate::cosimulation::Configuration, String> {
+    let (base, size) = parse_sysbus_range(registration, 0)?;
+    let mut config = crate::cosimulation::Configuration {
+        name: name.to_owned(), base, size, routes: Vec::new(),
+        frequency: 0, limit: 100_000, timeout_ms: 10_000,
+    };
+    let mut signal_range = None;
+    for (_, line) in body {
+        if let Some((signal, destination)) = line.split_once("->") {
+            let signal = crate::parse_address64(signal.trim())?;
+            let (gic, irq) = destination.trim().split_once('@')
+                .ok_or_else(|| String::from("co-simulation interrupt requires controller@pin"))?;
+            let irq = number(irq.trim())? as usize;
+            config.routes.push((signal, gic.trim().to_owned(), irq));
+            continue;
+        }
+        let (key, value) = line.split_once(':').ok_or_else(|| String::from("invalid co-simulation property"))?;
+        let value = value.trim();
+        match key.trim() {
+            "frequency" => config.frequency = crate::parse_address64(value)?,
+            "limitBuffer" => config.limit = crate::parse_address64(value)?,
+            "timeout" => config.timeout_ms = i32::try_from(number(value)?).map_err(|_| String::from("co-simulation timeout is out of range"))?,
+            "cosimToRenodeSignalRange" => {
+                let range = value.strip_prefix('<').and_then(|value| value.strip_suffix('>'))
+                    .and_then(|value| value.split_once(',')).ok_or_else(|| String::from("invalid co-simulation signal range"))?;
+                let start = crate::parse_address64(range.0.trim())?;
+                let count = crate::parse_address64(range.1.trim().strip_prefix('+').ok_or("expected +length")?)?;
+                signal_range = Some(start..start.checked_add(count).ok_or_else(|| String::from("co-simulation signal range overflow"))?);
+            }
+            _ => return Err(String::from("unsupported co-simulation property")),
+        }
+    }
+    if config.size == 0 || config.limit == 0 || config.timeout_ms <= 0 {
+        return Err(String::from("co-simulation requires a non-empty range and positive timeout and tick buffer"));
+    }
+    if config.routes.iter().any(|(signal, _, _)| !signal_range.as_ref().is_some_and(|range| range.contains(signal))) {
+        return Err(String::from("co-simulation interrupt is outside the declared signal range"));
+    }
+    Ok(config)
+}
+
+pub(crate) fn virtio_block_configuration<Source>(
+    name: &str, registration: Option<&str>, body: &[(Source, String)],
+) -> Result<crate::virtio_block::Configuration, String> {
+    let (base, size) = parse_sysbus_range(registration, crate::virtio_block::Device::SIZE)?;
+    if size != crate::virtio_block::Device::SIZE {
+        return Err("VirtIO block requires a 512-byte MMIO aperture".into());
+    }
+    let [(_, wire)] = body else { return Err("VirtIO block requires one interrupt route".into()); };
+    let (output, target) = wire.split_once("->").ok_or("VirtIO block requires an IRQ route")?;
+    if !matches!(output.trim(), "" | "IRQ") {
+        return Err("unexpected VirtIO interrupt output".into());
+    }
+    let (controller, interrupt) = target.trim().split_once('@').ok_or("expected VirtIO controller@interrupt")?;
+    Ok(crate::virtio_block::Configuration { name: name.to_owned(), base,
+        target: controller.trim().to_owned(), interrupt: number(interrupt.trim())? as usize })
+}
+
 fn sysbus_range(entry: &Entry, default_size: u32) -> Result<(u32, u32), String> {
-    let registration = entry
-        .registration
-        .as_deref()
+    parse_sysbus_range(entry.registration.as_deref(), default_size).map_err(|error| entry.error(&error))
+}
+
+fn parse_sysbus_range(registration: Option<&str>, default_size: u32) -> Result<(u32, u32), String> {
+    let registration = registration
         .and_then(|s| s.strip_prefix("sysbus"))
         .filter(|s| s.starts_with(char::is_whitespace))
-        .ok_or_else(|| entry.error("expected peripheral registered on sysbus"))?
+        .ok_or_else(|| "expected peripheral registered on sysbus")?
         .trim();
     let (base, size) = if let Some(range) = registration
         .strip_prefix('<')
@@ -3740,15 +3802,12 @@ fn sysbus_range(entry: &Entry, default_size: u32) -> Result<(u32, u32), String> 
         let (base, size) = range
             .split_once(',')
             .and_then(|(base, size)| Some((base.trim(), size.trim().strip_prefix('+')?.trim())))
-            .ok_or_else(|| entry.error("expected registration range <base, +size>"))?;
+            .ok_or_else(|| "expected registration range <base, +size>")?;
         (number(base), number(size))
     } else {
         (number(registration), Ok(default_size))
     };
-    Ok((
-        base.map_err(|e| entry.error(&e))?,
-        size.map_err(|e| entry.error(&e))?,
-    ))
+    Ok((base?, size?))
 }
 
 fn parse_si70xx(entry: &Entry, controller: &Entry) -> Result<Sensor, String> {

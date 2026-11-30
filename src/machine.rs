@@ -3797,7 +3797,8 @@ impl Machine {
     }
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
-        if self.bus.rzg_timer_running() || self.bus.has_timed_arm_uart_input() || remaining <= 1
+        if self.bus.rzg_timer_running() || self.bus.has_timed_arm_uart_input()
+            || !self.bus.cosimulation.is_empty() || remaining <= 1
             || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
                 && self.primary.arm64.as_ref().is_none_or(|cpu| !cpu.sleeping())
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
@@ -3931,6 +3932,9 @@ impl Machine {
             self.elapsed_steps = self.elapsed_steps.wrapping_add(1);
             self.bus.uart_clock_step = self.elapsed_steps;
             self.bus.advance_rzg_timers(output);
+            if !self.bus.cosimulation.is_empty() {
+                self.bus.update_cosimulation().map_err(|error| error.to_string())?;
+            }
             while let Some(index) = self
                 .uart_device_events
                 .iter()

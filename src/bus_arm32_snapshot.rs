@@ -84,7 +84,7 @@ fn load_devices<T: DeviceState, Identity: Eq>(
 
 impl Bus {
     fn supports_common_arm_device_snapshot(&self) -> bool {
-        !self.trace_instructions()
+        !self.trace_instructions() && self.cosimulation.is_empty() && self.virtio_block.is_empty()
             && self.arm_hooks.is_empty() && self.bus_watchpoints.is_empty()
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
             && self.rzg_timers.is_empty() && self.rzg_cpgs.is_empty() && self.rzg_mhus.is_empty() && self.rzg_spis.is_empty()

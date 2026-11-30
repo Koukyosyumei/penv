@@ -157,6 +157,9 @@ pub(super) fn construct(
         let mut processor = Cpu::new(profile);
         processor.model = model;
         processor.set_affinity(affinity);
+        if entry.model == "CPU.ARMv7AExperimental" {
+            processor.pmu = Some(crate::arm32::pmu::Pmu::default());
+        }
         if processor.is_v8r() {
             processor
                 .configure_pmsa(regions, hypervisor_regions)
@@ -483,6 +486,12 @@ pub(super) fn construct(
                     .map(|&(_, value)| machine.bus.scoped_cpu_index(value)).transpose();
                 let cpu0 = slot("cpu0")?.ok_or_else(|| entry.error("Zynq-7000 SLCR requires cpu0"))?;
                 machine.bus.map_zynq7000_slcr(Slcr::new(base, [Some(cpu0), slot("cpu1")?]))?;
+            }
+            "Storage.VirtIOBlockDevice" => {
+                machine.bus.map_virtio_block(&super::virtio_block_configuration(&entry.name, entry.registration.as_deref(), &entry.body)?)?;
+            }
+            "CoSimulated.CoSimulatedPeripheral" => {
+                machine.bus.map_cosimulation(&super::cosimulation_configuration(&entry.name, entry.registration.as_deref(), &entry.body)?)?;
             }
             "Analog.Xilinx_XADC" => {
                 use crate::arm32::xilinx_xadc::Xadc;

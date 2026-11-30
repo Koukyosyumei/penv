@@ -612,6 +612,8 @@ pub struct Bus {
     arm_isp1761: Vec<crate::arm32::isp1761::Isp1761>,
     emulator_controllers: Vec<crate::arm32::emulator_controller::Controller>,
     arm_pl050: Vec<crate::arm32::pl050::Pl050>,
+    pub(crate) virtio_block: Vec<crate::virtio_block::Device>,
+    pub(crate) cosimulation: Vec<crate::cosimulation::Peripheral>,
     arm_pl330: Vec<crate::arm32::pl330::Pl330>,
     zynq7000_slcrs: Vec<crate::arm32::zynq7000_slcr::Slcr>,
     xilinx_xadcs: Vec<crate::arm32::xilinx_xadc::Xadc>,
@@ -3911,6 +3913,8 @@ impl Bus {
                 overlaps_range(start, end, window.base, timer.size())
             }))
             || self.versatile_vics.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::versatile_irq::Vic::SIZE))
+            || self.virtio_block.iter().any(|device| overlaps_range(start, end, device.base, crate::virtio_block::Device::SIZE))
+            || self.cosimulation.iter().any(|device| overlaps_range(start, end, device.base, device.size))
             || self.versatile_pci.iter().any(|controller| controller.windows.iter()
                 .any(|&(base, size, _)| overlaps_range(start, end, base, size)))
             || self.smc91x.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::smc91x::Smc91x::SIZE))
@@ -4747,6 +4751,89 @@ impl Bus {
                 gic.set_shared(pin, level);
             }
         }
+    }
+
+    pub(crate) fn map_virtio_block(&mut self, config: &crate::virtio_block::Configuration) -> Result<(), String> {
+        self.check_peripheral_range(config.base, crate::virtio_block::Device::SIZE)?;
+        let &slot = self.arm_gic_names.get(&config.target)
+            .ok_or_else(|| format!("unknown VirtIO interrupt controller {:?}", config.target))?;
+        let (gic, _) = self.arm_gic_for_cpu(slot).ok_or("VirtIO interrupt controller has no CPU")?;
+        if config.interrupt >= gic.shared_interrupt_count() || self.virtio_block.iter().any(|device| device.name == config.name) {
+            return Err("invalid or duplicate VirtIO block configuration".into());
+        }
+        self.virtio_block.push(crate::virtio_block::Device::new(config, slot));
+        Ok(())
+    }
+
+    pub(crate) fn load_virtio_block_image(&mut self, name: &str, path: &Path, persistent: bool) -> Result<(), String> {
+        let index = self.virtio_block.iter().position(|device| device.name == name.trim_start_matches("sysbus."))
+            .ok_or_else(|| format!("unknown VirtIO block peripheral {name:?}"))?;
+        self.virtio_block[index].load_image(path, persistent).map_err(|error| error.to_string())?;
+        self.refresh_virtio_block_irq(index);
+        Ok(())
+    }
+
+    fn refresh_virtio_block_irq(&mut self, index: usize) {
+        let device = &self.virtio_block[index];
+        let (slot, line, level) = (device.slot, device.interrupt, device.irq());
+        if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+            gic.set_shared(line, level);
+        }
+    }
+
+    pub(crate) fn map_cosimulation(&mut self, config: &crate::cosimulation::Configuration) -> Result<(), String> {
+        self.check_peripheral_range(config.base, config.size)?;
+        if self.cosimulation.iter().any(|peripheral| peripheral.name == config.name) {
+            return Err("co-simulation peripheral name is already registered".into());
+        }
+        let mut resolved = Vec::with_capacity(config.routes.len());
+        for (signal, target, irq) in &config.routes {
+            let &slot = self.arm_gic_names.get(target)
+                .ok_or_else(|| format!("unknown co-simulation interrupt controller {target:?}"))?;
+            let (gic, _) = self.arm_gic_for_cpu(slot).ok_or("co-simulation interrupt controller has no CPU")?;
+            if *irq >= gic.shared_interrupt_count() {
+                return Err(format!("co-simulation interrupt target is out of range: {target}@{irq}"));
+            }
+            resolved.push((*signal, slot, *irq));
+        }
+        self.cosimulation.push(crate::cosimulation::Peripheral::new(config.name.clone(), config.base,
+            config.size, resolved, config.frequency, config.limit, config.timeout_ms));
+        Ok(())
+    }
+
+    pub(crate) fn connect_cosimulation(&mut self, name: &str, file: &std::path::Path) -> Result<(), String> {
+        let name = name.trim_start_matches("sysbus.");
+        let index = self.cosimulation.iter().position(|device| device.name == name)
+            .ok_or_else(|| format!("unknown co-simulation peripheral {name:?}"))?;
+        let mut device = self.cosimulation.remove(index);
+        let result = device.connect(file, self);
+        self.cosimulation.insert(index, device);
+        result
+    }
+
+    pub(crate) fn update_cosimulation(&mut self) -> io::Result<()> {
+        if self.cosimulation.is_empty() {
+            return Ok(());
+        }
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for index in 0..self.cosimulation.len() {
+            if self.cosimulation[index].deadline().is_some_and(|time| now >= time) {
+                let mut device = self.cosimulation.remove(index);
+                let result = device.tick(now, self);
+                self.cosimulation.insert(index, device);
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cosimulation_access(&mut self, address: u32, width: usize, value: Option<u64>) -> Option<Result<u64, BusError>> {
+        let (index, offset) = self.cosimulation.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset)))?;
+        let mut device = self.cosimulation.remove(index);
+        let result = device.access(offset, width, value, self);
+        self.cosimulation.insert(index, device);
+        Some(result.map_err(BusError::Output))
     }
 
     pub(crate) fn map_arm_pl330(&mut self, device: crate::arm32::pl330::Pl330) -> Result<(), String> {
@@ -10804,6 +10891,14 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if N == 4 && let Some((device, offset)) = self.virtio_block.iter()
+            .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if let Some(value) = self.cosimulation_access(address, N, None) {
+            return value.map(|value| value as u32);
+        }
         if let Some((device, offset)) = self.rzg_gpios.iter().find_map(|gpio| {
             gpio.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (gpio, offset))
         }) {
@@ -12117,6 +12212,18 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if width == 4 && let Some((index, offset)) = self.virtio_block.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            let mut device = self.virtio_block.remove(index);
+            let result = device.write(offset, value, self);
+            self.virtio_block.insert(index, device);
+            self.refresh_virtio_block_irq(index);
+            return result.map_err(BusError::Output);
+        }
+        if let Some(result) = self.cosimulation_access(address, width, Some(u64::from(value))) {
+            return result.map(|_| ());
+        }
         if let Some((index, offset)) = self.rzg_gpios.iter().enumerate().find_map(|(index, gpio)| {
             gpio.offset(address, self.guest_access.map(|(slot, _)| slot)).map(|offset| (index, offset))
         }) {
