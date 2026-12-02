@@ -154,6 +154,9 @@ impl Sci {
         if let Some(registers) = &self.ra6 {
             let offset = (address - self.base) as usize;
             if self.iic_mode() && matches!(offset, 5 | 0x10) {
+                if registers[2] & RA6_TRANSMIT_IRQ != 0 {
+                    self.pending |= 2;
+                }
                 return self.iic().map_or(0, |iic| u32::from(iic.read_target(now)));
             }
             return match offset {
@@ -303,6 +306,9 @@ mod tests {
         assert_eq!(events, [(12, true), (12, false), (11, true), (11, false)]);
         let bytes = std::array::from_fn::<_, 4, _>(|_| sci.read(5, 0) as u8);
         assert_eq!(bytes, crate::stm32f1_i2c::Hs3001::default().measurement());
+        events.clear();
+        sci.tick(|event, level| events.push((event, level)));
+        assert_eq!(events, [(11, true), (11, false)]);
         sci.write(0xb, 0x54, clocks);
         sci.write(3, 0x91, clocks);
         assert_eq!(sci.read(0xc, 0), 1);
