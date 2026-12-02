@@ -221,6 +221,7 @@ pub fn load(entries: Vec<Entry>, board_name: Option<&str>) -> Result<Machine, St
         }
         check_mapping(&machine, entry, base, Plic::SIZE)?;
         machine.bus.rv64_devices.plic = Some(Plic::new(base, sources as usize, routes, priorities));
+        machine.bus.rv64_plic_name = Some(entry.name.clone());
     }
 
     for entry in uarts {

@@ -872,7 +872,11 @@ impl Plic {
         u64::from(address.wrapping_sub(self.base)) < Self::SIZE
     }
 
-    fn line(&mut self, source: usize, active: bool) {
+    pub(crate) fn supports_source(&self, source: usize) -> bool {
+        source != 0 && source < self.priority.len()
+    }
+
+    pub(crate) fn line(&mut self, source: usize, active: bool) {
         if source == 0 || source >= self.priority.len() {
             return;
         }

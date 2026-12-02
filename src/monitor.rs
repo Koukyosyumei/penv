@@ -5146,7 +5146,8 @@ fn is_empty_machine_action(action: &Action) -> bool {
         | Action::TimeSourceInfo | Action::SetQuantum(_) | Action::SetAdvanceImmediately { .. } | Action::EmulationIsStarted | Action::SingleStepBlocking(_) | Action::EmulationSeed(_) | Action::RunFor(_) | Action::RunUntil(_)
         | Action::RunToSyncPoint | Action::SetEmulationPaused(_)
         | Action::ClearMemory | Action::DescribeSnapshotPlatform | Action::InvalidPythonSource(..)
-        | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..) | Action::SetCrashOnAbort(..))
+        | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..) | Action::SetCrashOnAbort(..)
+        | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..))
 }
 
 pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), String> {
@@ -5369,7 +5370,21 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                     .ok_or_else(|| error("expected quoted inline REPL"))?;
                 inner.replace("\\\"", "\"")
             };
-            if state.boot.started || state.boot.runtime.iter().any(|command| {
+            let standalone_bus_device = if !state.boot.has_platform()
+                && source.contains("Storage.VirtIOBlockDevice")
+            {
+                match parse_live_overlay(&source, root) {
+                    Ok(action @ Action::VirtioBlockOverlay(_)) => Some(action),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(action) = standalone_bus_device {
+                state.boot.runtime.push(RuntimeCommand {
+                    line: line + 1, source: path.to_owned(), action,
+                });
+            } else if state.boot.started || state.boot.runtime.iter().any(|command| {
                 !is_console_action(&command.action)
                     && !matches!(command.action, Action::EmulationSeed(_))
             }) {
@@ -6403,12 +6418,14 @@ fn execute(
             {
                 body.to_owned()
             } else {
-                let body = source.strip_prefix('"').and_then(|body| body.strip_suffix('"'))
+                let quote = source.chars().next().filter(|quote| matches!(quote, '"' | '\''))
+                    .ok_or("expected quoted AssembleBlock source")?;
+                let body = source.strip_prefix(quote).and_then(|body| body.strip_suffix(quote))
                     .ok_or("expected quoted AssembleBlock source")?;
                 let mut decoded = String::with_capacity(body.len());
                 let mut chars = body.chars().peekable();
                 while let Some(ch) = chars.next() {
-                    if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                    if ch == '\\' && chars.peek().is_some_and(|next| *next == quote || *next == '\\') {
                         decoded.push(chars.next().unwrap());
                     } else {
                         decoded.push(ch);

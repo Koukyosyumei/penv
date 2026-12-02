@@ -29,6 +29,7 @@ pub(crate) struct Configuration {
 pub(crate) enum Interrupt {
     Gic(usize, usize),
     Plic(usize, u32),
+    Rv64Plic(usize),
 }
 
 pub(crate) struct Device {

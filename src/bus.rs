@@ -522,6 +522,7 @@ pub struct Bus {
     aliases: Vec<RamAlias>,
     redirects: Vec<(std::ops::Range<u64>, u64)>,
     pub rv64_devices: crate::rv64_devices::Devices,
+    pub(crate) rv64_plic_name: Option<String>,
     rv64_reservations: [Option<Reservation64>; crate::machine::MAX_HARTS],
     constant_mmio: Vec<ConstantMmio>,
     translated_peripherals: Vec<crate::bus_translation::Registration>,
@@ -4767,6 +4768,11 @@ impl Bus {
                     let source = u32::try_from(line).map_err(|_| "VirtIO PLIC source is out of range")?;
                     self.plics[index].1.validate_source(source)?;
                     Some(Interrupt::Plic(index, source))
+                } else if self.rv64_plic_name.as_deref() == Some(target.as_str()) {
+                    if !self.rv64_devices.plic.as_ref().is_some_and(|plic| plic.supports_source(line)) {
+                        return Err("VirtIO RV64 PLIC source is out of range".into());
+                    }
+                    Some(Interrupt::Rv64Plic(line))
                 } else {
                     let &slot = self.arm_gic_names.get(target)
                         .ok_or_else(|| format!("unknown VirtIO interrupt controller {target:?}"))?;
@@ -4805,6 +4811,11 @@ impl Bus {
                 }
             }
             Some(crate::virtio_block::Interrupt::Plic(index, source)) => self.plics[index].1.set_line(source, level),
+            Some(crate::virtio_block::Interrupt::Rv64Plic(source)) => {
+                if let Some(plic) = &mut self.rv64_devices.plic {
+                    plic.line(source, level);
+                }
+            }
             None => {}
         }
     }
@@ -9456,6 +9467,7 @@ impl Bus {
         !self.trace_instructions() && self.rv64_instruction_hooks.is_empty() && self.rv64_opcode_counters.is_empty()
             && self.miv_uart.is_none() && self.pl011_uarts.is_empty()
             && self.rv64_devices.supports_snapshot()
+            && self.virtio_block.is_empty()
             && self.rv64_tohost.is_none() && self.robot_tohost.is_none()
             && self.policy_tags.is_empty() && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
             && self.riscv_machine_timer.is_none() && self.clic.is_none()
@@ -9589,6 +9601,7 @@ impl Bus {
 
     pub(crate) fn supports_rv32_reverse_execution(&self) -> bool {
         self.clint.is_some() && self.rv64_devices.supports_snapshot()
+            && self.virtio_block.is_empty()
             && self.rv64_devices.ethernet.is_empty() && !self.rv64_devices.uarts.is_empty()
             && self.nvic.is_none() && self.clic.is_none() && self.miv_uart.is_none() && self.litex_uart.is_none() && self.uart.is_none()
             && self.ethernet.is_empty() && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && !self.trace_instructions()
