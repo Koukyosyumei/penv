@@ -1,5 +1,6 @@
 mod ble;
 pub mod external_cpu;
+pub(crate) mod external_mmu;
 
 use std::{
     cell::{Cell, RefCell},
@@ -239,6 +240,7 @@ pub struct Hart {
     slot: usize,
     csr: Csr,
     translations: TranslationCache,
+    external_mmu: Option<Box<external_mmu::ExternalMmu>>,
     thumb: Option<Thumb>,
     zfh: bool,
     zfhmin: bool,
@@ -446,6 +448,7 @@ impl Machine {
                 slot: 0,
                 csr: Csr::default(),
                 translations: TranslationCache::default(),
+                external_mmu: None,
                 thumb: None,
                 zfh: false,
                 zfhmin: false,
@@ -2167,6 +2170,29 @@ impl Machine {
         Ok((0..self.hart_count()).collect())
     }
 
+    pub(crate) fn monitor_external_mmu(
+        &mut self, cpu: &str, command: external_mmu::Command,
+    ) -> Result<Option<u64>, String> {
+        let hart = self.named_hart(cpu)?;
+        if hart.rv64.is_some() || hart.arm32.is_some() || hart.arm64.is_some()
+            || hart.thumb.is_some() || hart.legacy_cpu.is_some()
+        {
+            return Err("external MMU windows currently require an RV32 CPU".into());
+        }
+        if hart.external_mmu.is_none() && matches!(command, external_mmu::Command::Count) {
+            return Ok(Some(0));
+        }
+        if hart.external_mmu.is_none()
+            && !matches!(command, external_mmu::Command::Enable(position) if position != external_mmu::Position::None)
+        {
+            return match command {
+                external_mmu::Command::Enable(_) => Ok(None),
+                _ => Err("External MMU not enabled".into()),
+            };
+        }
+        hart.external_mmu.get_or_insert_with(Box::default).command(command)
+    }
+
     pub(crate) fn monitor_translate_address(
         &mut self, cpu: &str, address: u64, write: bool, execute: bool,
     ) -> Result<Option<u64>, String> {
@@ -2769,6 +2795,7 @@ impl Machine {
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !self.python_hooks.is_empty() || !self.rtt_hooks.is_empty() || !self.halt_hooks.is_empty()
             || !self.primary.monitor_hooks.is_empty() || self.pc_trace.is_some() || self.profile.is_some()
+            || self.primary.external_mmu.is_some()
             || !self.reset_steps.is_empty() || !self.button_events.is_empty() || !self.adc_events.is_empty()
             || !self.external_cpus.is_empty() || !self.uart_device_events.is_empty()
             || !self.queued_frame_waits.is_empty() || self.monitor_wall_clock.is_some()
@@ -5017,9 +5044,18 @@ impl Hart {
         if address as usize & (width - 1) != 0 && permissions != crate::pmp::EXECUTE {
             return Err(BusError::Misaligned(address, width));
         }
+        use external_mmu::Position;
+        let mut translated = address;
+        if let Some(mmu) = &self.external_mmu {
+            match mmu.position {
+                Position::Replace => return mmu.translate(address, width, permissions),
+                Position::Before => translated = mmu.translate(address, width, permissions)?,
+                _ => {}
+            }
+        }
         let physical = self
             .translations
-            .translate(bus, &self.csr, address, permissions)?;
+            .translate(bus, &self.csr, translated, permissions)?;
         self.csr
             .permits(
                 physical,
@@ -5027,8 +5063,12 @@ impl Hart {
                 permissions,
                 permissions == crate::pmp::EXECUTE,
             )
-            .then_some(physical)
-            .ok_or(BusError::Denied(address))
+            .then_some(())
+            .ok_or(BusError::Denied(address))?;
+        match self.external_mmu.as_deref() {
+            Some(mmu) if mmu.position == Position::After => mmu.translate(physical, width, permissions),
+            _ => Ok(physical),
+        }
     }
 
     fn rv32_vector_transfer(

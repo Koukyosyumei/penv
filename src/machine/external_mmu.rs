@@ -1,0 +1,129 @@
+use crate::bus::BusError;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Command {
+    Enable(Position),
+    Acquire(u8),
+    Count,
+    Set(u64, Field, u64),
+    Get(u64, Field),
+    Reset(u64),
+    ResetCovering(u32),
+    ResetAll,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Position {
+    #[default]
+    None,
+    Before,
+    After,
+    Replace,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Field {
+    Start,
+    End,
+    Addend,
+    Privileges,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ExternalMmu {
+    pub(super) position: Position,
+    next_id: u64,
+    windows: Vec<Window>,
+}
+
+#[derive(Clone, Default)]
+struct Window {
+    id: u64,
+    access_type: u8,
+    start: u64,
+    end: u64,
+    addend: u64,
+    privileges: u8,
+}
+
+impl ExternalMmu {
+    pub(super) fn command(&mut self, command: Command) -> Result<Option<u64>, String> {
+        if let Command::Enable(position) = command {
+            self.position = position;
+            return Ok(None);
+        }
+        if matches!(command, Command::Count) {
+            return Ok(Some(self.windows.len() as u64));
+        }
+        if self.position == Position::None {
+            return Err("External MMU not enabled".into());
+        }
+        match command {
+            Command::Acquire(access_type) => {
+                let id = self.next_id;
+                self.next_id = id.checked_add(1).ok_or("external MMU window IDs exhausted")?;
+                self.windows.push(Window { id, access_type, ..Window::default() });
+                Ok(Some(id))
+            }
+            Command::Set(id, field, value) => {
+                let window = self.window_mut(id)?;
+                match field {
+                    Field::Start => window.start = aligned_address(value, u32::MAX.into())?,
+                    Field::End => window.end = aligned_address(value, 1 << 32)?,
+                    Field::Addend => window.addend = value,
+                    Field::Privileges => {
+                        window.privileges = u8::try_from(value).ok()
+                            .filter(|privileges| *privileges <= 7).ok_or("invalid external MMU privileges")?;
+                    }
+                }
+                Ok(None)
+            }
+            Command::Get(id, field) => {
+                let window = self.window_mut(id)?;
+                Ok(Some(match field {
+                    Field::Start => window.start,
+                    Field::End => window.end.min(u64::from(u32::MAX)),
+                    Field::Addend => window.addend,
+                    Field::Privileges => window.privileges.into(),
+                }))
+            }
+            Command::Reset(id) => {
+                self.window_mut(id)?;
+                self.windows.retain(|window| window.id != id);
+                Ok(None)
+            }
+            Command::ResetCovering(address) => {
+                let address = u64::from(address);
+                self.windows.retain(|window| !(window.start..window.end).contains(&address));
+                Ok(None)
+            }
+            Command::ResetAll => {
+                self.windows.clear();
+                Ok(None)
+            }
+            Command::Enable(_) | Command::Count => unreachable!(),
+        }
+    }
+
+    fn window_mut(&mut self, id: u64) -> Result<&mut Window, String> {
+        self.windows.iter_mut().find(|window| window.id == id)
+            .ok_or_else(|| format!("Failed to find external MMU window with ID {id}"))
+    }
+
+    pub(super) fn translate(&self, address: u32, width: usize, access: u8) -> Result<u32, BusError> {
+        let start = u64::from(address);
+        let end = start + width as u64;
+        let window = self.windows.iter().filter(|window| {
+            window.start <= start && end <= window.end && window.access_type & access != 0
+        }).max_by_key(|window| (window.start, window.id));
+        window.filter(|window| window.privileges & access != 0)
+            .map(|window| address.wrapping_add(window.addend as u32)).ok_or(BusError::Page(address))
+    }
+}
+
+fn aligned_address(address: u64, maximum: u64) -> Result<u64, String> {
+    if address > maximum || !address.is_multiple_of(4096) {
+        return Err(format!("invalid page-aligned external MMU window address {address:#x}"));
+    }
+    Ok(address)
+}

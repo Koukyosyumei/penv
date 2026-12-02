@@ -1265,6 +1265,7 @@ enum Action {
     CpuFpuEnabled(String, Option<bool>),
     CpuMpuBackground(String, Option<bool>),
     CpuTranslateAddress(String, u32, bool, bool),
+    ExternalMmu(String, crate::machine::external_mmu::Command),
     CpuSau(String, String, Option<u32>),
     CpuIdau(String, Option<bool>),
     CpuIdauRegion(String, usize, u32, u32, bool, bool),
@@ -1564,7 +1565,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::NvicGpio(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
-                    | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
+                    | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..) | Action::ExternalMmu(..)
                     | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::TrackArmRegisters(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
@@ -1984,6 +1985,12 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
+            Action::ExternalMmu(cpu, command) => (|| {
+                if let Some(value) = machine.monitor_external_mmu(cpu, *command)? {
+                    writeln!(output.reply(), "{value}").map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            })(),
             Action::CpuTranslateAddress(cpu, address, write, execute) => (|| {
                 if let Some(physical) = machine.monitor_translate_address(cpu, u64::from(*address), *write, *execute)? {
                     writeln!(output.reply(), "0x{physical:X}").map_err(|error| error.to_string())?;
@@ -8592,6 +8599,49 @@ fn execute(
             resolve(target)?.trim_start_matches("sysbus.").into(),
             values.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?,
         )),
+        [target, method @ ("EnableExternalWindowMmu" | "AcquireExternalMmuWindow"
+            | "ExternalMmuWindowsCount"
+            | "SetMmuWindowStart" | "SetMmuWindowEnd" | "SetMmuWindowAddend" | "SetMmuWindowPrivileges"
+            | "GetMmuWindowStart" | "GetMmuWindowEnd" | "GetMmuWindowAddend" | "GetMmuWindowPrivileges"
+            | "ResetMmuWindow" | "ResetMmuWindowsCoveringAddress" | "ResetAllMmuWindows"), arguments @ ..] =>
+        {
+            use crate::machine::external_mmu::{Command, Field, Position};
+            let number = |value| crate::parse_address64(resolve(value)?);
+            let field = match method.trim_start_matches("Set").trim_start_matches("Get") {
+                "MmuWindowStart" => Field::Start,
+                "MmuWindowEnd" => Field::End,
+                "MmuWindowAddend" => Field::Addend,
+                _ => Field::Privileges,
+            };
+            let command = match (*method, arguments) {
+                ("EnableExternalWindowMmu", [position]) => {
+                    let position = match resolve(position)? {
+                        "None" | "0" => Position::None,
+                        "Replace" | "1" => Position::Replace,
+                        "BeforeInternal" | "2" => Position::Before,
+                        "AfterInternal" | "3" => Position::After,
+                        enabled if parse_tester_bool(enabled)? => Position::Replace,
+                        _ => Position::None,
+                    };
+                    Command::Enable(position)
+                }
+                ("ExternalMmuWindowsCount", []) => Command::Count,
+                ("AcquireExternalMmuWindow", [access]) => {
+                    let access = number(access)?;
+                    if access > 7 {
+                        return Err("invalid external MMU window access type".into());
+                    }
+                    Command::Acquire(access as u8)
+                }
+                ("ResetMmuWindow", [id]) => Command::Reset(number(id)?),
+                ("ResetMmuWindowsCoveringAddress", [address]) => Command::ResetCovering(crate::parse_address(resolve(address)?)?),
+                ("ResetAllMmuWindows", []) => Command::ResetAll,
+                (method, [id, value]) if method.starts_with("Set") => Command::Set(number(id)?, field, number(value)?),
+                (method, [id]) if method.starts_with("Get") => Command::Get(number(id)?, field),
+                _ => return Err(format!("invalid arguments for {method}")),
+            };
+            Some(Action::ExternalMmu(resolve(target)?.into(), command))
+        }
         [target, "TranslateAddress", address, access @ ("Read" | "Write" | "Execute")] => Some(Action::CpuTranslateAddress(
             resolve(target)?.trim_start_matches("sysbus.").into(),
             crate::parse_address(resolve(address)?)?, *access == "Write", *access == "Execute",
@@ -8676,7 +8726,7 @@ fn execute(
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
                         | Action::RamOverlay(..) | Action::ArmCpuOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
-                        | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
+                        | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..) | Action::ExternalMmu(..)
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)
                         | Action::AssertCpuValue(..)
