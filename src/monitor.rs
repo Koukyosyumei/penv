@@ -1181,6 +1181,8 @@ enum Action {
     PlayFrom(PathBuf),
     RtcMode(RtcMode),
     RtcDateTime,
+    Apollo4RtcDate(String, bool),
+    Apollo4SetRtcDate(String, Vec<i64>),
     CreateHostPty(String, PathBuf, bool),
     CpuStep(String, u64),
     ClearTranslationCache(String),
@@ -1556,7 +1558,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
         && commands.iter().all(|command| {
             matches!(
                 command.action,
-                Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::MonitorLog(_)
+                Action::CpuUsing(_) | Action::CreateHostPty(..) | Action::RtcMode(_) | Action::RtcDateTime | Action::Apollo4RtcDate(..) | Action::Apollo4SetRtcDate(..) | Action::MonitorLog(_)
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
                     | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
@@ -2075,6 +2077,14 @@ fn run_commands<'a>(
                 machine.rtc_clock.set_mode(*mode)?;
                 machine.bus.set_arm_rtc_epoch(machine.rtc_clock.unix_origin());
                 Ok(None)
+            }
+            Action::Apollo4RtcDate(target, alarm) => {
+                let value = machine.bus.apollo4_rtc_date(target, *alarm)?;
+                writeln!(output.reply(), "{value}").map_err(|error| error.to_string())?;
+                Ok(None)
+            }
+            Action::Apollo4SetRtcDate(target, fields) => {
+                machine.bus.set_apollo4_rtc_date(target, fields).map(|()| None)
             }
             Action::RtcDateTime => {
                 let value = machine.rtc_clock.date_time(machine.elapsed_steps());
@@ -7349,6 +7359,18 @@ fn execute(
         ["machine", "RealTimeClockMode", mode] => {
             Some(Action::RtcMode(RtcMode::parse(resolve(mode)?)?))
         }
+        [target, method @ ("PrintPreciseCurrentDateTime" | "PrintNextAlarmDateTime")] => Some(
+            Action::Apollo4RtcDate(resolve(target)?.trim_start_matches("sysbus.").into(), *method == "PrintNextAlarmDateTime")
+        ),
+        [target, "SetDateTime", fields @ ..] if (1..=7).contains(&fields.len()) => {
+            let fields = fields.iter().map(|value| resolve(value)?.parse::<i64>()
+                .map_err(|_| "invalid decimal RTC date component".to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(Action::Apollo4SetRtcDate(resolve(target)?.trim_start_matches("sysbus.").into(), fields))
+        }
+        [target, "SetDateTimeFromMachine"] => Some(Action::Apollo4SetRtcDate(
+            resolve(target)?.trim_start_matches("sysbus.").into(), Vec::new(),
+        )),
         ["machine", "RealTimeClockDateTime"] => Some(Action::RtcDateTime),
         [target, "EnableProfilerCollapsedStack", ..] => {
             let cpu = resolve(target)?;
@@ -8692,7 +8714,7 @@ fn execute(
                         | Action::FindBytes(_)
                         | Action::CreateHostPty(..)
                         | Action::RtcMode(_)
-                        | Action::RtcDateTime
+                        | Action::RtcDateTime | Action::Apollo4RtcDate(..) | Action::Apollo4SetRtcDate(..)
                         | Action::UserState(_)
                 )))
         {

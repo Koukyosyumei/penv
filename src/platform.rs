@@ -1648,6 +1648,11 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "Timers.AmbiqApollo4_RTC" if cortex_m => {
+                let irq = apollo4_single_irq(entry, &entries)?;
+                let rtc = crate::apollo4_rtc::Rtc::new(entry.address()?, entry.name.clone(), irq);
+                machine.bus.map_apollo4_rtc(rtc).map_err(|error| entry.error(&error))?;
+            }
             "SPI.AmbiqApollo4_IOMaster" if cortex_m => {
                 let irq = apollo4_single_irq(entry, &entries)?;
                 let controller = crate::apollo4_iom::Controller::new(entry.address()?, entry.name.clone(), irq);

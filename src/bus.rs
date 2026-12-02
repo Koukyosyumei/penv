@@ -618,6 +618,7 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    apollo4_rtcs: Vec<crate::apollo4_rtc::Rtc>,
     apollo4_ioms: Vec<crate::apollo4_iom::Controller>,
     apollo4_gpios: Vec<crate::apollo4_gpio::Gpio>,
     apollo4_adcs: Vec<crate::apollo4_adc::Adc>,
@@ -4518,6 +4519,7 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_rtcs.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::apollo4_rtc::Rtc::SIZE))
             || self.apollo4_ioms.iter().any(|iom| overlaps_range(start, end, iom.base, crate::apollo4_iom::Controller::SIZE))
             || self.apollo4_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::apollo4_gpio::Gpio::SIZE))
             || self.apollo4_adcs.iter().any(|adc| overlaps_range(start, end, adc.base, crate::apollo4_adc::Adc::SIZE))
@@ -6331,6 +6333,9 @@ impl Bus {
     pub(crate) fn set_arm_rtc_epoch(&mut self, epoch: u32) {
         self.arm_rtc_epoch = epoch;
         let now = self.monitor_time_ns(self.uart_clock_step);
+        for rtc in &mut self.apollo4_rtcs {
+            rtc.set_machine_time(now, epoch);
+        }
         for rtc in &mut self.zynq_rtcs {
             rtc.set_epoch(epoch, now);
         }
@@ -6875,6 +6880,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(rtc) = self.apollo4_rtcs.iter().find(|rtc| rtc.name == bare) {
+            return (offset < crate::apollo4_rtc::Rtc::SIZE).then(|| rtc.base + offset);
+        }
         if let Some(iom) = self.apollo4_ioms.iter().find(|iom| iom.name == bare) {
             return (offset < crate::apollo4_iom::Controller::SIZE).then(|| iom.base + offset);
         }
@@ -7598,6 +7606,12 @@ impl Bus {
         if let Some(handler) = self.semihosting.as_mut() {
             handler.reset();
         }
+        if !self.apollo4_rtcs.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for rtc in &mut self.apollo4_rtcs {
+                rtc.reset(now, self.arm_rtc_epoch);
+            }
+        }
         for iom in &mut self.apollo4_ioms {
             iom.reset();
         }
@@ -7803,6 +7817,15 @@ impl Bus {
         {
             let samples = ports.map(|base| self.nrf_gpio_sample(base));
             self.nrf_peripherals[index].gpiote_sample(samples);
+        }
+        if !self.apollo4_rtcs.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            if let Some(nvic) = &mut self.nvic {
+                for rtc in &mut self.apollo4_rtcs {
+                    rtc.advance(now);
+                    nvic.set_external_level(u16::from(rtc.line), rtc.pending());
+                }
+            }
         }
         let nrf_ticks = self.nrf_clock_ticks();
         let (timer_irqs, timer_dma) = self.tick_stm32_timers();
@@ -10457,6 +10480,32 @@ impl Bus {
         )
     }
 
+    pub(crate) fn map_apollo4_rtc(&mut self, rtc: crate::apollo4_rtc::Rtc) -> Result<(), String> {
+        self.check_peripheral_range(rtc.base, crate::apollo4_rtc::Rtc::SIZE)?;
+        self.apollo4_rtcs.push(rtc);
+        Ok(())
+    }
+
+    pub(crate) fn apollo4_rtc_date(&mut self, target: &str, alarm: bool) -> Result<String, String> {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        let rtc = self.apollo4_rtcs.iter_mut().find(|rtc| rtc.name == target)
+            .ok_or_else(|| format!("unknown Apollo4 RTC {target:?}"))?;
+        rtc.advance(now);
+        Ok(rtc.date(now, alarm))
+    }
+
+    pub(crate) fn set_apollo4_rtc_date(&mut self, target: &str, fields: &[i64]) -> Result<(), String> {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        let rtc = self.apollo4_rtcs.iter_mut().find(|rtc| rtc.name == target)
+            .ok_or_else(|| format!("unknown Apollo4 RTC {target:?}"))?;
+        if fields.is_empty() {
+            rtc.set_machine_time(now, self.arm_rtc_epoch);
+            Ok(())
+        } else {
+            rtc.set_date(now, fields)
+        }
+    }
+
     pub(crate) fn map_apollo4_iom(&mut self, iom: crate::apollo4_iom::Controller) -> Result<(), String> {
         self.check_peripheral_range(iom.base, crate::apollo4_iom::Controller::SIZE)?;
         self.apollo4_ioms.push(iom);
@@ -12267,6 +12316,18 @@ impl Bus {
             return Ok(*value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.apollo4_rtcs.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let rtc = &mut self.apollo4_rtcs[index];
+            rtc.advance(now);
+            if let Some(nvic) = &mut self.nvic {
+                nvic.set_external_level(u16::from(rtc.line), rtc.pending());
+            }
+            return Ok(rtc.read(offset, now));
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((iom, offset)) = self.apollo4_ioms.iter_mut()
                 .find_map(|iom| iom.offset(address).map(|offset| (iom, offset)))
         {
@@ -13801,6 +13862,19 @@ impl Bus {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.apollo4_rtcs.iter().enumerate()
+                .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let rtc = &mut self.apollo4_rtcs[index];
+            rtc.advance(now);
+            rtc.write(offset, value, now);
+            if let Some(nvic) = &mut self.nvic {
+                nvic.set_external_level(u16::from(rtc.line), rtc.pending());
+            }
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

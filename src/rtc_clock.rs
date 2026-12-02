@@ -67,7 +67,7 @@ impl RtcClock {
     }
 }
 
-fn civil_date(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_date(days: i64) -> (i64, i64, i64) {
     // Start Gregorian 400-year eras on March 1 so leap days end each year.
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
