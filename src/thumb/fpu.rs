@@ -476,6 +476,7 @@ impl Thumb {
             || Self::fp_convert_kind(high, low).is_some()
             || Self::select_or_minmax_kind(high, low).is_some()
             || Self::is_fp_half_move(high, low)
+            || high & 0xffe0 == 0xee00 && low & 0x0f7f == 0x0910
             || Self::is_secure_fp_clear(high, low)
             || matches!(high & 0xff00, 0xec00 | 0xed00 | 0xee00)
                 && matches!(low & 0xf00, 0xa00 | 0xb00)
@@ -610,15 +611,18 @@ impl Thumb {
                 (0xeee1, 0..=14) if rt != 13 => self.fpscr = r[rt],
                 _ => return Ok(false),
             }
-        } else if low & 0x0f7f == 0x0a10 && matches!(high & 0xffe0, 0xee00) {
+        } else if matches!(high & 0xffe0, 0xee00)
+            && (low & 0x0f7f == 0x0a10 || self.armv81m && low & 0x0f7f == 0x0910)
+        {
             let rt = (low >> 12) as usize;
             if matches!(rt, 13 | 15) {
                 return Ok(false);
             }
+            let mask = if low & 0xf00 == 0x900 { 0xffff } else { u32::MAX };
             if high & 0x10 != 0 {
-                r[rt] = self.fp[sn];
+                r[rt] = self.fp[sn] & mask;
             } else {
-                self.fp[sn] = r[rt];
+                self.fp[sn] = r[rt] & mask;
             }
         } else if (self.armv81m || self.arm_interworking) && high & 0xffb0 == 0xeeb0 && low & 0xfe0 == 0xb00 {
             let destination = (low >> 12) as usize * 2 + (((high >> 6) & 1) as usize * 32);
@@ -628,7 +632,7 @@ impl Thumb {
             let bits = f64::from(f32::from_bits(Self::expand_fp_immediate(high, low))).to_bits();
             self.fp[destination] = bits as u32;
             self.fp[destination + 1] = (bits >> 32) as u32;
-        } else if self.arm_interworking && low & 0xf10 == 0xb00 {
+        } else if (self.armv81m || self.arm_interworking) && low & 0xf10 == 0xb00 {
             let destination = (((low >> 12) & 15) * 2 + ((high >> 6) & 1) * 32) as usize;
             let left = ((high & 15) * 2 + ((low >> 7) & 1) * 32) as usize;
             let right = ((low & 15) * 2 + ((low >> 5) & 1) * 32) as usize;
@@ -683,7 +687,7 @@ impl Thumb {
             };
             let bits = value.to_bits();
             self.fp[destination..destination + 2].copy_from_slice(&[bits as u32, (bits >> 32) as u32]);
-        } else if self.arm_interworking && high & 0xffbf == 0xeeb7 && low & 0xfd0 == 0xac0 {
+        } else if (self.armv81m || self.arm_interworking) && high & 0xffbf == 0xeeb7 && low & 0xfd0 == 0xac0 {
             let destination = (((low >> 12) & 15) * 2 + ((high >> 6) & 1) * 32) as usize;
             let bits = f64::from(f32::from_bits(self.fp[sm])).to_bits();
             let Some(words) = self.fp.get_mut(destination..destination + 2) else { return Ok(false) };
@@ -745,6 +749,22 @@ impl Thumb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armv81m_supports_core_half_transfers_and_double_conversion() {
+        let mut cpu = Thumb::default();
+        cpu.armv81m = true;
+        let mut bus = Bus::default();
+        let mut registers = [0; 32];
+        let mut output = std::io::sink();
+        cpu.fp[15] = 0xffff_3c00;
+        assert!(cpu.execute_fpu(0xee17, 0x3990, 0, &mut registers, &mut bus, &mut output).unwrap());
+        assert_eq!(registers[3], 0x3c00);
+        cpu.fp[13] = (-23i32) as u32;
+        assert!(cpu.execute_fpu(0xeeb8, 0x2be6, 0, &mut registers, &mut bus, &mut output).unwrap());
+        let bits = u64::from(cpu.fp[4]) | u64::from(cpu.fp[5]) << 32;
+        assert_eq!(f64::from_bits(bits), -23.0);
+    }
 
     #[test]
     fn vrint_preserves_negative_zero_and_sets_inexact_only_for_vrintx() {

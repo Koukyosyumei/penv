@@ -226,6 +226,9 @@ enum BinaryOperation {
     SaturatingNegate,
     MultiplyFloat,
     FusedMultiplyAddFloat,
+    AddFloat { subtract: bool },
+    MultiplyHigh,
+    ComplexMultiplyFloat { rotation: u32 },
     RoundFloat {
         mode: u32,
         exact: bool,
@@ -272,6 +275,14 @@ impl VectorArithmetic {
         let float = match instruction & 0xfff1_1ff1 {
             0xff00_0d50 => Some((MultiplyFloat, false)),
             0xef00_0c50 => Some((FusedMultiplyAddFloat, false)),
+            0xef00_0d40 | 0xef20_0d40 => Some((AddFloat { subtract: high & 0x20 != 0 }, false)),
+            0xee21_0e01 | 0xfe21_0e01 => Some((MultiplyHigh, false)),
+            _ if instruction & 0xfff1_1ff0 == 0xee31_0e40 && !matches!(low & 15, 13 | 15) =>
+                Some((FusedMultiplyAddFloat, true)),
+            _ if instruction & 0xfff1_0ff0 == 0xee30_0f40 && !matches!(low & 15, 13 | 15) =>
+                Some((AddFloat { subtract: low & 0x1000 != 0 }, true)),
+            _ if instruction & 0xfff1_0ff0 == 0xfe30_0e00 =>
+                Some((ComplexMultiplyFloat { rotation: (low & 1) | ((low >> 11) & 2) }, false)),
             _ if instruction & 0xfff1_1ff0 == 0xee31_0e60 && !matches!(low & 15, 13 | 15) =>
                 Some((MultiplyFloat, true)),
             _ => None,
@@ -283,7 +294,7 @@ impl VectorArithmetic {
                 left: ((high >> 1) & 7) as usize,
                 right: if scalar { (low & 15) as usize } else { ((low >> 1) & 7) as usize },
                 scalar,
-                unsigned: true,
+                unsigned: !matches!(operation, MultiplyHigh) || high & 0x1000 != 0,
                 bits: 32,
             });
         }
@@ -620,6 +631,24 @@ impl Thumb {
                 ExclusiveOr => a ^ b,
                 Not => !a,
                 NarrowShift { .. } => unreachable!(),
+                AddFloat { subtract } => {
+                    let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    i64::from((if subtract { a - b } else { a + b }).to_bits())
+                }
+                MultiplyHigh => ((i128::from(a) * i128::from(b)) >> 32) as i64,
+                ComplexMultiplyFloat { rotation } => {
+                    let pair = shift & !63;
+                    let imaginary_lane = shift & 32 != 0;
+                    let (a_lane, b_lane, negate) = match rotation {
+                        0 => (0, imaginary_lane, false),
+                        1 => (32, !imaginary_lane, !imaginary_lane),
+                        2 => (0, imaginary_lane, true),
+                        _ => (32, !imaginary_lane, imaginary_lane),
+                    };
+                    let a = f32::from_bits((left >> (pair + a_lane)) as u32);
+                    let b = f32::from_bits((right >> (pair + 32 * u32::from(b_lane))) as u32);
+                    i64::from(((if negate { -a } else { a }) * b).to_bits())
+                }
                 MultiplyFloat => i64::from((f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits()),
                 FusedMultiplyAddFloat => {
                     let accumulator = f32::from_bits((self.vector(inst.destination) >> shift) as u32);
