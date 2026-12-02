@@ -4865,6 +4865,16 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn cosimulation_idle_limit(&self, now: u128, proposed_steps: u64) -> u64 {
+        let Some(deadline) = self.cosimulation.iter().filter_map(|device| device.deadline()).min() else {
+            return proposed_steps;
+        };
+        let interval = deadline.saturating_sub(now);
+        let steps = interval.saturating_mul(u128::from(self.monitor_step_hz())) / 1_000_000_000;
+        // The cycle containing the deadline has to deliver pending device callbacks.
+        steps.saturating_sub(1).min(u128::from(proposed_steps)) as u64
+    }
+
     pub(crate) fn cosimulation_access(&mut self, address: u32, width: usize, value: Option<u64>) -> Option<Result<u64, BusError>> {
         let (index, offset) = self.cosimulation.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset)))?;

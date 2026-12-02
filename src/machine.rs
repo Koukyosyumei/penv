@@ -3805,7 +3805,7 @@ impl Machine {
 
     fn arm_quiet_steps(&self, remaining: u64) -> u64 {
         if self.bus.rzg_timer_running() || self.bus.has_timed_arm_uart_input()
-            || !self.bus.cosimulation.is_empty() || remaining <= 1
+            || remaining <= 1
             || self.primary.arm32.as_ref().is_none_or(|cpu| !cpu.sleeping())
                 && self.primary.arm64.as_ref().is_none_or(|cpu| !cpu.sleeping())
             || self.halted != 0 || self.bus.has_active_arm_private_timer()
@@ -3818,6 +3818,7 @@ impl Machine {
             return 0;
         }
         let now = self.monitor_elapsed_ns();
+        let remaining = self.bus.cosimulation_idle_limit(now, remaining);
         std::iter::once(&self.primary).chain(&self.secondary).fold(remaining, |quiet, hart| {
             if hart.monitor_single_step || hart.monitor_paused || hart.monitor_halted || hart.reset_held {
                 0
