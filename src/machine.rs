@@ -5187,8 +5187,12 @@ impl Hart {
             return Err("CPU Reset requires a RISC-V CPU".into());
         }
         let reset_vector = self.reset_vector;
+        let arm_halted = (self.arm32.is_some() || self.arm64.is_some()).then_some(self.monitor_halted);
         let arm64_reset_vector = self.arm64.as_ref().map(|cpu| cpu.reset_vector);
         *self = initial.clone();
+        if let Some(halted) = arm_halted {
+            self.monitor_halted = halted;
+        }
         if let Some(cpu) = &mut self.arm64
             && let Some(vector) = arm64_reset_vector
         {

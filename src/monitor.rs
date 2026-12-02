@@ -4248,7 +4248,14 @@ pub fn serve(
             }
             (Ok(()), [RuntimeCommand { action: Action::CpuReset(cpu), .. }])
                 if !machine.monitor_bus_context(cpu).is_ok_and(|(_, cortex_m)| cortex_m) => {
-                match machine.monitor_reset_cpu(cpu, &initial) {
+                let result = machine.monitor_reset_cpu(cpu, &initial).and_then(|()| {
+                    let hart = machine.named_hart(cpu)?;
+                    if hart.arm32.is_some() || hart.arm64.is_some() {
+                        hart.monitor_paused = true;
+                    }
+                    Ok(())
+                });
+                match result {
                     Ok(()) => frame(&mut output, "OK", &[]),
                     Err(error) => frame(&mut output, "ERROR", error.as_bytes()),
                 }

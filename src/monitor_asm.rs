@@ -114,13 +114,34 @@ pub(crate) fn assemble_source(
         .collect();
     // A mode directive at a label applies to the instructions at that
     // address. Mark Thumb entry labels so ARM BLX relocations interwork.
+    let interworking_targets: std::collections::HashSet<_> = instructions.iter()
+        .filter_map(|line| {
+            let line = line.split_once(':').map_or(*line, |(_, instruction)| instruction.trim());
+            let (mnemonic, operand) = line.split_once(char::is_whitespace)?;
+            mnemonic.eq_ignore_ascii_case("blx").then_some(operand.trim())
+        })
+        .collect();
+    let mut thumb_mode = thumb;
     let mut normalized = Vec::with_capacity(instructions.len());
     let mut instructions = instructions.into_iter().peekable();
     while let Some(line) = instructions.next() {
         if arm && line.ends_with(':') && instructions.peek() == Some(&".thumb") {
             instructions.next();
+            thumb_mode = true;
             normalized.extend([".thumb", ".thumb_func", line]);
         } else {
+            match line {
+                ".thumb" => thumb_mode = true,
+                ".arm" => thumb_mode = false,
+                _ if arm && thumb_mode && line.split_once(':')
+                    .is_some_and(|(label, _)| interworking_targets.contains(label)) =>
+                {
+                    if normalized.last() != Some(&".thumb_func") {
+                        normalized.push(".thumb_func");
+                    }
+                }
+                _ => {}
+            }
             normalized.push(line);
         }
     }
