@@ -17,6 +17,7 @@ const SAU_RNR: u32 = BASE + 0xdd8;
 const SAU_RBAR: u32 = BASE + 0xddc;
 const SAU_RLAR: u32 = BASE + 0xde0;
 const SFSR: u32 = BASE + 0xde4;
+const SFAR: u32 = BASE + 0xde8;
 const BFHFNMINS: u32 = 1 << 13;
 const ENABLE: u32 = BASE + 0x100;
 const DISABLE: u32 = BASE + 0x180;
@@ -54,6 +55,13 @@ impl ActiveExceptions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Attribution {
+    NonSecure,
+    Callable,
+    Secure,
+}
+
 #[derive(Clone, Default)]
 struct Security {
     bfhfnmins: bool,
@@ -62,6 +70,9 @@ struct Security {
     sau_control: u32,
     sau_region: usize,
     sau_regions: [(u32, u32); 8],
+    idau_enabled: bool,
+    idau_regions: [(u32, u32); 8],
+    sfar: u32,
     sfsr: u32,
 }
 
@@ -75,6 +86,7 @@ impl Security {
             SAU_RBAR => region.0,
             SAU_RLAR => region.1,
             SFSR => self.sfsr,
+            SFAR => self.sfar,
             _ => return None,
         })
     }
@@ -93,6 +105,7 @@ impl Security {
                 }
             }
             SFSR => self.sfsr &= !value,
+            SFAR => self.sfar = value,
             _ => return false,
         }
         true
@@ -462,6 +475,7 @@ impl Nvic {
         match exception {
             2 | 5 => security.bfhfnmins,
             HARDFAULT => security.bfhfnmins && !source_secure,
+            7 => false, // SecureFault always targets the Secure vector table.
             16.. => {
                 let irq = usize::from(exception - 16);
                 security.nonsecure_irqs[irq / 32] & (1 << (irq % 32)) != 0
@@ -500,16 +514,53 @@ impl Nvic {
         }
     }
 
-    pub fn address_is_nonsecure(&self, address: u32) -> bool {
-        self.security.as_ref().is_some_and(|security| {
-            if security.sau_control & 1 == 0 {
-                security.sau_control & 2 != 0
-            } else {
-                security.sau_regions.iter().any(|&(base, limit)| {
-                    limit & 3 == 1 && (base..=(limit | 31)).contains(&address)
-                })
+    pub(crate) fn configure_idau(&mut self, value: Option<bool>) -> Result<bool, String> {
+        let security = self.security.as_mut().ok_or("TrustZone is disabled")?;
+        if let Some(value) = value {
+            security.idau_enabled = value;
+        }
+        Ok(security.idau_enabled)
+    }
+
+    pub(crate) fn set_idau_region(
+        &mut self, index: usize, base: u32, limit: u32, enabled: bool, callable: bool,
+    ) -> Result<(), String> {
+        let security = self.security.as_mut().ok_or("TrustZone is disabled")?;
+        if base > limit || base & 31 != 0 || limit & 31 != 31 {
+            return Err("IDAU region requires 32-byte alignment and an inclusive limit".into());
+        }
+        let region = security.idau_regions.get_mut(index).ok_or("IDAU region index out of range")?;
+        *region = (base, limit & !31 | u32::from(enabled) | u32::from(callable) << 1);
+        Ok(())
+    }
+
+    pub(crate) fn attribution(&self, address: u32) -> Attribution {
+        let Some(security) = &self.security else { return Attribution::NonSecure; };
+        if address >= 0xf000_0000 {
+            return Attribution::Secure;
+        }
+        let classify = |regions: &[(u32, u32)]| {
+            let mut matches = regions.iter().filter(|&&(base, limit)| {
+                limit & 1 != 0 && (base..=(limit | 31)).contains(&address)
+            });
+            match (matches.next(), matches.next()) {
+                (Some(&(_, limit)), None) if limit & 2 != 0 => Attribution::Callable,
+                (Some(_), None) => Attribution::NonSecure,
+                _ => Attribution::Secure,
             }
-        })
+        };
+        let sau = if security.sau_control & 1 != 0 {
+            classify(&security.sau_regions)
+        } else if security.sau_control & 2 != 0 {
+            Attribution::NonSecure
+        } else {
+            Attribution::Secure
+        };
+        if security.idau_enabled { sau.max(classify(&security.idau_regions)) } else { sau }
+    }
+
+    pub fn address_is_nonsecure(&self, address: u32) -> bool {
+        self.security.is_some() && self.attribution(address) == Attribution::NonSecure
     }
 
     pub(crate) fn test_target(&self, address: u32, privileged: bool, secure: bool, variant: u32) -> u32 {
@@ -789,6 +840,13 @@ impl Nvic {
         }
     }
 
+    pub(crate) fn record_secure_data_fault(&mut self, address: u32) {
+        if let Some(security) = &mut self.security {
+            security.sfsr |= (1 << 3) | (1 << 6);
+            security.sfar = address;
+        }
+    }
+
     pub fn force_hard_fault(&mut self) -> u16 {
         self.hfsr |= 1 << 30;
         3
@@ -959,7 +1017,7 @@ impl Nvic {
                 if (BASE + NS_SCS_OFFSET..BASE + NS_SCS_OFFSET + 0x1000).contains(&address) {
                     let secure_address = address - NS_SCS_OFFSET;
                     return match secure_address {
-                        DHCSR | SFSR => Some(0),
+                        DHCSR | SFSR | SFAR => Some(0),
                         VTOR => Some(security.vector_base_ns),
                         address if address == BASE + 0xd28 => {
                             Some(if security.bfhfnmins { self.bus_fault_status & 0xff00 } else { 0 })

@@ -1240,6 +1240,8 @@ enum Action {
     CpuMpuBackground(String, Option<bool>),
     CpuTranslateAddress(String, u32, bool, bool),
     CpuSau(String, String, Option<u32>),
+    CpuIdau(String, Option<bool>),
+    CpuIdauRegion(String, usize, u32, u32, bool, bool),
     CpuNonsecureVectorTable(String, u32),
     NvicLockup(String, bool),
     NvicSignal(String, String),
@@ -1989,6 +1991,20 @@ fn run_commands<'a>(
                 {
                     writeln!(output.reply(), "0x{value:08x}").map_err(|error| error.to_string())?;
                 }
+                Ok(None)
+            }
+            Action::CpuIdau(cpu, enabled) => {
+                machine.cortex_m_cpu(cpu)?;
+                let state = machine.bus.nvic.as_mut().ok_or("CPU requires NVIC")?.configure_idau(*enabled)?;
+                if enabled.is_none() {
+                    writeln!(output.reply(), "{}", if state { "True" } else { "False" }).map_err(|error| error.to_string())?;
+                }
+                Ok(None)
+            }
+            Action::CpuIdauRegion(cpu, index, base, limit, enabled, callable) => {
+                machine.cortex_m_cpu(cpu)?;
+                machine.bus.nvic.as_mut().ok_or("CPU requires NVIC")?
+                    .set_idau_region(*index, *base, *limit, *enabled, *callable)?;
                 Ok(None)
             }
             Action::CpuNonsecureVectorTable(cpu, address) => {
@@ -8246,6 +8262,16 @@ fn execute(
         [target, "SecureState", value] => Some(Action::CpuSecurityState(
             resolve(target)?.trim_start_matches("sysbus.").into(), parse_tester_bool(resolve(value)?)?,
         )),
+        [target, "IDAUEnabled", value @ ..] if value.len() <= 1 => Some(Action::CpuIdau(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            value.first().map(|value| parse_tester_bool(resolve(value)?)).transpose()?,
+        )),
+        [target, "SetIDAURegion", index, base, limit, enabled, callable] => Some(Action::CpuIdauRegion(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+            crate::parse_address(resolve(index)?)? as usize, crate::parse_address(resolve(base)?)?,
+            crate::parse_address(resolve(limit)?)?, parse_tester_bool(resolve(enabled)?)?,
+            parse_tester_bool(resolve(callable)?)?,
+        )),
         [target, register @ ("SAUControl" | "SAURegionNumber" | "SAURegionBaseAddress" | "SAURegionLimitAddress"), values @ ..]
             if values.len() <= 1 =>
         {
@@ -8307,7 +8333,7 @@ fn execute(
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
                         | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
-                        | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
+                        | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
                         | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..)

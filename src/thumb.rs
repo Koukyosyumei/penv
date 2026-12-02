@@ -1899,6 +1899,55 @@ impl Thumb {
         }
     }
 
+    fn access_attribution(&self, bus: &Bus, address: u32, fetch: bool) -> crate::nvic::Attribution {
+        use crate::nvic::Attribution;
+        let exempt = matches!(address,
+            0xe000_0000..=0xe000_3fff | 0xe000_5000..=0xe000_5fff |
+            0xe000_e000..=0xe000_efff | 0xe002_e000..=0xe002_efff |
+            0xe004_0000..=0xe004_1fff | 0xe00f_f000..=0xe00f_ffff)
+            || fetch && (0xe000_0000..=0xefff_ffff).contains(&address);
+        if exempt {
+            return if self.secure { Attribution::Secure } else { Attribution::NonSecure };
+        }
+        bus.nvic.as_ref().map_or(Attribution::Secure, |nvic| nvic.attribution(address))
+    }
+
+    fn security_fetch_fault(&self, bus: &Bus, address: u32, instruction: Option<u32>) -> Option<u32> {
+        use crate::nvic::Attribution;
+        if !self.trustzone {
+            return None;
+        }
+        match (self.secure, self.access_attribution(bus, address, true)) {
+            (true, Attribution::NonSecure) => Some(1 << 4), // INVTRAN
+            (false, Attribution::Secure) => Some(1), // INVEP
+            (false, Attribution::Callable) if instruction.is_some_and(|half| half != 0xe97f) => Some(1),
+            _ => None,
+        }
+    }
+
+    fn secure_fault(
+        &mut self, pc: u32, status: u32, data_address: Option<u32>, r: &mut [u32; 32], bus: &mut Bus,
+    ) -> Result<u32, String> {
+        const SECUREFAULT: u16 = 7;
+        let nvic = bus.nvic.as_mut().ok_or("SecureFault requires NVIC")?;
+        if let Some(address) = data_address {
+            nvic.record_secure_data_fault(address);
+        } else {
+            nvic.record_secure_fault(status);
+        }
+        let exception = if nvic.fault_enabled(SECUREFAULT) && self.can_take_sync_exception(SECUREFAULT, nvic) {
+            SECUREFAULT
+        } else {
+            nvic.force_hard_fault()
+        };
+        if exception == HARDFAULT && self.hardfault_masked(nvic) {
+            nvic.enter_lockup();
+            Ok(self.lockup())
+        } else {
+            self.exception_entry(exception, pc, r, bus)
+        }
+    }
+
     pub(crate) fn execute_guest(
         &mut self,
         pc: &mut u32,
@@ -1919,8 +1968,33 @@ impl Thumb {
             bus.thumb_negative_priority = self.faultmask || matches!(self.active_exception, NMI | HARDFAULT);
             bus.thumb_unprivileged = self.unprivileged();
             bus.execute_thumb_block_hook(false, *pc, self.itstate)?;
-            let step = bus.thumb_fetch(*pc).map_err(InstructionError::Host)
+            if let Some(status) = self.security_fetch_fault(bus, *pc, None) {
+                *pc = self.secure_fault(fault_pc, status, None, r, bus)?;
+                return Ok(ThumbStep::Exception);
+            }
+            let first = bus.thumb_fetch(*pc);
+            if self.trustzone && let Ok(half) = first.as_ref().copied() {
+                let mut fault = self.security_fetch_fault(bus, *pc, Some(half));
+                if fault.is_none() && half >= 0xe800 {
+                    let next = pc.wrapping_add(2);
+                    fault = self.security_fetch_fault(bus, next, None);
+                    if fault.is_none() {
+                        let second = bus.thumb_fetch(next);
+                        fault = self.security_fetch_fault(bus, next, second.ok());
+                    }
+                }
+                if let Some(status) = fault {
+                    *pc = self.secure_fault(fault_pc, status, None, r, bus)?;
+                    return Ok(ThumbStep::Exception);
+                }
+            }
+            let step = first.map_err(InstructionError::Host)
                 .and_then(|instruction| self.step_fetched(instruction, pc, r, bus, output));
+            if let Some(address) = bus.thumb_security_data_fault.take() {
+                self.itstate = fault_itstate;
+                *pc = self.secure_fault(fault_pc, 0, Some(address), r, bus)?;
+                return Ok(ThumbStep::Exception);
+            }
             if let Some((address, execute)) = bus.take_thumb_mpu_fault() {
                 const MEMMANAGE: u16 = 4;
                 self.itstate = fault_itstate;
@@ -2125,6 +2199,15 @@ impl Thumb {
         let in_it = self.itstate != 0;
         if !self.instruction_condition() {
             *pc = pc.wrapping_add(if inst >= 0xe800 { 4 } else { 2 });
+            return Ok(true);
+        }
+        if self.trustzone && inst == 0xe97f && bus.thumb_fetch(next)? == 0xe97f {
+            if !self.secure && self.access_attribution(bus, *pc, true) == crate::nvic::Attribution::Callable {
+                r[14] &= !1;
+                self.switch_security(true, r)?;
+                self.itstate = 0;
+            }
+            *pc = architectural_pc;
             return Ok(true);
         }
         let saved_flags = self.apsr();
@@ -2691,7 +2774,19 @@ impl Thumb {
         }
     }
 
+    fn check_data_security(&self, bus: &mut Bus, address: u32, width: usize) -> Result<(), String> {
+        if self.trustzone && !self.secure
+            && [address, address.wrapping_add(width as u32 - 1)].into_iter()
+                .any(|byte| self.access_attribution(bus, byte, false) != crate::nvic::Attribution::NonSecure)
+        {
+            bus.thumb_security_data_fault = Some(address);
+            return Err(format!("SecureFault on Non-secure data access at {address:#x}"));
+        }
+        Ok(())
+    }
+
     fn data_read<const N: usize>(&self, bus: &mut Bus, address: u32) -> Result<u32, String> {
+        self.check_data_security(bus, address, N)?;
         let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Read)?;
         if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
             && (address.is_multiple_of(N as u32) || unaligned)
@@ -2715,6 +2810,7 @@ impl Thumb {
         value: u32,
         output: &mut impl Write,
     ) -> Result<(), String> {
+        self.check_data_security(bus, address, width)?;
         let physical = Self::arm_data_address(bus, address, crate::arm32::pmsa::Access::Write)?;
         if let Some((slot, hypervisor, unaligned)) = self.arm_memory_context
             && (address.is_multiple_of(width as u32) || unaligned)

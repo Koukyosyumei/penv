@@ -577,6 +577,7 @@ pub struct Bus {
     faulting_peripherals: Vec<FaultingPeripheral>,
     thumb_data_fault: Option<u32>,
     thumb_mpu_fault: Option<(u32, bool)>,
+    pub(crate) thumb_security_data_fault: Option<u32>,
     pub thumb_negative_priority: bool,
     pub thumb_unprivileged: bool,
     pub fault_on_unmapped_thumb_data: bool,
