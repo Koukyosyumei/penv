@@ -1080,6 +1080,7 @@ enum Action {
     VirtioBlockOverlay(crate::virtio_block::Configuration),
     VirtioBlockDiskId(String),
     VirtioBlockImage(String, Asset, PathBuf, bool),
+    OpenTitanLoadVmem(String, Asset, PathBuf),
     CosimulationLibrary(String, Asset, PathBuf),
     CosimulationInactiveLibrary(String),
     XadcVoltage(String, String, f64),
@@ -1656,7 +1657,7 @@ fn run_commands<'a>(
                         | Action::LoadMonitorSymbols(asset, root, _)
                         | Action::LoadScopedHex(asset, _, root)
                         | Action::CameraImageSource(_, asset, root)
-                        | Action::CosimulationLibrary(_, asset, root) | Action::VirtioBlockImage(_, asset, root, _) => {
+                        | Action::CosimulationLibrary(_, asset, root) | Action::VirtioBlockImage(_, asset, root, _) | Action::OpenTitanLoadVmem(_, asset, root) => {
                             asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                         }
                         _ => {}
@@ -2562,6 +2563,10 @@ fn run_commands<'a>(
             Action::VirtioBlockDiskId(target) => {
                 let id = machine.bus.virtio_block_disk_id(target).ok_or("unknown VirtIO block device")?;
                 writeln!(output.reply(), "{id}").map(|()| None).map_err(|error| error.to_string())
+            }
+            Action::OpenTitanLoadVmem(target, asset, root) => {
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                machine.bus.load_opentitan_rom(target, &path).map(|()| None)
             }
             Action::VirtioBlockImage(target, asset, root, persistent) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
@@ -5186,7 +5191,7 @@ fn is_empty_machine_action(action: &Action) -> bool {
         | Action::RunToSyncPoint | Action::SetEmulationPaused(_)
         | Action::ClearMemory | Action::DescribeSnapshotPlatform | Action::InvalidPythonSource(..)
         | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..) | Action::SetCrashOnAbort(..)
-        | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..))
+        | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..))
 }
 
 pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), String> {
@@ -6959,6 +6964,10 @@ fn execute(
             crate::parse_address(resolve(size)?)?, crate::parse_address(resolve(address)?)?,
         )),
         [target, "DiskId"] => Some(Action::VirtioBlockDiskId(resolve(target)?.into())),
+        [target, "LoadVmem", file] => {
+            let file = monitor_path_token(resolve(file)?).ok_or("expected @VMEM path")?;
+            Some(Action::OpenTitanLoadVmem(resolve(target)?.into(), Asset::new(file, script), root.to_owned()))
+        }
         [target, "LoadImage", file, persistent @ ..] if persistent.len() <= 1 => {
             let file = monitor_path_token(resolve(file)?).ok_or("expected @disk-image path")?;
             let persistent = persistent.first().map(|value| resolve(value)
@@ -8358,7 +8367,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

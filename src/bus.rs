@@ -534,6 +534,8 @@ pub struct Bus {
     pub(crate) rv64_plic_name: Option<String>,
     rv64_reservations: [Option<Reservation64>; crate::machine::MAX_HARTS],
     constant_mmio: Vec<ConstantMmio>,
+    opentitan_sram: Vec<crate::opentitan_sram::Controller>,
+    pub(crate) opentitan_rom: Vec<crate::opentitan_rom::Controller>,
     translated_peripherals: Vec<crate::bus_translation::Registration>,
     registered_cpu_identities: Vec<cpu_registration::RegisteredCpu>,
     registered_peripheral_state: PeripheralRunState,
@@ -2075,6 +2077,36 @@ impl Bus {
         self.translated_peripherals.iter_mut().find_map(|device| {
             device.write(address, width, value, self.translations_enabled)
         })
+    }
+
+    pub(crate) fn map_opentitan_sram(&mut self, device: crate::opentitan_sram::Controller) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_sram::Controller::SIZE)?;
+        self.opentitan_sram.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn map_opentitan_rom(&mut self, device: crate::opentitan_rom::Controller) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_rom::Controller::SIZE)?;
+        self.register_traceable_memory(&device.name, &[device.base], crate::opentitan_rom::Controller::SIZE);
+        self.opentitan_rom.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn load_opentitan_rom(&mut self, name: &str, path: &std::path::Path) -> Result<(), String> {
+        let name = name.trim_start_matches("sysbus.");
+        let index = self.opentitan_rom.iter().position(|rom| rom.name == name)
+            .ok_or_else(|| format!("unknown OpenTitan ROM controller {name:?}"))?;
+        let controller = &self.opentitan_rom[index];
+        let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let image = crate::opentitan_rom::decode(std::io::BufReader::new(file),
+            controller.size, controller.nonce, controller.key)?;
+        self.write_bytes(controller.memory, &image.bytes, &mut std::io::sink())
+            .map_err(|error| error.to_string())?;
+        for word in &image.ecc_errors {
+            crate::monitor_log::record(2, &format!("{name}: ECC error at logical index 0x{word:X}"));
+        }
+        self.opentitan_rom[index].install_digest(image);
+        Ok(())
     }
 
     pub fn map_constant_mmio(&mut self, peripheral: ConstantMmio) -> Result<(), String> {
@@ -4277,6 +4309,8 @@ impl Bus {
                 .command_error_peripherals
                 .iter()
                 .any(|device| overlaps_range(start, end, device.base, device.size))
+            || self.opentitan_sram.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_sram::Controller::SIZE))
+            || self.opentitan_rom.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_rom::Controller::SIZE))
             || self.constant_mmio.iter().any(|peripheral| {
                 let base = u64::from(peripheral.base);
                 start < base + u64::from(peripheral.size) && base < end
@@ -6048,6 +6082,12 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_sram.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_sram::Controller::SIZE).then(|| device.base + offset);
+        }
+        if let Some(device) = self.opentitan_rom.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_rom::Controller::SIZE).then(|| device.base + offset);
+        }
         if self.dwt_name.as_deref() == Some(bare) && let Some(dwt) = &self.dwt {
             return (offset < Dwt::SIZE).then(|| dwt.base + offset);
         }
@@ -11744,6 +11784,12 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(offset) = self.opentitan_sram.iter().find_map(|sram| sram.offset(address, N)) {
+            return Ok(crate::opentitan_sram::Controller::read(offset));
+        }
+        if let Some(value) = self.opentitan_rom.iter().find_map(|rom| rom.offset(address, N).map(|offset| rom.read(offset))) {
+            return Ok(value);
+        }
         if let Some(value) = self.constant_mmio.iter().find_map(|peripheral| {
             peripheral
                 .offset(address, N)
@@ -13626,6 +13672,18 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((sram, offset)) = self.opentitan_sram.iter()
+            .find_map(|sram| sram.offset(address, width).map(|offset| (sram, offset))) {
+            if let Some((target, pin)) = sram.write(offset, value) {
+                crate::monitor_log::record(1, &format!("{}: FatalError pulse to {target}@{pin}", sram.name));
+            }
+            return Ok(());
+        }
+        if let Some((rom, offset)) = self.opentitan_rom.iter_mut()
+            .find_map(|rom| rom.offset(address, width).map(|offset| (rom, offset))) {
+            rom.write(offset, value);
             return Ok(());
         }
         if let Some((peripheral, offset)) = self.constant_mmio.iter().find_map(|peripheral| {

@@ -730,6 +730,7 @@ fn load_platform(
     let mut combiners = Vec::new();
     let mut ram = false;
     let mut memory_bases = HashMap::new();
+    let mut opentitan_roms = Vec::new();
     let mut stm32l0_flash = None;
     let mut stm32l0_rcc = None;
     let mut stm32l0_power = None;
@@ -888,6 +889,22 @@ fn load_platform(
                 }
                 ram = true;
             }
+            "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "MemoryControllers.OpenTitan_SRAMController" => {
+                let mut fatal_error = None;
+                for (_, text) in &entry.body {
+                    let target = text.strip_prefix("FatalError -> ")
+                        .ok_or_else(|| entry.error("expected FatalError route"))?;
+                    let route = opentitan_alert_route(entry, target)?;
+                    if fatal_error.replace(route).is_some() {
+                        return Err(entry.error("duplicate FatalError route"));
+                    }
+                }
+                machine.bus.map_opentitan_sram(crate::opentitan_sram::Controller {
+                    name: entry.name.clone(), base: entry.address()?, fatal_error,
+                }).map_err(|error| entry.error(&error))?;
+            }
+
             "GPIOPort.Murax_GPIO" => {
                 keys(entry, &[])?;
                 machine
@@ -1489,6 +1506,34 @@ fn load_platform(
                 entry.model == "SD.LiteSDCard_CSR32",
             ))
             .map_err(|e| entry.error(&e))?;
+    }
+    for entry in opentitan_roms {
+        let mut route = None;
+        let mut properties = Vec::new();
+        for (line, text) in &entry.body {
+            if let Some(target) = text.strip_prefix("FatalAlert -> ") {
+                if route.replace(opentitan_alert_route(entry, target)?).is_some() {
+                    return Err(entry.error("duplicate FatalAlert route"));
+                }
+            } else {
+                properties.push((*line, text.clone()));
+            }
+        }
+        let props: HashMap<_, _> = keys_in(entry, &properties, &["rom", "nonce", "key"])?
+            .into_iter().collect();
+        let (memory, size) = props.get("rom").and_then(|name| memory_bases.get(name)).copied()
+            .ok_or_else(|| entry.error("expected mapped ROM backing memory"))?;
+        if size <= 32 || size % 4 != 0 {
+            return Err(entry.error("invalid ROM backing memory size"));
+        }
+        let hex = |name| props.get(name).and_then(|value| value.strip_prefix('"'))
+            .and_then(|value| value.strip_suffix('"'))
+            .ok_or_else(|| entry.error(&format!("expected quoted ROM {name}")));
+        let nonce = u64::from_str_radix(hex("nonce")?, 16).map_err(|_| entry.error("invalid ROM nonce"))?;
+        let key = u128::from_str_radix(hex("key")?, 16).map_err(|_| entry.error("invalid ROM key"))?;
+        let mut rom = crate::opentitan_rom::Controller::new(entry.name.clone(), entry.address()?, memory, size as usize, nonce, key);
+        rom.fatal_alert = route;
+        machine.bus.map_opentitan_rom(rom).map_err(|error| entry.error(&error))?;
     }
     if let Some(chip) = flash_chip {
         let controller = flash_controller
@@ -4951,6 +4996,12 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
         }
         _ => Err(entry.error(&format!("expected direct interrupt wiring {expected}"))),
     }
+}
+
+fn opentitan_alert_route(entry: &Entry, target: &str) -> Result<(String, u32), String> {
+    let (name, pin) = target.split_once('@').ok_or_else(|| entry.error("invalid OpenTitan alert route"))?;
+    let pin = number(pin.trim()).map_err(|error| entry.error(&error))?;
+    Ok((name.trim().to_owned(), pin))
 }
 
 fn keys<'a>(entry: &'a Entry, allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {

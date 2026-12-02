@@ -2439,6 +2439,9 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for rom in &mut self.bus.opentitan_rom {
+                rom.reset();
+            }
             self.bus.reset_arm_sysctl();
             Ok(())
         })();
