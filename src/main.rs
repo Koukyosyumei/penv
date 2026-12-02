@@ -39,6 +39,7 @@ pub mod opentitan_power;
 pub mod opentitan_reset;
 pub mod opentitan_rom;
 pub mod opentitan_sram;
+pub mod opentitan_sysrst;
 pub mod opentitan_timer;
 pub mod opentitan_uart;
 pub mod opentitan_spi_device;

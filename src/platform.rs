@@ -958,6 +958,31 @@ fn load_platform(
                 }
                 machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
             }
+            "Miscellaneous.OpenTitan_SystemResetControl" => {
+                let mut reset = None;
+                let mut irq = None;
+                let mut alert = None;
+                for (_, line) in &entry.body {
+                    if let Some(name) = line.strip_prefix("resetManager:") {
+                        if reset.replace(name.trim()).is_some() { return Err(entry.error("duplicate reset manager")); }
+                        continue;
+                    }
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected system reset output route"))?;
+                    let slot = match signal.trim() {
+                        "IRQ" => &mut irq,
+                        "FatalFault" => &mut alert,
+                        _ => return Err(entry.error("unknown system reset output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate system reset output"));
+                    }
+                }
+                let reset = reset.ok_or_else(|| entry.error("missing resetManager"))?;
+                let mut device = crate::opentitan_sysrst::Device::new(entry.name.clone(), entry.address()?, reset.into());
+                device.irq = irq;
+                device.alert = alert;
+                machine.bus.map_opentitan_sysrst(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_BigNumberAccelerator" => {
                 let mut device = crate::opentitan_otbn::Device::new(entry.name.clone(), entry.address()?);
                 let signals = ["DoneIRQ", "FatalAlert", "RecoverableAlert"];

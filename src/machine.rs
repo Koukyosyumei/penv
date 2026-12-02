@@ -2474,6 +2474,9 @@ impl Machine {
                 self.bus.opentitan_hmacs[index].reset();
                 self.bus.sync_opentitan_hmac_interrupt(index);
             }
+            for device in &mut self.bus.opentitan_sysrsts {
+                if !skip.contains(&device.name) { device.reset(); }
+            }
             for index in 0..self.bus.opentitan_otbns.len() {
                 if skip.contains(&self.bus.opentitan_otbns[index].name) { continue; }
                 self.bus.opentitan_otbns[index].reset();
@@ -3850,6 +3853,7 @@ impl Machine {
     }
 
     fn apply_opentitan_reset_request(&mut self) -> Result<(), String> {
+        self.bus.advance_opentitan_sysrst();
         let Some((index, cause)) = self.bus.opentitan_reset_managers.iter_mut().enumerate()
             .find_map(|(index, manager)| manager.pending.take().map(|cause| (index, cause))) else { return Ok(()) };
         let manager = &self.bus.opentitan_reset_managers[index];
