@@ -1081,6 +1081,10 @@ enum Action {
     VirtioBlockDiskId(String),
     VirtioBlockImage(String, Asset, PathBuf, bool),
     OpenTitanLoadVmem(String, Asset, PathBuf),
+    OtbnLoadElf(String, Asset, PathBuf),
+    OtbnPattern(String, String, String),
+    OtbnCommand(String, u32),
+    OtbnRegister(String, usize, Option<bool>),
     CosimulationLibrary(String, Asset, PathBuf),
     CosimulationInactiveLibrary(String),
     XadcVoltage(String, String, f64),
@@ -1657,7 +1661,7 @@ fn run_commands<'a>(
                         | Action::LoadMonitorSymbols(asset, root, _)
                         | Action::LoadScopedHex(asset, _, root)
                         | Action::CameraImageSource(_, asset, root)
-                        | Action::CosimulationLibrary(_, asset, root) | Action::VirtioBlockImage(_, asset, root, _) | Action::OpenTitanLoadVmem(_, asset, root) => {
+                        | Action::CosimulationLibrary(_, asset, root) | Action::VirtioBlockImage(_, asset, root, _) | Action::OpenTitanLoadVmem(_, asset, root) | Action::OtbnLoadElf(_, asset, root) => {
                             asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                         }
                         _ => {}
@@ -2569,6 +2573,32 @@ fn run_commands<'a>(
             Action::VirtioBlockDiskId(target) => {
                 let id = machine.bus.virtio_block_disk_id(target).ok_or("unknown VirtIO block device")?;
                 writeln!(output.reply(), "{id}").map(|()| None).map_err(|error| error.to_string())
+            }
+            Action::OtbnLoadElf(target, asset, root) => {
+                let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
+                let file = fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                machine.bus.otbn_mut(target)?.load_elf(file).map(|()| None)
+            }
+            Action::OtbnPattern(target, property, value) =>
+                machine.bus.otbn_mut(target)?.set_pattern(property, value).map(|()| None),
+            Action::OtbnCommand(target, value) => {
+                if !session.allow_privates {
+                    return Err("OTBN HandleCommand requires allowPrivates".into());
+                }
+                machine.bus.otbn_mut(target)?.handle_command(*value)?;
+                let name = target.trim_start_matches("sysbus.");
+                let index = machine.bus.opentitan_otbns.iter().position(|device| device.name == name)
+                    .expect("validated OTBN target");
+                machine.bus.sync_opentitan_otbn_interrupt(index);
+                Ok(None)
+            }
+            Action::OtbnRegister(target, index, special) => {
+                let device = machine.bus.otbn_mut(target)?;
+                let value = match special {
+                    Some(special) => device.wide_register(*index, *special)?,
+                    None => format!("0x{:x}", device.core_register(*index)?),
+                };
+                writeln!(output.reply(), "{value}").map(|()| None).map_err(|error| error.to_string())
             }
             Action::OpenTitanLoadVmem(target, asset, root) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
@@ -6982,6 +7012,19 @@ fn execute(
             crate::parse_address(resolve(size)?)?, crate::parse_address(resolve(address)?)?,
         )),
         [target, "DiskId"] => Some(Action::VirtioBlockDiskId(resolve(target)?.into())),
+        [target, "LoadELF", file] if *target != "sysbus" => {
+            let file = monitor_path_token(resolve(file)?).ok_or("expected @OTBN firmware path")?;
+            Some(Action::OtbnLoadElf(resolve(target)?.into(), Asset::new(file, script), root.to_owned()))
+        }
+        [target, property @ ("FixedRandomPattern" | "KeyShare0" | "KeyShare1"), value] =>
+            Some(Action::OtbnPattern(resolve(target)?.into(), (*property).into(), unquote(resolve(value)?).into())),
+        [target, "HandleCommand", value] =>
+            Some(Action::OtbnCommand(resolve(target)?.into(), crate::parse_address(resolve(value)?)?)),
+        [target, "GetCoreRegister", index] =>
+            Some(Action::OtbnRegister(resolve(target)?.into(), crate::parse_address(resolve(index)?)? as usize, None)),
+        [target, "GetWideRegister", index, special] =>
+            Some(Action::OtbnRegister(resolve(target)?.into(), crate::parse_address(resolve(index)?)? as usize,
+                Some(parse_tester_bool(resolve(special)?)?))),
         [target, "LoadVmem", file] => {
             let file = monitor_path_token(resolve(file)?).ok_or("expected @VMEM path")?;
             Some(Action::OpenTitanLoadVmem(resolve(target)?.into(), Asset::new(file, script), root.to_owned()))
@@ -8385,7 +8428,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

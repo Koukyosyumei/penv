@@ -449,6 +449,60 @@ pub(crate) fn code_symbols(mut file: File) -> Result<std::collections::BTreeMap<
     Ok(symbols)
 }
 
+pub(crate) fn read_elf32_sections<const N: usize>(
+    mut file: File, names: [&str; N], limit: usize,
+) -> Result<[Vec<u8>; N], String> {
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut header = [0; 52];
+    read_at(&mut file, 0, &mut header)?;
+    if header[..7] != *b"\x7fELF\x01\x01\x01" {
+        return Err("expected a little-endian ELF32 image".into());
+    }
+    let table = u64::from(word(&header, 32));
+    let count = u64::from(half(&header, 48));
+    let string_index = u64::from(half(&header, 50));
+    if table < 52 || half(&header, 46) != 40 || string_index >= count || table + count * 40 > length {
+        return Err("invalid ELF section header table".into());
+    }
+    let mut section = [0; 40];
+    read_at(&mut file, table + string_index * 40, &mut section)?;
+    let string_offset = u64::from(word(&section, 16));
+    let string_size = u64::from(word(&section, 20));
+    if word(&section, 4) != 3 || string_offset + string_size > length {
+        return Err("invalid ELF section names table".into());
+    }
+    let mut sections: [Option<Vec<u8>>; N] = std::array::from_fn(|_| None);
+    for index in 0..count {
+        read_at(&mut file, table + index * 40, &mut section)?;
+        let name_offset = u64::from(word(&section, 0));
+        for (slot, name) in names.iter().enumerate() {
+            let name_bytes = name.len() + 1;
+            if name_offset + name_bytes as u64 > string_size {
+                continue;
+            }
+            let mut candidate = vec![0; name_bytes];
+            read_at(&mut file, string_offset + name_offset, &mut candidate)?;
+            if candidate[name.len()] != 0 || &candidate[..name.len()] != name.as_bytes() {
+                continue;
+            }
+            let size = word(&section, 20) as usize;
+            let offset = u64::from(word(&section, 16));
+            if sections[slot].is_some() || size > limit || word(&section, 4) != 1 || offset + size as u64 > length {
+                return Err(format!("invalid ELF section {name}"));
+            }
+            let mut bytes = vec![0; size];
+            read_at(&mut file, offset, &mut bytes)?;
+            sections[slot] = Some(bytes);
+        }
+    }
+    for (name, section) in names.iter().zip(&sections) {
+        if section.is_none() {
+            return Err(format!("ELF section {name} not found"));
+        }
+    }
+    Ok(sections.map(Option::unwrap))
+}
+
 fn load_code_symbols(
     file: &mut File,
     header: &[u8; 52],

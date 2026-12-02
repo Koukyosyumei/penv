@@ -15,6 +15,11 @@ pub(crate) struct Device {
     retired: u32,
     command: Option<(Command, u128)>,
     random: Sequence,
+    fixed_random: Option<Wide>,
+    key_shares: [Wide; 4],
+    last_scalar: [u32; 32],
+    last_wide: [Wide; 32],
+    last_special: [Wide; 8],
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +49,11 @@ impl Device {
             retired: 0,
             command: None,
             random: Sequence::new(1),
+            fixed_random: None,
+            key_shares: [[0; 4]; 4],
+            last_scalar: [0; 32],
+            last_wide: [[0; 4]; 32],
+            last_special: [[0; 4]; 8],
         }
     }
 
@@ -58,6 +68,9 @@ impl Device {
         self.errors = 0;
         self.retired = 0;
         self.command = None;
+        self.last_scalar.fill(0);
+        self.last_wide.fill([0; 4]);
+        self.last_special.fill([0; 4]);
     }
 
     pub fn offset(&self, address: u32, width: usize) -> Option<u32> {
@@ -146,10 +159,93 @@ impl Device {
         true
     }
 
+    pub(crate) fn load_elf(&mut self, file: std::fs::File) -> Result<(), String> {
+        let [instructions, data] =
+            crate::image::read_elf32_sections(file, [".text", ".data"], 4096)?;
+        if !instructions.len().is_multiple_of(4) {
+            return Err("unaligned OTBN ELF instruction section".into());
+        }
+        for (base, bytes) in [(0x4000, instructions), (0x8000, data)] {
+            for (index, word) in bytes.chunks(4).enumerate() {
+                let mut padded = [0; 4];
+                padded[..word.len()].copy_from_slice(word);
+                self.write(base + index as u32 * 4, u32::from_le_bytes(padded), 0);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_pattern(&mut self, property: &str, pattern: &str) -> Result<(), String> {
+        let hex = pattern.strip_prefix("0x").unwrap_or(pattern);
+        let max_digits = if property == "FixedRandomPattern" {
+            64
+        } else {
+            96
+        };
+        if hex.is_empty()
+            || hex.len() > max_digits
+            || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid OTBN hexadecimal pattern".into());
+        }
+        let mut words = [0; 8];
+        for (index, end) in (1..=hex.len()).rev().step_by(16).enumerate() {
+            words[index] = u64::from_str_radix(&hex[end.saturating_sub(16)..end], 16).unwrap();
+        }
+        let low = words[..4].try_into().unwrap();
+        let high = words[4..].try_into().unwrap();
+        match property {
+            "FixedRandomPattern" => self.fixed_random = Some(low),
+            "KeyShare0" => self.key_shares[..2].copy_from_slice(&[low, high]),
+            "KeyShare1" => self.key_shares[2..].copy_from_slice(&[low, high]),
+            _ => return Err("unknown OTBN pattern property".into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_command(&mut self, value: u32) -> Result<(), String> {
+        if self.command.is_some() {
+            return Err("OTBN is busy".into());
+        }
+        self.write(0x10, value, 0);
+        if !self.advance(u128::MAX) {
+            return Err(format!("unknown OTBN command {value:#x}"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn core_register(&self, number: usize) -> Result<u32, String> {
+        self.last_scalar
+            .get(number)
+            .copied()
+            .ok_or_else(|| format!("invalid OTBN core register {number}"))
+    }
+
+    pub(crate) fn wide_register(&self, number: usize, special: bool) -> Result<String, String> {
+        let registers: &[Wide] = if special {
+            &self.last_special
+        } else {
+            &self.last_wide
+        };
+        let [a, b, c, d] = *registers
+            .get(number)
+            .ok_or_else(|| format!("invalid OTBN wide register {number}"))?;
+        Ok(format!("0x{d:016x}{c:016x}{b:016x}{a:016x}"))
+    }
+
     fn execute(&mut self) {
-        let mut pc = 0u32;
         let mut regs = [0u32; 32];
         let mut core = WideCore::default();
+        core.special[4..].copy_from_slice(&self.key_shares);
+        self.execute_program(&mut regs, &mut core);
+        self.last_scalar = regs;
+        self.last_wide = core.registers;
+        self.last_special = core.special;
+        crate::monitor_log::record(-1, &format!("{}: Execution finished", self.name));
+    }
+
+    fn execute_program(&mut self, regs: &mut [u32; 32], core: &mut WideCore) {
+        let mut pc = 0u32;
         let mut call_stack = Vec::with_capacity(8);
         self.retired = 0;
         self.errors = 0;
@@ -167,12 +263,12 @@ impl Device {
             }
             let previous_pc = pc;
             let result = if matches!(insn & 127, 0x0b | 0x2b | 0x3b | 0x7b | 0x73) {
-                core.step(insn, &mut pc, &mut regs, self)
+                core.step(insn, &mut pc, regs, self)
             } else {
                 scalar(
                     insn,
                     &mut pc,
-                    &mut regs,
+                    regs,
                     &mut call_stack,
                     &mut self.data,
                     &mut self.data_written,
@@ -448,8 +544,12 @@ impl WideCore {
                 }
                 if group == 0 {
                     self.registers[rd] = if matches!(index, 1 | 2) {
-                        std::array::from_fn(|_| {
-                            u64::from_le_bytes(std::array::from_fn(|_| device.random.next() as u8))
+                        device.fixed_random.unwrap_or_else(|| {
+                            std::array::from_fn(|_| {
+                                u64::from_le_bytes(std::array::from_fn(|_| {
+                                    device.random.next() as u8
+                                }))
+                            })
                         })
                     } else {
                         self.special[index]

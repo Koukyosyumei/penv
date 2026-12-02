@@ -4884,6 +4884,12 @@ impl Bus {
         }
     }
 
+    pub(crate) fn otbn_mut(&mut self, target: &str) -> Result<&mut crate::opentitan_otbn::Device, String> {
+        let name = target.strip_prefix("sysbus.").unwrap_or(target);
+        self.opentitan_otbns.iter_mut().find(|device| device.name == name)
+            .ok_or_else(|| format!("unknown OpenTitan OTBN peripheral {target:?}"))
+    }
+
     pub(crate) fn map_opentitan_otbn(&mut self, device: crate::opentitan_otbn::Device) -> Result<(), String> {
         self.check_peripheral_range(device.base, crate::opentitan_otbn::Device::SIZE)?;
         self.opentitan_otbns.push(device);
@@ -7228,6 +7234,7 @@ impl Bus {
         if self.andes_watchdogs.iter().any(|watchdog| watchdog.name == name)
             || self.andes_pit.iter().any(|pit| pit.name == name)
             || self.plic_index(name).is_some()
+            || self.opentitan_otbns.iter().any(|device| device.name == name)
             || self.egis_syscon.as_ref().is_some_and(|syscon| syscon.name == name)
         {
             crate::monitor_log::set_target_level(name, level);
