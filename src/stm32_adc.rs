@@ -389,3 +389,13 @@ mod regular_adc_tests {
         assert!(!adc.tick(20_000));
     }
 }
+crate::snapshot::device_state!(AdcSampleQueue {
+    queued,
+    repeated,
+});
+
+crate::snapshot::device_state!(Stm32Adc {
+    base, name, samples, irq, status, control1, control2, sequence, channel_index, phase,
+    converting, interrupt,
+    data,
+});

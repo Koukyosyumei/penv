@@ -14,6 +14,20 @@ enum Mode {
     Continuous,
 }
 
+impl crate::snapshot::DeviceState for Mode {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        u8::from(matches!(self, Self::Continuous)).save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load_state(input)? {
+            0 => Ok(Self::Single),
+            1 => Ok(Self::Continuous),
+            _ => Err(crate::snapshot::invalid("invalid STM32 low-power timer mode")),
+        }
+    }
+}
+
 pub struct LpTimer {
     pub base: u32,
     pub clock: Option<u8>,
@@ -278,3 +292,8 @@ mod tests {
         assert_eq!(timer.read(0) & (CMPM | ARRM), CMPM | ARRM);
     }
 }
+crate::snapshot::device_state!(LpTimer {
+    base, clock, irq, frequency, phase, mode, enabled, status, interrupt_enable, config,
+    compare, reload, counter,
+    repetition,
+});

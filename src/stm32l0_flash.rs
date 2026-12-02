@@ -159,3 +159,12 @@ mod tests {
         assert_eq!(bus.read::<4>(0x1ff8_007c).unwrap(), 1);
     }
 }
+crate::snapshot::device_state!(Lock {
+    primed,
+    unlocked,
+});
+
+crate::snapshot::device_state!(Stm32l0Flash {
+    base, signature, flash, eeprom, access, control, power, pecr, program,
+    option,
+});

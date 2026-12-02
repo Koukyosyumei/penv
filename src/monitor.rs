@@ -357,14 +357,15 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
     let metadata = read_snapshot_metadata(&mut input)?;
     skip_multi_snapshot_frame_header(&mut input)?;
     let header = input.fill_buf().map_err(|error| error.to_string())?;
-    if header.starts_with(crate::snapshot::CORTEX_MAGIC) {
+    if let Some(version) = crate::snapshot::cortex_version(header) {
         let metadata = metadata.ok_or("Cortex-M snapshot requires monitor metadata")?;
         if metadata.cpu_mips.is_none_or(|mips| mips == 0) {
             return Err("invalid Cortex-M snapshot rate".into());
         }
         input.consume(crate::snapshot::CORTEX_MAGIC.len());
         let repl = crate::snapshot::read_text(&mut input).map_err(|error| error.to_string())?;
-        return Ok(((!metadata.selected.is_empty()).then_some(metadata.selected), Some(SnapshotPlatform::Inline(repl))));
+        let platform = if version >= 2 { SnapshotPlatform::Embedded(repl) } else { SnapshotPlatform::Inline(repl) };
+        return Ok(((!metadata.selected.is_empty()).then_some(metadata.selected), Some(platform)));
     }
     let rv64_version = crate::snapshot::rv64_version(header);
     let arm32_version = crate::snapshot::arm32_version(header);
@@ -4586,7 +4587,7 @@ fn describe_snapshot_platform(machine: &Machine, session: &Session) -> Result<St
 }
 
 fn snapshot_platform(machine: &Machine) -> Result<Option<SnapshotPlatform>, String> {
-    if machine.is_cortex_m() && machine.elapsed_steps() != 0 {
+    if machine.is_cortex_m() && (machine.elapsed_steps() != 0 || machine.bus.stm32l0_snapshot_platform) {
         return machine.cortex_snapshot_platform().map(|repl| Some(SnapshotPlatform::Inline(repl)));
     }
     if machine.primary.arm64.is_some() {

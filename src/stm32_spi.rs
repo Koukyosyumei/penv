@@ -68,6 +68,12 @@ pub struct Stm32F0Spi {
     registers: [u32; 9],
 }
 
+crate::snapshot::device_state!(Stp08 { leds });
+crate::snapshot::device_state!(Stm32F0Spi {
+    @default(flash)
+    base, irq, dma_rx, dma_tx, shift_register, receive, capacity, receive_count, overrun, registers,
+});
+
 impl Stm32F0Spi {
     pub const SIZE: u32 = 0x400;
 

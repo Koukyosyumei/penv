@@ -350,3 +350,8 @@ mod tests {
 }
 
 pub type Stm32F0Crc = Stm32Crc;
+crate::snapshot::device_state!(Stm32Crc {
+    base, rcc_bound, legacy, configurable_poly, polynomial, initial, control, independent,
+    state,
+    config_dirty,
+});

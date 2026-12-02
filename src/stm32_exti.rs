@@ -125,3 +125,7 @@ mod tests {
         assert_eq!(exti.sample(0), 1 << 4);
     }
 }
+crate::snapshot::device_state!(Exti {
+    base, outputs, direct, input, levels, pending, mask, event_mask, rising, falling,
+    software,
+});

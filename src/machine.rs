@@ -2769,7 +2769,7 @@ impl Machine {
             || Self::cortex_snapshot_has_registers(&header).is_ok()
             || crate::snapshot::arm32_version(&header).is_some()
             || crate::snapshot::rv64_version(&header).is_some()
-            || &header == crate::snapshot::CORTEX_MAGIC
+            || crate::snapshot::cortex_version(&header).is_some()
             || crate::snapshot::arm64_version(&header).is_some()
             || &header == crate::snapshot::RV32_MMU_MAGIC
         {
@@ -3122,7 +3122,7 @@ impl Machine {
     }
 
     pub(crate) fn cortex_snapshot_platform(&self) -> Result<String, String> {
-        if !self.has_thumb2_cpu() || !self.secondary.is_empty()
+        if (!self.has_thumb2_cpu() && !self.bus.stm32l0_snapshot_platform) || !self.secondary.is_empty()
             || self.primary.thumb.as_ref().is_some_and(|cpu| cpu.trustzone)
             || !self.bus.supports_cortex_snapshot() || self.primary.reset_held
             || self.primary.reset_release.is_some() || self.primary.busy_wait.is_some()
@@ -3144,7 +3144,11 @@ impl Machine {
         use crate::snapshot::{CORTEX_MAGIC, write_text, write_words};
         let platform = self.cortex_snapshot_platform()?;
         let mut write = || -> std::io::Result<()> {
-            output.write_all(CORTEX_MAGIC)?;
+            output.write_all(if self.bus.stm32l0_snapshot_platform {
+                crate::snapshot::CORTEX_STM32L0_MAGIC
+            } else {
+                CORTEX_MAGIC
+            })?;
             write_text(output, &platform)?;
             write_text(output, self.primary.name.as_deref().unwrap_or_default())?;
             let nanos = self.monitor_elapsed_ns();
@@ -3160,7 +3164,7 @@ impl Machine {
         write().map_err(|error| error.to_string())
     }
 
-    fn read_cortex_live_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
+    fn read_cortex_live_snapshot(&mut self, input: &mut impl Read, version: u8) -> Result<(), String> {
         use crate::snapshot::{invalid, read_bool, read_text, read_words};
         let platform = self.cortex_snapshot_platform()?;
         let mut read = || -> std::io::Result<()> {
@@ -3183,7 +3187,7 @@ impl Machine {
             }
             let mut thumb = self.primary.thumb.as_ref().unwrap().clone();
             thumb.load_snapshot(input)?;
-            self.bus.load_cortex_snapshot(input)?;
+            self.bus.load_cortex_snapshot(input, version)?;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_step = steps;
             self.bus.monitor_clock_ns = u128::from(ns_low) | (u128::from(ns_high) << 64);
@@ -3493,7 +3497,7 @@ impl Machine {
         if self.primary.arm32.is_some() {
             return self.write_arm32_snapshot(output);
         }
-        if self.elapsed_steps() != 0 {
+        if self.elapsed_steps() != 0 || self.bus.stm32l0_snapshot_platform {
             return self.write_cortex_live_snapshot(output);
         }
         self.check_memory_snapshot()?;
@@ -3546,8 +3550,8 @@ impl Machine {
         if &header == crate::snapshot::IBEX_MAGIC || veer_version.is_some() || simple_rv32 {
             return self.read_rv32_snapshot(input, veer_version, simple_rv32);
         }
-        if &header == crate::snapshot::CORTEX_MAGIC {
-            return self.read_cortex_live_snapshot(input);
+        if let Some(version) = crate::snapshot::cortex_version(&header) {
+            return self.read_cortex_live_snapshot(input, version);
         }
         self.check_memory_snapshot()?;
         let mut load = || -> std::io::Result<_> {

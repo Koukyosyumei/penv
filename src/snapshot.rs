@@ -1,6 +1,12 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
+pub(crate) const CORTEX_STM32L0_MAGIC: &[u8; 9] = b"PENVTHMB\x02";
+
+pub(crate) fn cortex_version(header: &[u8]) -> Option<u8> {
+    let &[version @ 1..=2, ..] = header.strip_prefix(b"PENVTHMB")? else { return None };
+    Some(version)
+}
 pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0c";
 pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1c";
 pub(crate) const VEER_MAGIC: &[u8; 9] = b"PENVVEER\x02";
@@ -115,6 +121,16 @@ macro_rules! scalar_state {
     };
 }
 scalar_state!(u8, u16, u32, u64, u128, i16, i32);
+
+impl DeviceState for f64 {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.to_bits().save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        u64::load_state(input).map(Self::from_bits)
+    }
+}
 
 impl DeviceState for bool {
     fn save_state(&self, output: &mut impl Write) -> io::Result<()> {

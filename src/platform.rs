@@ -717,6 +717,17 @@ fn load_platform(
         return Err("--stm32f0-console requires a platform with an STM32F0 RCC".into());
     }
     let cortex_m = entries.iter().any(|entry| entry.model == "CPU.CortexM");
+    machine.bus.stm32l0_snapshot_platform = cortex_m
+        && entries.iter().any(|entry| entry.model == "Miscellaneous.STM32L0_RCC")
+        && entries.iter().all(|entry| matches!(entry.model.as_str(),
+            "" | "CPU.CortexM" | "IRQControllers.NVIC" | "Memory.MappedMemory"
+            | "IRQControllers.STM32F4_EXTI" | "Miscellaneous.CombinedInput"
+            | "Analog.STM32_ADC" | "GPIOPort.STM32_GPIOPort" | "I2C.STM32F7_I2C"
+            | "MTD.STM32L0_FlashController" | "Miscellaneous.STM32L0_RCC"
+            | "Timers.STM32F4_RTC" | "SPI.STM32SPI" | "Timers.STM32_Timer"
+            | "UART.STM32F7_USART" | "Timers.STM32_IndependentWatchdog"
+            | "DMA.STM32G0DMA" | "Miscellaneous.STM32L0_PWR" | "Timers.STM32L0_LpTimer"
+            | "CRC.STM32_CRC" | "Miscellaneous.STM32_RNG" | "Miscellaneous.LED" | "Miscellaneous.Button"));
     machine.rv32_simple_snapshot_platform = entries.iter().filter(|entry| entry.model == "CPU.RiscV32").count() == 1
         && entries.iter().all(|entry| matches!(entry.model.as_str(),
             "CPU.RiscV32" | "Memory.MappedMemory" | "Memory.ArrayMemory"

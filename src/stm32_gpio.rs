@@ -30,6 +30,31 @@ enum Lock {
     Armed(u16),
 }
 
+impl crate::snapshot::DeviceState for Lock {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let (state, pins) = match *self {
+            Self::Idle => (0u8, 0u16),
+            Self::KeySet(pins) => (1, pins),
+            Self::KeyCleared(pins) => (2, pins),
+            Self::AwaitRead(pins) => (3, pins),
+            Self::Armed(pins) => (4, pins),
+        };
+        (state, pins).save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let (state, pins) = <(u8, u16)>::load_state(input)?;
+        match (state, pins) {
+            (0, 0) => Ok(Self::Idle),
+            (1, pins) => Ok(Self::KeySet(pins)),
+            (2, pins) => Ok(Self::KeyCleared(pins)),
+            (3, pins) => Ok(Self::AwaitRead(pins)),
+            (4, pins) => Ok(Self::Armed(pins)),
+            _ => Err(crate::snapshot::invalid("invalid STM32 GPIO lock state")),
+        }
+    }
+}
+
 impl Stm32Gpio {
     pub fn new(base: u32, size: u32, [mode, speed, pull]: [u32; 3], alternate_count: u32) -> Self {
         Self {
@@ -480,3 +505,8 @@ impl F1Afio {
         }
     }
 }
+crate::snapshot::device_state!(Stm32Gpio {
+    base, name, size, exti_routes, external, wired_inputs, af_driver, af_levels, af_inverted,
+    reset_values, mode, output_type, speed, pull, output, alternate, alternate_count, lock,
+    f1_configuration,
+});

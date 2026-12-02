@@ -7,6 +7,8 @@ pub use children::NULL_REGISTRATION_POINT;
 
 #[path = "bus_arm32_snapshot.rs"]
 mod arm32_snapshot;
+#[path = "bus_stm32l0_snapshot.rs"]
+mod stm32l0_snapshot;
 
 use std::{
     alloc::{Layout, alloc_zeroed},
@@ -615,6 +617,7 @@ crate::snapshot::device_state!(ArmStm32UartRoute { base, slot, irq, dma, request
 
 #[derive(Default)]
 pub struct Bus {
+    pub(crate) stm32l0_snapshot_platform: bool,
     arm_smmus: Vec<crate::arm32::smmu::Smmu>,
     arm_smmu_streams: [Option<(usize, u32)>; crate::machine::MAX_HARTS],
     pub(crate) external_mmus: [Option<Box<crate::machine::external_mmu::ExternalMmu>>; crate::machine::MAX_HARTS],
@@ -11130,7 +11133,8 @@ impl Bus {
     pub(crate) fn supports_cortex_snapshot(&self) -> bool {
         let scs = u64::from(crate::nvic::BASE);
         !self.trace_instructions() && self.nvic.as_ref().is_some_and(Nvic::supports_snapshot) && self.systick.is_some()
-            && !self.peripheral_overlaps(0, scs) && !self.peripheral_overlaps(scs + 0x1000, 1 << 32)
+            && (self.supports_stm32l0_snapshot()
+                || !self.peripheral_overlaps(0, scs) && !self.peripheral_overlaps(scs + 0x1000, 1 << 32))
             && self.pydevs.is_empty() && self.scoped_pydevs.is_empty() && self.policy_tags.is_empty()
             && self.thumb_python_opcodes.is_empty() && self.thumb_block_hooks.iter().all(Option::is_none) && self.cpu_hooks.is_empty()
             && self.aliases.is_empty() && self.clint.is_none()
@@ -11141,16 +11145,26 @@ impl Bus {
         crate::snapshot::write_words(output, &[u64::from(self.external_nvic_levels)])?;
         self.nvic.as_ref().unwrap().save_snapshot(output)?;
         self.systick.as_ref().unwrap().save_snapshot(output)?;
+        if self.stm32l0_snapshot_platform {
+            self.save_stm32l0_snapshot(output)?;
+        }
         self.save_memory(output)
     }
 
-    pub(crate) fn load_cortex_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+    pub(crate) fn load_cortex_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
         let [external] = crate::snapshot::read_words(input)?;
         let external = u32::try_from(external).map_err(io::Error::other)?;
         let mut nvic = self.nvic.as_ref().unwrap().clone();
         nvic.load_snapshot(input)?;
         let systick = crate::systick::SysTick::load_snapshot(input)?;
+        if (version >= 2) != self.stm32l0_snapshot_platform {
+            return Err(crate::snapshot::invalid("Cortex-M snapshot peripheral layout differs"));
+        }
+        let stm32l0 = (version >= 2).then(|| self.read_stm32l0_snapshot(input)).transpose()?;
         self.restore_memory(input)?;
+        if let Some(state) = stm32l0 {
+            self.restore_stm32l0_snapshot(state);
+        }
         self.external_nvic_levels = external;
         self.nvic = Some(nvic);
         self.systick = Some(systick);

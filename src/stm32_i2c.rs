@@ -30,6 +30,17 @@ pub struct Stm32I2c {
     reading: bool,
 }
 
+crate::snapshot::device_state!(Stm32I2c {
+    @default(targets)
+    base, name, irq, dma_rx, dma_tx, registers, status, addressed, remaining, reading,
+});
+
+impl Stm32I2c {
+    pub(crate) fn supports_controller_snapshot(&self) -> bool {
+        self.targets.is_empty() && self.addressed.is_none()
+    }
+}
+
 pub struct Eeprom {
     data: Vec<u8>,
     pointer: usize,

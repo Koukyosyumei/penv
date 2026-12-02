@@ -294,3 +294,12 @@ impl Stm32Dma {
         })
     }
 }
+crate::snapshot::device_state!(Channel {
+    irq, config, count, original, peripheral, memory, current_peripheral, current_memory,
+    flags,
+});
+
+crate::snapshot::device_state!(Stm32Dma {
+    base, channels, selection, active, pending_requests, start_tx_on_enable,
+    software_requests,
+});

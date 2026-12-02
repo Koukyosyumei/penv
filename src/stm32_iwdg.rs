@@ -210,3 +210,8 @@ mod tests {
         assert!(watchdog.tick(crate::machine::VIRTUAL_STEPS_PER_SECOND));
     }
 }
+crate::snapshot::device_state!(Iwdg {
+    base, frequency, window_option, default_prescaler, prescaler, reload, window, remaining,
+    phase, running, unlocked,
+    reset_requested,
+});

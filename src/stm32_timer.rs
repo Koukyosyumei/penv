@@ -653,3 +653,14 @@ mod tests {
         }
     }
 }
+crate::snapshot::device_state!(TimerPin {
+    port, pin,
+    function,
+});
+
+crate::snapshot::device_state!(Stm32Timer {
+    base, name, frequency, initial_frequency, initial_limit, counter_mask, routes, dma_routes,
+    dma_requests, gpio_outputs, output_reference, output_enable, output_levels, output_changes,
+    capture_levels, capture_next, phase, prescaler, counter, arr, active_arr, repetition,
+    registers,
+});

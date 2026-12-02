@@ -163,3 +163,7 @@ mod tests {
         assert_eq!(rcc.systick_frequency(), 2_000_000);
     }
 }
+crate::snapshot::device_state!(Stm32l0Rcc {
+    base, systick, lptimer, registers, msi_range, pll_multiplier, pll_divisor,
+    hse_frequency,
+});

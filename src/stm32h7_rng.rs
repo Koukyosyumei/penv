@@ -7,6 +7,8 @@ pub struct Rng {
     state: u32,
 }
 
+crate::snapshot::device_state!(Rng { base, rcc_bound, irq, control, state });
+
 impl Rng {
     pub const MODEL: &str = "Miscellaneous.STM32_RNG";
     pub const SIZE: u32 = 0x400;

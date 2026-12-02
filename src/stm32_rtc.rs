@@ -308,3 +308,13 @@ fn bcd(value: u32) -> u32 {
 fn from_bcd(value: u32) -> u32 {
     (value >> 4) * 10 + (value & 0xf)
 }
+crate::snapshot::device_state!(Calendar {
+    second, minute, hour, day, month, year,
+    weekday,
+});
+
+crate::snapshot::device_state!(Stm32Rtc {
+    base, routes, frequency, phase, async_count, subsecond, wake_count, control, status,
+    prescaler, wakeup_reload, masks, alarms, backup, calendar, key,
+    errata,
+});

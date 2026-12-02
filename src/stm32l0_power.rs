@@ -85,3 +85,7 @@ mod tests {
         assert!(!power.interrupt());
     }
 }
+crate::snapshot::device_state!(Stm32l0Power {
+    base, name, exti, control, voltage, voltage_low,
+    irq,
+});
