@@ -504,6 +504,7 @@ fn apply_repl_overrides(entries: &mut Vec<Entry>) -> Result<(), String> {
             && matches!(
                 merged[index].model.as_str(),
                 "Timers.STM32_Timer" | "GPIOPort.STM32_GPIOPort" | "GPIOPort.STM32F1GPIOPort" | "GPIOPort.AmbiqApollo4_GPIO"
+                    | "GPIOPort.RenesasRA6_GPIO" | "GPIOPort.RenesasRA8_GPIO"
             )
             && entry.body.iter().all(|(_, text)| {
                 text.split_once("->").is_some_and(|(source, _)| {
@@ -2502,6 +2503,29 @@ fn load_platform(
         };
         let mut gpio_ports = HashMap::new();
         let mut led_inputs = HashMap::new();
+        for port in entries.iter().filter(|port| matches!(port.model.as_str(),
+            "GPIOPort.RenesasRA6_GPIO" | "GPIOPort.RenesasRA8_GPIO"))
+        {
+            let base = machine.bus.renesas_gpio_base(&port.name)
+                .ok_or_else(|| port.error("missing Renesas GPIO mapping"))?;
+            gpio_ports.insert(port.name.as_str(), (base, 0));
+            for (_, text) in &port.body {
+                let Some((source, destination)) = text.split_once("->") else { continue };
+                if source.trim().starts_with("IRQ") { continue; }
+                let pin = irq_index(source.trim(), 16).map_err(|error| port.error(&error))?;
+                for destination in destination.split('|') {
+                    let (target, input) = destination.split_once('@')
+                        .ok_or_else(|| port.error("expected GPIO LED destination"))?;
+                    let target = target.trim();
+                    if input.trim() != "0"
+                        || !gpio_leds.iter().any(|led| led.name == target)
+                        || led_inputs.insert(target, (port.name.as_str(), base, pin)).is_some()
+                    {
+                        return Err(port.error("invalid or duplicate Renesas GPIO LED connection"));
+                    }
+                }
+            }
+        }
         for (name, input) in apollo4_led_inputs {
             if led_inputs.insert(name, input).is_some() {
                 return Err(entry.error("duplicate Apollo4 GPIO LED connection"));
@@ -5632,6 +5656,9 @@ fn map_renesas_gpio(entry: &Entry, entries: &[Entry], bus: &mut Bus) -> Result<(
     let mut properties = Vec::new();
     for item in &entry.body {
         if let Some((pin, target)) = item.1.split_once("->") {
+            if pin.trim().parse::<u8>().is_ok() {
+                continue;
+            }
             let output = pin.trim().strip_prefix("IRQ").and_then(|pin| pin.parse::<usize>().ok())
                 .and_then(|pin| outputs.get_mut(pin)).ok_or_else(|| entry.error("invalid GPIO IRQ output"))?;
             let (name, event) = target.trim().split_once('@').ok_or_else(|| entry.error("missing ICU event"))?;

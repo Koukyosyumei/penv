@@ -8009,6 +8009,10 @@ impl Bus {
         true
     }
 
+    pub(crate) fn renesas_gpio_base(&self, target: &str) -> Option<u32> {
+        self.renesas_gpio.iter().find(|port| port.name == target).map(|port| port.base)
+    }
+
     pub(crate) fn map_renesas_ra_iic(&mut self, device: crate::renesas_ra_iic::Iic) -> Result<(), String> {
         self.check_peripheral_range(device.base, crate::renesas_ra_iic::Iic::SIZE)?;
         self.renesas_ra_iic.push(device);
@@ -9159,6 +9163,12 @@ impl Bus {
             {
                 port.set_gpio_input(pin, pressed ^ button.invert);
             }
+            if let Some(port) = self.renesas_gpio.iter_mut().find(|port| port.base == base) {
+                port.set_input(pin.into(), pressed ^ button.invert);
+                if let Some(icu) = &mut self.renesas_ra_icu {
+                    port.sample_irqs(|event, high| icu.set_event(event, high));
+                }
+            }
         }
         self.refresh_gpio_wiring();
     }
@@ -9290,6 +9300,9 @@ impl Bus {
         for (base, led) in &mut self.gpio_leds {
             if let Some(port) = self.stm32_gpios.iter().find(|port| port.base == *base) {
                 led.sample(port.pins(), self.led_events);
+            }
+            if let Some(port) = self.renesas_gpio.iter().find(|port| port.base == *base) {
+                led.sample(port.driven_pins(), self.led_events);
             }
         }
         for port in &self.nrf_peripherals {
@@ -15258,6 +15271,9 @@ impl Bus {
             port.write(address, width, value, enabled);
             if let Some(icu) = &mut self.renesas_ra_icu {
                 port.sample_irqs(|event, high| icu.set_event(event, high));
+            }
+            for (_, led) in self.gpio_leds.iter_mut().filter(|(base, _)| *base == port.base) {
+                led.sample(port.driven_pins(), self.led_events);
             }
             return Ok(());
         }

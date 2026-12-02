@@ -180,6 +180,10 @@ impl Port {
         self.input | (self.output & self.direction)
     }
 
+    pub(crate) fn driven_pins(&self) -> u16 {
+        self.output & self.direction
+    }
+
     pub(crate) fn set_input(&mut self, pin: usize, high: bool) {
         if pin >= 16 || self.mask & (1 << pin) == 0 {
             return;
