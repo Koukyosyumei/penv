@@ -2444,6 +2444,7 @@ impl Machine {
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
             self.bus.reset_opentitan_timers(skip);
+            self.bus.reset_opentitan_test_status(skip);
             for device in &mut self.bus.opentitan_lifecycles {
                 if !skip.contains(&device.name) { device.reset(); }
             }

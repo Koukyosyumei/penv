@@ -189,6 +189,36 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+struct OpenTitanTestStatus {
+    name: String,
+    base: u32,
+    value: u16,
+}
+
+impl OpenTitanTestStatus {
+    const SIZE: u32 = 8;
+
+    fn offset(&self, address: u32, width: usize) -> Option<u32> {
+        let offset = address.checked_sub(self.base)?;
+        (width == 4 && offset.is_multiple_of(4) && offset < Self::SIZE).then_some(offset)
+    }
+
+    fn write(&mut self, offset: u32, value: u32) {
+        if offset != 0 { return; }
+        self.value = value as u16;
+        crate::monitor_log::record(1, &format!("{}: Opentitan Software test status set to 0x{:x}", self.name, self.value));
+        let state = match self.value {
+            0xb090 => "in boot ROM",
+            0x4354 => "in test",
+            0x1d1e => "in WFI",
+            0x900d => "PASSED Test",
+            0xbaad => "FAILED Test",
+            _ => return,
+        };
+        crate::monitor_log::record(1, &format!("{}: Opentitan {state}", self.name));
+    }
+}
+
 pub(crate) struct OpenTitanKeyManagerMapping {
     pub name: String,
     pub base: u32,
@@ -671,6 +701,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    opentitan_test_status: Vec<OpenTitanTestStatus>,
     pub(crate) opentitan_lifecycles: Vec<crate::opentitan_lifecycle::Device>,
     pub(crate) opentitan_otps: Vec<crate::opentitan_otp::Otp>,
     pub(crate) opentitan_reset_managers: Vec<crate::opentitan_reset::Manager>,
@@ -4137,6 +4168,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_test_status.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanTestStatus::SIZE))
             || self.opentitan_lifecycles.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_lifecycle::Device::SIZE))
             || self.opentitan_otps.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otp::Otp::SIZE))
             || self.opentitan_reset_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_reset::Manager::SIZE))
@@ -4632,6 +4664,18 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_test_status(&mut self, name: &str, base: u32) -> Result<(), String> {
+        self.check_peripheral_range(base, OpenTitanTestStatus::SIZE)?;
+        self.opentitan_test_status.push(OpenTitanTestStatus { name: name.into(), base, value: 0 });
+        Ok(())
+    }
+
+    pub(crate) fn reset_opentitan_test_status(&mut self, skip: &std::collections::HashSet<String>) {
+        for device in &mut self.opentitan_test_status {
+            if !skip.contains(&device.name) { device.value = 0; }
+        }
     }
 
     pub(crate) fn map_opentitan_lifecycle(&mut self, device: crate::opentitan_lifecycle::Device) -> Result<(), String> {
@@ -6500,6 +6544,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_test_status.iter().find(|device| device.name == bare) {
+            return (offset < OpenTitanTestStatus::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_lifecycles.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_lifecycle::Device::SIZE).then(|| device.base + offset);
         }
@@ -12268,6 +12315,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_test_status.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| if offset == 0 { u32::from(device.value) } else { 0 })) {
+            return Ok(value);
+        }
         if let Some((device, offset)) = self.opentitan_lifecycles.iter()
             .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
             let otp = self.opentitan_otps.iter().find(|otp| otp.name == device.otp);
@@ -14237,6 +14288,11 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((device, offset)) = self.opentitan_test_status.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            device.write(offset, value);
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_lifecycles.iter_mut()

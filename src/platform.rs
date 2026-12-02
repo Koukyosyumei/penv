@@ -895,6 +895,11 @@ fn load_platform(
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
+            "Miscellaneous.OpenTitan_VerilatorSwTestStatus" => {
+                keys(entry, &[])?;
+                machine.bus.map_opentitan_test_status(&entry.name, entry.address()?)
+                    .map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_LifeCycleController" => map_opentitan_lifecycle(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_OneTimeProgrammableMemoryController" => map_opentitan_otp(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_ResetManager" => map_opentitan_reset_manager(entry, &mut machine.bus)?,
