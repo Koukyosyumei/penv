@@ -4118,7 +4118,7 @@ impl Machine {
         }
         let Some(thumb) = self.primary.thumb.as_mut() else { return (0, 0) };
         if thumb.sleeping() && self.primary.busy_wait.is_none() {
-            let quiet = self.bus.advance_apollo4_sleep(remaining);
+            let quiet = self.bus.advance_apollo4_quiet(remaining, 1);
             if quiet != 0 {
                 return (quiet, 0);
             }
@@ -4129,6 +4129,20 @@ impl Machine {
             return (quiet, 0);
         }
         let pc = self.primary.pc;
+        if self.primary.busy_wait.is_none() && self.primary.monitor_hooks.is_empty()
+            && self.python_hooks.is_empty() && self.rtt_hooks.is_empty()
+            && self.bus.can_batch_apollo4_countdown()
+            && let Some(register) = thumb.countdown_register(pc, &self.bus)
+        {
+            // Leave the terminating iteration to the normal instruction path.
+            let value = &mut self.primary.registers[register];
+            let limit = remaining.min(u64::from(value.saturating_sub(1)) * 3);
+            let quiet = self.bus.advance_apollo4_quiet(limit, 3);
+            if quiet != 0 {
+                thumb.retire_countdown_iterations(value, quiet);
+                return (quiet, quiet);
+            }
+        }
         let period = if !thumb.sleeping() && self.primary.busy_wait.is_none()
             && self.primary.monitor_hooks.is_empty() && (self.python_hooks.is_empty() && self.rtt_hooks.is_empty())
             && self.bus.can_batch_thumb_polling()

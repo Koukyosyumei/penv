@@ -3353,7 +3353,7 @@ impl Bus {
 
     // Stop before the next modeled clock edge. The ordinary scheduler runs
     // that edge, including capture wiring, DMA and NVIC sampling, in order.
-    pub(crate) fn advance_apollo4_sleep(&mut self, limit: u64) -> u64 {
+    pub(crate) fn advance_apollo4_quiet(&mut self, limit: u64, stride: u64) -> u64 {
         if !self.apollo4_sleep_batching || self.apollo4_watchdog_reset
             || !self.scheduled_ns16550_input.is_empty() || !self.scheduled_scifa_input.is_empty()
             || self.nvic.as_ref().is_some_and(Nvic::has_wake_event)
@@ -3377,12 +3377,21 @@ impl Bus {
                 return 0;
             }
             let quiet = systick.quiet_steps(limit);
+            let quiet = quiet - quiet % stride;
             systick.advance_quiet(quiet);
             quiet
         } else {
-            limit
+            limit - limit % stride
         };
         quiet
+    }
+
+    pub(crate) fn can_batch_apollo4_countdown(&self) -> bool {
+        self.apollo4_sleep_batching && !self.trace_instructions() && self.cpu_hooks.is_empty()
+            && !self.thumb_opcodes.enabled && self.thumb_opcode_hooks.is_empty()
+            && self.thumb_python_opcodes.is_empty() && self.thumb_block_hooks.iter().all(Option::is_none)
+            && self.thumb_read_watchpoints.is_empty() && self.traced_memory.is_empty()
+            && self.ram_io_logs.is_empty() && self.bus_watchpoints.is_empty()
     }
 
     pub(crate) fn advance_stm32_quiet(&mut self, limit: u64, stride: u64) -> u64 {

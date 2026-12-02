@@ -1489,6 +1489,33 @@ impl Thumb {
         self.retired_instructions = self.retired_instructions.wrapping_add(count);
     }
 
+    pub(crate) fn countdown_register(&self, pc: u32, bus: &Bus) -> Option<usize> {
+        if !self.can_repeat_self_branch() {
+            return None;
+        }
+        let subtract = bus.read_quiet_loop_instruction(pc)?;
+        if subtract & 0xf8ff != 0x3801 {
+            return None;
+        }
+        let register = subtract >> 8 & 7;
+        if bus.read_quiet_loop_instruction(pc.wrapping_add(2))? != 0x2800 | (register << 8)
+            || bus.read_quiet_loop_instruction(pc.wrapping_add(4))? != 0xd1fc
+        {
+            return None;
+        }
+        Some(register as usize)
+    }
+
+    pub(crate) fn retire_countdown_iterations(&mut self, value: &mut u32, steps: u64) {
+        let iterations = (steps / 3) as u32;
+        *value -= iterations;
+        self.negative = *value >> 31 != 0;
+        self.zero = false;
+        self.carry = true;
+        self.overflow = false;
+        self.retire_repeated_branch(steps);
+    }
+
     pub(crate) fn stable_polling_period(&self, pc: u32, registers: &[u32; 32], bus: &Bus) -> Option<u64> {
         if !self.can_repeat_self_branch() {
             return None;
