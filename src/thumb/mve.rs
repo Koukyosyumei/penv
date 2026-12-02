@@ -13,6 +13,7 @@ pub(super) enum VectorTransfer {
     },
     Contiguous {
         width: usize,
+        lane_width: usize,
         offset: u32,
         add: bool,
     },
@@ -20,6 +21,7 @@ pub(super) enum VectorTransfer {
         width: usize,
         offsets: usize,
         scaled: bool,
+        immediate: Option<u32>,
     },
     Fpscr {
         offset: u32,
@@ -45,6 +47,28 @@ impl VectorTransfer {
                 add: high & 0x80 != 0,
             });
         }
+        if high & 0xff41 == 0xfd00 && low & 0x1e80 == 0x1e00 {
+            let width = if low & 0x100 != 0 { 8 } else { 4 };
+            let displacement = (low & 0x7f) * width as u32;
+            return Some(Self::GatherScatter {
+                width,
+                offsets: ((high >> 1) & 7) as usize,
+                scaled: false,
+                immediate: Some(offset_address(0, displacement, high & 0x80 != 0)),
+            });
+        }
+        if high & 0xfe40 == 0xec00 && low & 0x1e00 == 0x1e00 && high & 0x120 != 0 {
+            let size = (low >> 7) & 3;
+            if size < 3 {
+                let width = 1 << size;
+                return Some(Self::Contiguous {
+                    width,
+                    lane_width: width,
+                    offset: (low & 0x7f) * width as u32,
+                    add: high & 0x80 != 0,
+                });
+            }
+        }
         if high & 0xee00 != 0xec00 || low & 0x0f00 != 0x0f00 {
             return None;
         }
@@ -60,6 +84,7 @@ impl VectorTransfer {
                 width,
                 offsets: ((low >> 1) & 7) as usize,
                 scaled: low & 1 != 0,
+                immediate: None,
             });
         }
         if high & 0x100 != 0 || high & 0x20 != 0 {
@@ -72,6 +97,7 @@ impl VectorTransfer {
             };
             return Some(Self::Contiguous {
                 width,
+                lane_width: 4,
                 offset: (low & 0x7f) * width as u32,
                 add: high & 0x80 != 0,
             });
@@ -115,10 +141,10 @@ impl Thumb {
         let writeback = high & 0x20 != 0;
         let q = (low >> 13) as usize;
         let mut rn = (high & 15) as usize;
-        if matches!(transfer, VectorTransfer::Contiguous { width: 1 | 2, .. }) {
+        if matches!(transfer, VectorTransfer::Contiguous { width: 1 | 2, lane_width: 4, .. }) {
             rn &= 7;
         }
-        if rn == 15 {
+        if rn == 15 && !matches!(transfer, VectorTransfer::GatherScatter { immediate: Some(_), .. }) {
             return Err("MVE memory transfer cannot use PC as its base register".into());
         }
         self.fp_active = true;
@@ -150,24 +176,23 @@ impl Thumb {
                 }
                 updated_base = base.wrapping_add((16 * count) as u32);
             }
-            VectorTransfer::Contiguous { width, offset, add } => {
+            VectorTransfer::Contiguous { width, lane_width, offset, add } => {
                 updated_base = offset_address(base, offset, add);
-                let address = if high & 0x100 != 0 {
-                    updated_base
-                } else {
-                    base
-                };
-                for lane in 0..4 {
+                let address = if high & 0x100 != 0 { updated_base } else { base };
+                let lane_mask = u32::MAX >> (32 - lane_width * 8);
+                for lane in 0..16 / lane_width {
                     let address = address.wrapping_add((lane * width) as u32);
-                    let active = predicate & (1 << (lane * 4)) != 0;
+                    let byte = lane * lane_width;
+                    let index = q * 4 + byte / 4;
+                    let shift = byte % 4 * 8;
+                    let active = predicate & (1 << byte) != 0;
                     if load {
-                        fp[q * 4 + lane] = if active {
+                        let value = if active {
                             read_element(self, bus, address, width, high & 0x1000 == 0)?
-                        } else {
-                            0
-                        };
+                        } else { 0 };
+                        fp[index] = (fp[index] & !(lane_mask << shift)) | ((value & lane_mask) << shift);
                     } else if active {
-                        self.data_write(bus, address, width, fp[q * 4 + lane], output)?;
+                        self.data_write(bus, address, width, fp[index] >> shift, output)?;
                     }
                 }
                 self.advance_vector_predicate();
@@ -176,7 +201,9 @@ impl Thumb {
                 width,
                 offsets,
                 scaled,
+                immediate,
             } => {
+                let base = immediate.unwrap_or(base);
                 let words = if width == 8 { 2 } else { 1 };
                 for lane in (0..4).step_by(words) {
                     let offset = fp[offsets * 4 + lane];
@@ -199,6 +226,9 @@ impl Thumb {
                             self.data_write(bus, address, width.min(4), fp[index], output)?;
                         }
                     }
+                    if writeback && immediate.is_some() {
+                        fp[offsets * 4 + lane] = base.wrapping_add(offset);
+                    }
                 }
                 self.advance_vector_predicate();
             }
@@ -212,7 +242,7 @@ impl Thumb {
             }
         }
         self.fp = fp;
-        if writeback {
+        if writeback && !matches!(transfer, VectorTransfer::GatherScatter { immediate: Some(_), .. }) {
             r[rn] = updated_base;
         }
         Ok(())
@@ -244,6 +274,8 @@ enum BinaryOperation {
     ReverseWithinDoubleword,
     WidenMultiply { top: bool },
     AddInteger,
+    ReduceInteger { accumulator: usize, minimum: bool },
+    LongMultiplyAccumulate { low: usize, high: usize, accumulate: bool, exchange: bool },
     ReduceFloat { accumulator: usize, minimum: bool, absolute: bool },
     ShiftRight { amount: u32 },
     IntegerToFloat,
@@ -370,6 +402,39 @@ impl VectorArithmetic {
                 scalar: false,
                 unsigned: true,
                 bits: 32,
+            });
+        }
+        let reduction_size = (high >> 2) & 3;
+        if reduction_size < 3 && instruction & 0xeff3_0f71 == 0xeee2_0f00
+            && !matches!(low >> 12, 13 | 15)
+        {
+            return Some(Self {
+                operation: ReduceInteger { accumulator: (low >> 12) as usize, minimum: low & 0x80 != 0 },
+                destination: 0,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
+                bits: 8 << reduction_size,
+            });
+        }
+        let acc_high = ((high >> 4) & 7) * 2 + 1;
+        if acc_high < 13 && instruction & 0xef80_0fd1 == 0xee80_0e00
+            && (high & 0x1000 == 0 || low & 0x1000 == 0)
+        {
+            return Some(Self {
+                operation: LongMultiplyAccumulate {
+                    low: ((low >> 13) * 2) as usize,
+                    high: acc_high as usize,
+                    accumulate: low & 0x20 != 0,
+                    exchange: low & 0x1000 != 0,
+                },
+                destination: 0,
+                left: ((high >> 1) & 7) as usize,
+                right: ((low >> 1) & 7) as usize,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
+                bits: if high & 1 == 0 { 16 } else { 32 },
             });
         }
         let reverse_size = (high >> 2) & 3;
@@ -674,6 +739,36 @@ impl Thumb {
         } else {
             (-limit / 2, limit / 2 - 1)
         };
+        if let ReduceInteger { accumulator, minimum } = inst.operation {
+            let mut current = lane(u128::from(registers[accumulator]));
+            for shift in (0..128).step_by(inst.bits as usize) {
+                if predicate & (1 << (shift / 8)) != 0 {
+                    let value = lane(left >> shift);
+                    current = if minimum { current.min(value) } else { current.max(value) };
+                }
+            }
+            registers[accumulator] = current as u32;
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
+        if let LongMultiplyAccumulate { low, high, accumulate, exchange } = inst.operation {
+            let mut result = if accumulate {
+                u64::from(registers[low]) | u64::from(registers[high]) << 32
+            } else { 0 };
+            for shift in (0..128).step_by(inst.bits as usize) {
+                if predicate & (1 << (shift / 8)) != 0 {
+                    let left_shift = if exchange { shift ^ inst.bits } else { shift };
+                    let product = i128::from(lane(left >> left_shift)) * i128::from(lane(right >> shift));
+                    result = result.wrapping_add(product as u64);
+                }
+            }
+            registers[low] = result as u32;
+            registers[high] = (result >> 32) as u32;
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
         if let ReduceFloat { accumulator, minimum, absolute } = inst.operation {
             let mut current = registers[accumulator];
             for shift in (0..128).step_by(32) {
@@ -914,7 +1009,7 @@ impl Thumb {
                         i64::from(rounded as i32)
                     }
                 }
-                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } | ReduceFloat { .. } => {
+                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } | ReduceFloat { .. } | ReduceInteger { .. } | LongMultiplyAccumulate { .. } => {
                     unreachable!()
                 }
                 SaturatingAbsolute | SaturatingNegate => {
