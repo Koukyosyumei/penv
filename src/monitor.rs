@@ -95,6 +95,7 @@ pub struct Session {
     uart_testers: Vec<(Option<String>, usize)>,
     rv64_switches: HashMap<String, crate::rv64_ethernet::LocalSwitch>,
     rv64_switch_links: HashMap<String, String>,
+    saved_snapshots: Vec<(u128, PathBuf)>,
     led_timeout: u64,
 }
 
@@ -145,8 +146,9 @@ const MAX_MONITOR_PAYLOAD: usize = 8 * 1024 * 1024;
 
 fn write_snapshot(
     path: &Path,
+    preserve_previous: bool,
     write: impl FnOnce(&mut fs::File) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     if let Some(error) = inspect_snapshot_destination(path) {
         return Err(error);
     }
@@ -160,7 +162,38 @@ fn write_snapshot(
     let result = write(&mut file)
         .and_then(|()| file.sync_all().map_err(|error| error.to_string()));
     drop(file);
-    let result = result.and_then(|()| fs::rename(&temporary, path).map_err(|error| error.to_string()));
+    let result = result.and_then(|()| {
+        let backup = if preserve_previous && path.is_file() {
+            let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let filename = path.file_name().and_then(|name| name.to_str()).ok_or("invalid snapshot filename")?;
+            let prefix = format!("{filename}.");
+            let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+            let last = entries.filter_map(Result::ok).filter_map(|entry| {
+                entry.file_name().to_str()?.strip_prefix(&prefix)?.parse::<u64>().ok()
+            }).max().unwrap_or(0);
+            let first = last.checked_add(1).ok_or("snapshot backup sequence exhausted")?;
+            let backup = (first..=u64::MAX).find_map(|index| {
+                let mut filename = path.as_os_str().to_os_string();
+                filename.push(format!(".{index}"));
+                let backup = PathBuf::from(filename);
+                match fs::hard_link(path, &backup) {
+                    Ok(()) => Some(Ok(backup)),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error.to_string())),
+                }
+            }).ok_or("snapshot backup sequence exhausted")??;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(error) = fs::rename(&temporary, path) {
+            if let Some(backup) = &backup {
+                let _ = fs::remove_file(backup);
+            }
+            return Err(error.to_string());
+        }
+        Ok(backup)
+    });
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -648,7 +681,7 @@ impl Session {
         self.execute_python(machine, &call).map(Some)
     }
 
-    fn save(&self, machine: &mut Machine, path: &Path) -> Result<(), String> {
+    fn save(&mut self, machine: &mut Machine, path: &Path) -> Result<(), String> {
         let mut data = Vec::new();
         let mut entries: Vec<_> = self.variables.iter()
             .filter(|(key, _)| !matches!(key.as_str(), "global.CWD" | "global.ORIGIN"))
@@ -714,7 +747,8 @@ impl Session {
             encode(&mut data, key)?;
             encode(&mut data, value)?;
         }
-        write_snapshot(path, |file| {
+        let previous = self.saved_snapshots.iter().position(|(_, saved)| saved == path);
+        let backup = write_snapshot(path, previous.is_some(), |file| {
             let version = if number_mode != 0 {
                 SESSION_SNAPSHOT
             } else if has_user_state {
@@ -755,7 +789,17 @@ impl Session {
                 write_text(file, device).map_err(|e| e.to_string())?;
                 port.save_queue(file).map_err(|e| e.to_string())
             }
-        })
+        })?;
+        if let Some(index) = previous {
+            if let Some(backup) = backup {
+                crate::monitor_log::record(1, &format!("Old file {} moved to {}", path.display(), backup.display()));
+                self.saved_snapshots[index].1 = backup;
+            } else {
+                self.saved_snapshots.remove(index);
+            }
+        }
+        self.saved_snapshots.push((machine.monitor_elapsed_ns(), path.to_owned()));
+        Ok(())
     }
 
     fn save_named_machines(&self, active: &Machine, file: &mut fs::File) -> Result<(), String> {
@@ -1219,6 +1263,7 @@ enum Action {
     GdbReverseExecution(bool),
     AutoSnapshot(Option<u64>),
     AutoSnapshotCount(NumberMode),
+    FindSnapshot(u128, bool),
     RiscvRegisterInventory(String, bool),
     StopGdbServer,
     ReadCpuPc(String),
@@ -2524,8 +2569,22 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::AutoSnapshotCount(mode) => mode.print(machine.auto_snapshot_count() as u64, 4, &mut output.reply())
+            Action::AutoSnapshotCount(mode) => mode.print(
+                (machine.auto_snapshot_count() + session.saved_snapshots.len()) as u64, 4, &mut output.reply())
                 .map(|()| None),
+            Action::FindSnapshot(timestamp, for_gdb) => (|| {
+                session.saved_snapshots.retain(|(_, path)| path.is_file());
+                let candidates = session.saved_snapshots.iter().filter(|(time, _)| {
+                    if *for_gdb { time < timestamp } else { time <= timestamp }
+                });
+                let path = if *for_gdb {
+                    candidates.rev().max_by_key(|(time, _)| *time)
+                } else {
+                    candidates.max_by_key(|(time, _)| *time)
+                }.ok_or("KeywordException: There are no snapshots taken before this timestamp")?;
+                writeln!(output.reply(), "{}", path.1.display()).map_err(|error| error.to_string())?;
+                Ok(None)
+            })(),
             Action::RiscvRegisterInventory(cpu, instructions) => {
                 let (registers, pc, retired) = machine.monitor_riscv_registers(cpu)?;
                 if *instructions {
@@ -6972,6 +7031,8 @@ fn execute(
             Some(Action::AutoSnapshot(enabled.then_some(period)))
         }
         ["emulation", "SnapshotTracker", "Count"] => Some(Action::AutoSnapshotCount(boot.session.number_mode)),
+        ["emulation", "SnapshotTracker", method @ ("GetLastSnapshotBeforeOrAtTimeStamp" | "GetSnapshotForGdbBeforeTimeStamp"), timestamp] =>
+            Some(Action::FindSnapshot(u128::from(duration_steps(resolve(timestamp)?)?) * 10, *method == "GetSnapshotForGdbBeforeTimeStamp")),
         ["reverseExecMode", enabled] => Some(Action::GdbReverseExecution(parse_tester_bool(resolve(enabled)?)?)),
         [cpu, operation @ ("GetCurrentInstructionsCount" | "GetRegistersValues")] =>
             Some(Action::RiscvRegisterInventory(resolve(cpu)?.trim_start_matches("sysbus.").into(), *operation == "GetCurrentInstructionsCount")),
@@ -10052,7 +10113,7 @@ emulation GetTimeSourceInfo
         source.bus.map_trivial_uart(0x2340, "uart1").unwrap();
         source.bus.monitor_user_state = "saved state".into();
         source.run(9, &mut io::sink()).unwrap();
-        let session = Session {
+        let mut session = Session {
             machine: Some("clock board".into()),
             machine_cleared: true,
             number_mode: NumberMode::Both,

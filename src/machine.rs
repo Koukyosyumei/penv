@@ -2946,7 +2946,7 @@ impl Machine {
     }
 
     fn write_rv64_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        use crate::snapshot::{RV64_MAGIC, write_text, write_words};
+        use crate::snapshot::{DeviceState, RV64_MAGIC, write_text, write_words};
         let platform = self.rv64_snapshot_platform()?;
         let mut write = || -> std::io::Result<()> {
             output.write_all(RV64_MAGIC)?;
@@ -2988,6 +2988,7 @@ impl Machine {
             for reset in &self.bus.rv64_devices.reset_generators {
                 reset.save_snapshot(output)?;
             }
+            self.bus.rv64_devices.gems.save_state(output)?;
             self.bus.save_uart_testers(output)?;
             self.bus.save_rv64_memory_snapshot(output)
         };
@@ -2995,7 +2996,7 @@ impl Machine {
     }
 
     fn read_rv64_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
-        use crate::snapshot::{invalid, read_bool, read_text, read_words, rv64_version};
+        use crate::snapshot::{DeviceState, invalid, read_bool, read_text, read_words, rv64_version};
         let platform = self.rv64_snapshot_platform()?.to_owned();
         let mut read = || -> std::io::Result<()> {
             let mut header = [0; 9];
@@ -3076,6 +3077,12 @@ impl Machine {
             for reset in &mut reset_generators {
                 reset.load_snapshot(input)?;
             }
+            let gems = if version >= 11 { Vec::<crate::rv64_gem::Gem>::load_state(input)? } else { Vec::new() };
+            if gems.len() != self.bus.rv64_devices.gems.len()
+                || !self.bus.rv64_devices.gems.iter().zip(&gems).all(|(device, saved)| device.snapshot_layout_matches(saved))
+            {
+                return Err(invalid("Cadence GEM snapshot layout differs from the platform"));
+            }
             let testers = (version >= 8).then(|| self.bus.read_uart_testers_snapshot(input, 4096))
                 .transpose()?;
             self.bus.load_rv64_memory_snapshot(input, version)?;
@@ -3083,6 +3090,7 @@ impl Machine {
                 self.bus.restore_uart_testers_snapshot(testers);
             }
             self.bus.rv64_devices.ethernet = ethernet;
+            self.bus.rv64_devices.gems = gems;
             self.bus.rv64_devices.reset_generators = reset_generators;
             self.bus.rv64_devices.starlight_reset_pin = reset_pin;
             self.bus.clint = clint;

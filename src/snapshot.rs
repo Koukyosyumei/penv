@@ -6,7 +6,7 @@ pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1c";
 pub(crate) const VEER_MAGIC: &[u8; 9] = b"PENVVEER\x02";
 pub(crate) const IBEX_MAGIC: &[u8; 9] = b"PENVIBEX\x01";
 pub(crate) const RV32_MMU_MAGIC: &[u8; 9] = b"PENVR32M\x01";
-pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
+pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0b";
 
 pub(crate) fn veer_version(header: &[u8]) -> Option<u8> {
     let &[version @ 1..=2, ..] = header.strip_prefix(b"PENVVEER")? else { return None };
@@ -14,7 +14,7 @@ pub(crate) fn veer_version(header: &[u8]) -> Option<u8> {
 }
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
-    let &[version @ 1..=10, ..] = header.strip_prefix(b"PENVRV64")? else { return None };
+    let &[version @ 1..=11, ..] = header.strip_prefix(b"PENVRV64")? else { return None };
     Some(version)
 }
 

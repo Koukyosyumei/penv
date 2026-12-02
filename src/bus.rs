@@ -11274,6 +11274,7 @@ impl Bus {
 
     pub(crate) fn supports_rv32_reverse_execution(&self) -> bool {
         self.clint.is_some() && self.rv64_devices.supports_snapshot()
+            && self.rv64_devices.gems.is_empty()
             && self.virtio_block.is_empty()
             && self.rv64_devices.ethernet.is_empty() && !self.rv64_devices.uarts.is_empty()
             && self.nvic.is_none() && self.clic.is_none() && self.miv_uart.is_none() && self.litex_uart.is_none() && self.uart.is_none()

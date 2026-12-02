@@ -55,6 +55,16 @@ pub struct Gem {
 impl Gem {
     pub const SIZE: u64 = 0x1000;
 
+    pub(crate) fn supports_snapshot(&self) -> bool {
+        self.switch_port.is_none()
+    }
+
+    pub(crate) fn snapshot_layout_matches(&self, restored: &Self) -> bool {
+        self.name == restored.name && self.windows == restored.windows
+            && self.module_id == restored.module_id && self.gic_routes == restored.gic_routes
+            && self.phys.iter().zip(&restored.phys).all(|(old, new)| old.is_some() == new.is_some())
+    }
+
     pub fn new(name: String, windows: Vec<u32>, module_id: u32, index: u8) -> Self {
         Self {
             name,

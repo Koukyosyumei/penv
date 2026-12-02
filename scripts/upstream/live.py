@@ -420,6 +420,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 or re.fullmatch(r"[\w.]+\s+(?:IsHalted|CpuWaitSignal IsSet)", command)
                 or re.fullmatch(r"(?:peripherals|logLevel|printenv|lastLog(?:\s+\S+)?|emulation\s+IsStarted)", command)
                 or re.fullmatch(r"(?:emulation\s+(?:GetTimeSourceInfo|SingleStepBlocking)|machine\s+(?:GetTimeSourceInfo|UserState))", command)
+                or re.match(r"emulation\s+SnapshotTracker\s+", command)
                 or re.match(r"(?:sysbus\s+Read(?:Byte|Bytes|Word|DoubleWord|QuadWord)|[\w.]+\s+Get(?:SystemRegisterValue|Register))\s", command)
                 or re.fullmatch(r"[\w.]+\s+Read(?:DoubleWord|QuadWord|ByteUsingDoubleWord|WordUsingDoubleWord)\s+\S+", command)
                 or re.fullmatch(r"[\w.]+\s+(?:GetRiscvOpcodesEmbeddedResourceNames|GetAllOpcodesCounters|FaultStatus|DisableExecutionTracing)", command)
