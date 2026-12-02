@@ -1,5 +1,6 @@
 mod apollo4_adc;
 mod apollo4_gpio;
+mod apollo4_iom;
 pub mod access_condition;
 pub mod clock_source;
 pub mod comparing_timer;

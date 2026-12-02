@@ -618,6 +618,7 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    apollo4_ioms: Vec<crate::apollo4_iom::Controller>,
     apollo4_gpios: Vec<crate::apollo4_gpio::Gpio>,
     apollo4_adcs: Vec<crate::apollo4_adc::Adc>,
     apollo4_bootrom_loggers: Vec<(u32, u32, String)>,
@@ -4517,6 +4518,7 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_ioms.iter().any(|iom| overlaps_range(start, end, iom.base, crate::apollo4_iom::Controller::SIZE))
             || self.apollo4_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::apollo4_gpio::Gpio::SIZE))
             || self.apollo4_adcs.iter().any(|adc| overlaps_range(start, end, adc.base, crate::apollo4_adc::Adc::SIZE))
             || self.apollo4_bootrom_loggers.iter().any(|(base, _, _)| overlaps_range(start, end, *base, 4))
@@ -6873,6 +6875,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(iom) = self.apollo4_ioms.iter().find(|iom| iom.name == bare) {
+            return (offset < crate::apollo4_iom::Controller::SIZE).then(|| iom.base + offset);
+        }
         if let Some(gpio) = self.apollo4_gpios.iter().find(|gpio| gpio.name == bare) {
             return (offset < crate::apollo4_gpio::Gpio::SIZE).then(|| gpio.base + offset);
         }
@@ -7402,6 +7407,7 @@ impl Bus {
         }
         if self.andes_watchdogs.iter().any(|watchdog| watchdog.name == name)
             || self.andes_pit.iter().any(|pit| pit.name == name)
+            || self.apollo4_ioms.iter().any(|iom| iom.has_log_target(name))
             || self.plic_index(name).is_some()
             || self.opentitan_otbns.iter().any(|device| device.name == name)
             || self.egis_syscon.as_ref().is_some_and(|syscon| syscon.name == name)
@@ -7591,6 +7597,9 @@ impl Bus {
     fn reset_cortex_m_device_state(&mut self, reload: bool) {
         if let Some(handler) = self.semihosting.as_mut() {
             handler.reset();
+        }
+        for iom in &mut self.apollo4_ioms {
+            iom.reset();
         }
         for index in 0..self.apollo4_gpios.len() {
             self.apollo4_gpios[index].reset();
@@ -10448,6 +10457,27 @@ impl Bus {
         )
     }
 
+    pub(crate) fn map_apollo4_iom(&mut self, iom: crate::apollo4_iom::Controller) -> Result<(), String> {
+        self.check_peripheral_range(iom.base, crate::apollo4_iom::Controller::SIZE)?;
+        self.apollo4_ioms.push(iom);
+        Ok(())
+    }
+
+    pub(crate) fn attach_apollo4_spi(&mut self, parent: &str, name: &str, chip: u8) -> Result<(), String> {
+        self.apollo4_ioms.iter_mut().find(|iom| iom.name == parent)
+            .ok_or_else(|| format!("unknown Apollo4 I/O master {parent:?}"))?
+            .attach(usize::from(chip), name)
+    }
+
+    pub(crate) fn enqueue_apollo4_spi(&mut self, target: &str, value: u8) -> Result<(), String> {
+        let target = target.strip_prefix("sysbus.").unwrap_or(target);
+        if self.apollo4_ioms.iter_mut().any(|iom| iom.enqueue(target, value)) {
+            Ok(())
+        } else {
+            Err(format!("unknown Apollo4 SPI slave {target:?}"))
+        }
+    }
+
     pub(crate) fn map_apollo4_gpio(&mut self, gpio: crate::apollo4_gpio::Gpio) -> Result<(), String> {
         self.check_peripheral_range(gpio.base, crate::apollo4_gpio::Gpio::SIZE)?;
         self.apollo4_gpios.push(gpio);
@@ -12237,6 +12267,16 @@ impl Bus {
             return Ok(*value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((iom, offset)) = self.apollo4_ioms.iter_mut()
+                .find_map(|iom| iom.offset(address).map(|offset| (iom, offset)))
+        {
+            let value = iom.read(offset);
+            if let Some(nvic) = &mut self.nvic {
+                nvic.set_external_level(u16::from(iom.line), iom.pending());
+            }
+            return Ok(value);
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((gpio, offset)) = self.apollo4_gpios.iter()
                 .find_map(|gpio| gpio.offset(address).map(|offset| (gpio, offset)))
         {
@@ -13761,6 +13801,16 @@ impl Bus {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((iom, offset)) = self.apollo4_ioms.iter_mut()
+                .find_map(|iom| iom.offset(address).map(|offset| (iom, offset)))
+        {
+            iom.write(offset, value);
+            if let Some(nvic) = &mut self.nvic {
+                nvic.set_external_level(u16::from(iom.line), iom.pending());
+            }
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

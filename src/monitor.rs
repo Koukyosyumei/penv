@@ -1246,6 +1246,8 @@ enum Action {
     TimerQuadWord(String, u32, Option<u64>),
     WatchdogIrq(String),
     Apollo4AdcScan(String),
+    Apollo4SpiSlave(String, String, u8),
+    Apollo4SpiEnqueue(String, u8),
     Stm32AdcSample(String, u32, u32, i32),
     EgisSysconProperty(String, String),
     SynchroniseQuantum,
@@ -1566,7 +1568,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SemihostingSetting(..) | Action::SetEmulationPaused(_)
                     | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..) | Action::Aarch64RandomSupport(..)
-                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
+                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::Apollo4SpiSlave(..) | Action::Apollo4SpiEnqueue(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
@@ -2828,6 +2830,8 @@ fn run_commands<'a>(
                     .ok_or_else(|| format!("unknown AOSMU property {target} {property}"))?;
                 writeln!(output.reply(), "{value}").map(|()| None).map_err(|error| error.to_string())
             }
+            Action::Apollo4SpiSlave(parent, name, chip) => machine.bus.attach_apollo4_spi(parent, name, *chip).map(|()| None),
+            Action::Apollo4SpiEnqueue(target, value) => machine.bus.enqueue_apollo4_spi(target, *value).map(|()| None),
             Action::Apollo4AdcScan(name) => machine.bus.scan_apollo4_adc(name).map(|()| None),
             Action::Stm32AdcSample(target, value, channel, repeat) => {
                 machine.bus.feed_stm32_adc_sample(target, *value, *channel, *repeat).map(|()| None)
@@ -6201,6 +6205,12 @@ fn symbol_context(token: &str) -> Result<String, String> {
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [slave] = entries.as_slice() && slave.model == "Mocks.DummySPISlave" && slave.body.is_empty() {
+        let (parent, chip) = slave.registration.as_deref().and_then(|registration| registration.split_once(' '))
+            .ok_or("SPI slave requires a parent and chip select")?;
+        let chip = u8::try_from(crate::parse_address(chip.trim())?).map_err(|_| "SPI chip select is out of range")?;
+        return Ok(Action::Apollo4SpiSlave(parent.into(), slave.name.clone(), chip));
+    }
     if let [cpu] = entries.as_slice()
         && cpu.model == "CPU.ARMv7R" && cpu.registration.as_deref() == Some("sysbus")
         && cpu.body.iter().all(|(_, property)| property.split_once(':')
@@ -8600,6 +8610,10 @@ fn execute(
                 high,
             ))
         }
+        [target, "EnqueueValue", value] => Some(Action::Apollo4SpiEnqueue(
+            resolve(target)?.to_owned(),
+            u8::try_from(crate::parse_address(resolve(value)?)?).map_err(|_| "SPI data exceeds 8 bits")?,
+        )),
         [target, "ScanAllSlots"] => Some(Action::Apollo4AdcScan(
             resolve(target)?.trim_start_matches("sysbus.").into(),
         )),
@@ -8650,7 +8664,7 @@ fn execute(
                         | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
-                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
+                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::Apollo4SpiSlave(..) | Action::Apollo4SpiEnqueue(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
                         | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::CreateNamedLedTester(..) | Action::AssertNamedLedState(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)

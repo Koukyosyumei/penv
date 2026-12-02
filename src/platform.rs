@@ -1648,6 +1648,25 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "SPI.AmbiqApollo4_IOMaster" if cortex_m => {
+                let irq = apollo4_single_irq(entry, &entries)?;
+                let controller = crate::apollo4_iom::Controller::new(entry.address()?, entry.name.clone(), irq);
+                machine.bus.map_apollo4_iom(controller).map_err(|error| entry.error(&error))?;
+                for slave in entries.iter().filter(|slave| slave.model == "Mocks.DummySPISlave") {
+                    if let Some((parent, chip)) = slave.registration.as_deref().and_then(|registration| registration.split_once(' '))
+                        && parent == entry.name
+                    {
+                        keys(slave, &[])?;
+                        let chip = irq_index(chip, 4).map_err(|error| slave.error(&error))?;
+                        machine.bus.attach_apollo4_spi(parent, &slave.name, chip)
+                            .map_err(|error| slave.error(&error))?;
+                    }
+                }
+            }
+            "Mocks.DummySPISlave" if cortex_m && entry.registration.as_deref()
+                .and_then(|registration| registration.split_once(' '))
+                .is_some_and(|(name, _)| entries.iter().any(|parent| parent.name == name
+                    && parent.model == "SPI.AmbiqApollo4_IOMaster")) => {}
             "GPIOPort.AmbiqApollo4_GPIO" if cortex_m => {
                 let mut routes = [None; 8];
                 let base = entry.address()?;
@@ -1680,19 +1699,7 @@ fn load_platform(
                 machine.bus.map_apollo4_gpio(gpio).map_err(|error| entry.error(&error))?;
             }
             "Analog.AmbiqApollo4_ADC" if cortex_m => {
-                let [(_, wire)] = entry.body.as_slice() else {
-                    return Err(entry.error("Apollo4 ADC requires an NVIC interrupt route"));
-                };
-                let (source, destination) = wire.split_once("->").ok_or_else(|| entry.error("expected ADC IRQ route"))?;
-                let (target, pin) = destination.trim().split_once('@')
-                    .ok_or_else(|| entry.error("expected an NVIC interrupt pin"))?;
-                if !matches!(source.trim(), "" | "IRQ") || !entries.iter().any(|controller| {
-                    controller.name == target.trim() && controller.model == "IRQControllers.NVIC"
-                }) {
-                    return Err(entry.error("invalid Apollo4 ADC NVIC interrupt route"));
-                }
-                let irq = irq_index(pin.trim(), u32::from(u8::MAX) + 1)
-                    .map_err(|error| entry.error(&error))?;
+                let irq = apollo4_single_irq(entry, &entries)?;
                 machine.bus.map_apollo4_adc(crate::apollo4_adc::Adc::new(entry.address()?, entry.name.clone(), irq))
                     .map_err(|error| entry.error(&error))?;
             }
@@ -4285,6 +4292,21 @@ pub(crate) fn has_empty_time_provider(entry: &Entry) -> bool {
             name.trim() == "timeProvider" && value.trim() == "empty"
         })
     })
+}
+
+fn apollo4_single_irq(entry: &Entry, entries: &[Entry]) -> Result<u8, String> {
+    let [(_, wire)] = entry.body.as_slice() else {
+        return Err(entry.error("Apollo4 peripheral requires an NVIC interrupt route"));
+    };
+    let (source, destination) = wire.split_once("->").ok_or_else(|| entry.error("expected IRQ route"))?;
+    let (target, pin) = destination.trim().split_once('@')
+        .ok_or_else(|| entry.error("expected an NVIC interrupt pin"))?;
+    if !matches!(source.trim(), "" | "IRQ") || !entries.iter().any(|controller| {
+        controller.name == target.trim() && controller.model == "IRQControllers.NVIC"
+    }) {
+        return Err(entry.error("invalid Apollo4 NVIC interrupt route"));
+    }
+    irq_index(pin.trim(), 256).map_err(|error| entry.error(&error))
 }
 
 fn cortex_m_nvic_address(entry: &Entry, registration: &str, owner: &str) -> Result<u32, String> {
