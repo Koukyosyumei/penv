@@ -2445,6 +2445,14 @@ impl Cpu {
                 return Ok(Step::Stop(Stop::Paused));
             }
         }
+        let trace_registers = bus.execution_traces.get_mut(&slot).is_some_and(|trace| {
+            if trace.tracks_registers() {
+                trace.begin_register_step(self.trace_register_values(address, registers));
+                true
+            } else {
+                false
+            }
+        });
         let result = self.step_guest(pc, registers, bus, slot, output);
         if let Some((fault_address, access, fault)) = bus.arm_vmsa_fault.take() {
             let fetch = access == pmsa::Access::Fetch;
@@ -2458,6 +2466,11 @@ impl Cpu {
             return Ok(Step::Trap);
         }
         let retired = matches!(result, Ok(Step::Retired | Step::RetiredAndPaused));
+        if retired && trace_registers && let Some(trace) = bus.execution_traces.get_mut(&slot) {
+            let pc_changed = self.sleep != Sleep::Awake || thumb != (self.cpsr & T != 0)
+                || thumb && self.thumb.arm_branch_taken;
+            trace.finish_register_step(self.trace_register_values(*pc, registers), address, pc_changed)?;
+        }
         self.executed_instructions = self.executed_instructions.wrapping_add(u64::from(retired));
         if let Some(pmu) = &mut self.pmu {
             if retired {
@@ -2488,6 +2501,14 @@ impl Cpu {
             }
         }
         result
+    }
+
+    fn trace_register_values(&self, pc: u32, registers: &[u32; 32]) -> crate::thumb::trace::ArmRegisters {
+        let mut values = [0; 17];
+        values[..15].copy_from_slice(&registers[..15]);
+        values[15] = pc;
+        values[16] = self.cpsr();
+        values
     }
 
     fn semihosting_call(

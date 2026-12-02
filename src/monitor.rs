@@ -1216,6 +1216,7 @@ enum Action {
     RiscvNmi(String, u32, bool, Option<u32>),
     CreateExecutionTrace(String, String, PathBuf, String, bool, bool),
     TrackExecutionTrace(String, crate::thumb::trace::Tracking),
+    TrackArmRegisters(String, crate::thumb::trace::RegisterTracking),
     FinishExecutionTrace(String),
     SetDisassemblyLog(String, Option<PathBuf>),
     InstallOpcodeCounter(String, String, String),
@@ -1553,7 +1554,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
-                    | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
+                    | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::TrackArmRegisters(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SemihostingWorkingDirectory(..) | Action::SetEmulationPaused(_)
@@ -2889,6 +2890,16 @@ fn run_commands<'a>(
             }
             Action::TrackExecutionTrace(name, tracking) => {
                 machine.track_execution_trace(name, *tracking)?;
+                Ok(None)
+            }
+            Action::TrackArmRegisters(name, tracking) => {
+                let slot = machine.bus.execution_traces.iter()
+                    .find_map(|(&slot, trace)| (trace.name == *name).then_some(slot))
+                    .ok_or_else(|| format!("unknown execution tracer {name:?}"))?;
+                if machine.hart_mut(slot).arm32.is_none() {
+                    return Err("register tracing requires an AArch32 CPU".into());
+                }
+                machine.bus.execution_traces.get_mut(&slot).unwrap().track_registers(tracking.clone());
                 Ok(None)
             }
             Action::SetDisassemblyLog(cpu, path) => {
@@ -8068,6 +8079,31 @@ fn execute(
             Some(Action::CreateExecutionTrace(resolve(target)?.trim_start_matches("sysbus.").into(),
                 unquote(resolve(name)?).into(), path, unquote(resolve(format)?).into(), binary, compress))
         }
+        [target, "TrackRegisters", arguments @ ..] => {
+            use crate::thumb::trace::{RegisterTracking, arm_register_index};
+            let (registers, options) = if arguments.first().is_some_and(|word| word.starts_with('[')) {
+                let end = arguments.iter().position(|word| word.ends_with(']'))
+                    .ok_or("unterminated register list")?;
+                let array = arguments[..=end].join(" ");
+                let registers = array[1..array.len() - 1].split(',').map(|name| {
+                    let name = unquote(name.trim());
+                    arm_register_index(name).ok_or_else(|| format!("unknown AArch32 trace register {name:?}"))
+                }).collect::<Result<Vec<_>, _>>()?;
+                if registers.len() > usize::from(u8::MAX) {
+                    return Err("too many registers in trace selection".into());
+                }
+                (registers, &arguments[end + 1..])
+            } else {
+                ((0..17).collect(), arguments)
+            };
+            if options.len() > 3 {
+                return Err("TrackRegisters takes an opcode mask, a value, and a pre-execution flag".into());
+            }
+            let mask = options.first().map(|value| crate::parse_address64(resolve(value)?)).transpose()?.unwrap_or(0);
+            let value = options.get(1).map(|value| crate::parse_address64(resolve(value)?)).transpose()?.unwrap_or(0);
+            let before = options.get(2).map(|value| parse_tester_bool(resolve(value)?)).transpose()?.unwrap_or(true);
+            Some(Action::TrackArmRegisters(resolve(target)?.to_owned(), RegisterTracking { registers, mask, value, before }))
+        }
         [target, mode @ ("TrackMemoryAccesses" | "TrackVectorConfiguration" | "TrackRiscvAtomics")] => {
             use crate::thumb::trace::Tracking;
             let tracking = match *mode {
@@ -8568,7 +8604,7 @@ fn execute(
                         | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
                         | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..) | Action::ReadCpuMips(..)
                         | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
-                        | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
+                        | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::TrackArmRegisters(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                         | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)

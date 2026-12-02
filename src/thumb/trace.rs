@@ -6,6 +6,34 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[derive(Clone)]
+pub(crate) struct RegisterTracking {
+    pub registers: Vec<usize>,
+    pub mask: u64,
+    pub value: u64,
+    pub before: bool,
+}
+
+pub(crate) type ArmRegisters = [u32; 17];
+
+pub(crate) fn arm_register_index(name: &str) -> Option<usize> {
+    match name.to_ascii_lowercase().as_str() {
+        "sp" => Some(13),
+        "lr" => Some(14),
+        "pc" => Some(15),
+        "cpsr" => Some(16),
+        name => name.strip_prefix('r').unwrap_or(name).parse::<usize>().ok().filter(|&index| index < 16),
+    }
+}
+
+fn arm_register_name(index: usize) -> &'static str {
+    const NAMES: [&str; 17] = [
+        "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12",
+        "SP / R13", "LR / R14", "PC / R15", "CPSR",
+    ];
+    NAMES[index]
+}
+
 pub struct TraceConfig {
     pub path: PathBuf,
     pub binary: bool,
@@ -54,6 +82,9 @@ pub struct Trace {
     memory: bool,
     vector: bool,
     atomics: bool,
+    register_tracking: Vec<RegisterTracking>,
+    register_before: Option<ArmRegisters>,
+    register_opcode: Option<(u64, usize)>,
     output: TraceOutput,
     riscv_next_pc: Option<u64>,
     riscv_block_len: u16,
@@ -188,6 +219,9 @@ impl Trace {
             memory: false,
             vector: false,
             atomics: false,
+            register_tracking: Vec::new(),
+            register_before: None,
+            register_opcode: None,
             output: TraceOutput { file: output, staged: Vec::new(), staging: false },
             riscv_next_pc: None,
             riscv_block_len: 0,
@@ -208,6 +242,69 @@ impl Trace {
             Tracking::Vector => self.vector = true,
             Tracking::Atomics => self.atomics = true,
         }
+    }
+
+    pub(crate) fn track_registers(&mut self, tracking: RegisterTracking) {
+        self.register_tracking.push(tracking);
+    }
+
+    pub(crate) fn tracks_registers(&self) -> bool {
+        !self.register_tracking.is_empty()
+    }
+
+    pub(crate) fn begin_register_step(&mut self, registers: ArmRegisters) {
+        self.register_before = Some(registers);
+        self.register_opcode = None;
+    }
+
+    pub(crate) fn finish_register_step(
+        &mut self, mut registers: ArmRegisters, address: u32, pc_changed: bool,
+    ) -> Result<(), String> {
+        let Some((opcode, width)) = self.register_opcode.take() else { return Ok(()) };
+        if !pc_changed && registers[15] == address.wrapping_add(width as u32) {
+            registers[15] = address;
+        }
+        self.write_registers(opcode, &registers, false)
+    }
+
+    fn write_registers(&mut self, opcode: u64, registers: &ArmRegisters, before: bool) -> Result<(), String> {
+        let output = &mut self.output;
+        let mut write = || -> std::io::Result<()> {
+            for group in &self.register_tracking {
+                if opcode & group.mask != group.value || (before && !group.before) {
+                    continue;
+                }
+                if self.binary {
+                    output.write_all(&[4, u8::from(before), group.registers.len() as u8])?;
+                    for &index in &group.registers {
+                        let name = arm_register_name(index);
+                        output.write_all(&[name.len() as u8])?;
+                        output.write_all(name.as_bytes())?;
+                        output.write_all(&[4])?;
+                        output.write_all(&registers[index].to_le_bytes())?;
+                    }
+                } else {
+                    output.write_all(if before { b" Pre: " } else { b"Post: " })?;
+                    for (position, &index) in group.registers.iter().enumerate() {
+                        if position != 0 {
+                            output.write_all(b" | ")?;
+                        }
+                        write!(output, "{}: 0x{:X}", arm_register_name(index), registers[index])?;
+                    }
+                    writeln!(output)?;
+                }
+            }
+            Ok(())
+        };
+        write().map_err(|error| format!("writing register trace: {error}"))
+    }
+
+    fn record_register_start(&mut self, opcode: u64, width: usize) -> Result<(), String> {
+        if let Some(registers) = self.register_before.take() {
+            self.register_opcode = Some((opcode, width));
+            self.write_registers(opcode, &registers, true)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn tracks_atomics(&self) -> bool {
@@ -401,7 +498,7 @@ impl Trace {
                     Ok(())
                 })
                 .map_err(|error| format!("writing trace: {error}"))?;
-            return Ok(());
+            return self.record_register_start(opcode, width);
         }
         let digits = width * 2;
         let result = match self.format {
@@ -458,7 +555,8 @@ impl Trace {
                 )
             }
         };
-        result.map_err(|error| format!("writing trace: {error}"))
+        result.map_err(|error| format!("writing trace: {error}"))?;
+        self.record_register_start(opcode, width)
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), String> {
