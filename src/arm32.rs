@@ -2514,16 +2514,8 @@ impl Cpu {
     fn semihosting_call(
         bus: &mut Bus, slot: usize, registers: &mut [u32; 32], output: &mut impl Write,
     ) -> Result<Step, String> {
-        if bus.arm_semihosting_slot == Some(slot) && let Some(mut handler) = bus.semihosting.take() {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let result = handler.call(bus, registers[0], registers[1], &mut stdout, &mut stderr);
-            bus.semihosting = Some(handler);
-            let (value, exit) = result?;
-            output.write_all(&stdout).map_err(|error| error.to_string())?;
-            std::io::stderr().lock().write_all(&stderr).map_err(|error| error.to_string())?;
-            bus.observe_semihosting_output(0, &stdout);
-            bus.observe_semihosting_output(1, &stderr);
+        if bus.arm_semihosting_slot == Some(slot) {
+            let (value, exit) = bus.call_semihosting(registers[0], registers[1], output)?;
             registers[0] = value;
             return Ok(exit.map_or(Step::Retired, |exit| Step::Stop(Stop::Semihosting(exit))));
         }

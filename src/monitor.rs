@@ -1047,8 +1047,14 @@ enum AssemblyAddress {
     ProgramCounter(String),
 }
 
+enum SemihostingSetting {
+    WorkingDirectory(PathBuf),
+    ProgramArguments(String),
+    TemporaryFilesDirectory(String),
+}
+
 enum Action {
-    SemihostingWorkingDirectory(String, PathBuf),
+    SemihostingSetting(String, SemihostingSetting),
     SetEmulationPaused(bool),
     MonitorLog(String),
     Stm32SupplyVoltage(String, f64),
@@ -1557,7 +1563,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::TrackArmRegisters(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                    | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SemihostingWorkingDirectory(..) | Action::SetEmulationPaused(_)
+                    | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SemihostingSetting(..) | Action::SetEmulationPaused(_)
                     | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..) | Action::Aarch64RandomSupport(..)
                     | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
@@ -2949,19 +2955,29 @@ fn run_commands<'a>(
             }
             Action::RiscvNmi(cpu, line, high, cause) =>
                 machine.riscv_nmi_csr(cpu)?.set_nmi(*line, *high, *cause).map(|()| None),
-            Action::SemihostingWorkingDirectory(target, path) => {
-                if machine.bus.arm_semihosting_name.as_deref() != Some(target.as_str()) {
+            Action::SemihostingSetting(target, setting) => (|| {
+                if machine.bus.semihosting_name.as_deref() != Some(target.as_str()) {
                     return Err(format!("unknown semihosting handler {target:?}"));
                 }
-                let directory = path.canonicalize()
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                if !directory.is_dir() {
-                    return Err(format!("{} is not a directory", directory.display()));
-                }
                 let handler = machine.bus.semihosting.as_mut().ok_or("missing semihosting handler")?;
-                handler.working_directory = Some(directory);
+                match setting {
+                    SemihostingSetting::WorkingDirectory(path) => {
+                        let directory = path.canonicalize()
+                            .map_err(|error| format!("{}: {error}", path.display()))?;
+                        if !directory.is_dir() {
+                            return Err(format!("{} is not a directory", directory.display()));
+                        }
+                        handler.working_directory = Some(directory);
+                    }
+                    SemihostingSetting::ProgramArguments(arguments) => {
+                        handler.program_arguments.clone_from(arguments);
+                    }
+                    SemihostingSetting::TemporaryFilesDirectory(name) => {
+                        handler.temporary_files_directory = Some(name.clone());
+                    }
+                }
                 Ok(None)
-            }
+            })(),
             Action::CpuRegister(cpu, register, value) => {
                 machine.monitor_named_register(cpu, register, *value).and_then(|value| {
                     if let Some(value) = value {
@@ -5565,7 +5581,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
             } else if state.boot.started || state.boot.runtime.iter().any(|command| {
                 !is_console_action(&command.action)
                     && !is_log_capture_setup(&command.action)
-                    && !matches!(command.action, Action::EmulationSeed(_) | Action::SemihostingWorkingDirectory(..))
+                    && !matches!(command.action, Action::EmulationSeed(_) | Action::SemihostingSetting(..))
             }) {
                 let action = if state.boot.multiple_machines {
                     Action::PlatformFragment(source, origin.to_owned(), root.to_owned())
@@ -8155,11 +8171,26 @@ fn execute(
             resolve(target)?.into(),
             unquote(resolve(name)?).into(),
         )),
-        [target, "WorkingDirectory", path] if target.ends_with(".semihosting") => {
-            Some(Action::SemihostingWorkingDirectory(
-                resolve(target)?.trim_start_matches("sysbus.").into(),
-                snapshot_path(resolve(path)?, script.parent().unwrap_or(Path::new(".")), variables)?,
-            ))
+        [target, property @ ("WorkingDirectory" | "ProgramArguments" | "TemporaryFilesDirectory"), value]
+            if target.contains('.') =>
+        {
+            let value = resolve(value)?;
+            let setting = match *property {
+                "WorkingDirectory" => SemihostingSetting::WorkingDirectory(
+                    snapshot_path(value, script.parent().unwrap_or(Path::new(".")), variables)?,
+                ),
+                "ProgramArguments" => SemihostingSetting::ProgramArguments(
+                    monitor_string(value).ok_or("expected quoted program arguments")?,
+                ),
+                _ => {
+                    let name = unquote(value);
+                    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '"']) {
+                        return Err("expected a single temporary directory name".into());
+                    }
+                    SemihostingSetting::TemporaryFilesDirectory(name.to_owned())
+                }
+            };
+            Some(Action::SemihostingSetting(resolve(target)?.trim_start_matches("sysbus.").into(), setting))
         }
         [target, "GetRegister", register] if unquote(resolve(register)?).eq_ignore_ascii_case("cpsr") => {
             Some(Action::CpuRegister(
@@ -8580,7 +8611,7 @@ fn execute(
         let empty_machine_command = *machine && !boot.has_platform() && is_empty_machine_action(&action);
         if !empty_machine_command && !is_console_action(&action) && !is_monitor_snapshot_action(&action)
             && !matches!(action, Action::MonitorLog(_) | Action::EmulationIsStarted
-                | Action::SemihostingWorkingDirectory(..)
+                | Action::SemihostingSetting(..)
                 | Action::AllowPrivates(_) | Action::SetCrashOnAbort(_) | Action::SingleStepBlocking(_) | Action::EmulationSeed(_))
             && (!boot.has_platform() || (boot.image.is_none()
                 && boot.binaries.is_empty()
@@ -8663,7 +8694,7 @@ fn execute(
     if boot.started || !static_image_after_cpu_state
         && !matches!(words, ["showAnalyzer", _]) && boot.runtime.iter().any(|entry|
         !is_console_action(&entry.action) && !is_log_capture_setup(&entry.action)
-            && !matches!(entry.action, Action::EmulationSeed(_) | Action::AllowPrivates(_) | Action::ExecutePython(_)
+            && !matches!(entry.action, Action::EmulationSeed(_) | Action::SemihostingSetting(..) | Action::AllowPrivates(_) | Action::ExecutePython(_)
                 | Action::PythonAssignment(..) | Action::SetCrashOnAbort(_)
                 | Action::SetAdvanceImmediately { .. }))
     {

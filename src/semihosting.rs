@@ -491,6 +491,48 @@ impl Semihosting {
     }
 }
 
+pub(crate) fn configure<'a>(
+    bus: &mut Bus,
+    cpu: &str,
+    handler: &crate::platform::Entry,
+    uarts: impl IntoIterator<Item = &'a crate::platform::Entry>,
+) -> Result<(), String> {
+    if handler.registration.as_deref() != Some(cpu) {
+        return Err(handler.error("expected the CPU as semihosting handler parent"));
+    }
+    let path = format!("{cpu}.{}", handler.name);
+    let mut model = Semihosting::default();
+    let mut combined = false;
+    for uart in uarts {
+        let mut registration = uart.registration.as_deref().unwrap_or_default().split_whitespace();
+        let parent = registration.next();
+        let port = registration.next();
+        if parent != Some(handler.name.as_str()) || registration.next().is_some() {
+            return Err(uart.error("semihosting UART requires a handler"));
+        }
+        let stream = match port {
+            None | Some(".InputOutputError") if !model.console && !model.split_error => {
+                model.console = true;
+                combined = true;
+                0
+            }
+            Some(".InputOutput") if !model.console => {
+                model.console = true;
+                0
+            }
+            Some(".Error") if !combined && !model.split_error => {
+                model.split_error = true;
+                1
+            }
+            _ => return Err(uart.error("invalid or duplicate semihosting UART registration")),
+        };
+        bus.semihosting_uarts[stream] = Some(format!("{path}.{}", uart.name));
+    }
+    bus.semihosting_name = Some(path);
+    bus.semihosting = Some(model);
+    Ok(())
+}
+
 impl Drop for Semihosting {
     fn drop(&mut self) {
         self.descriptors.clear();

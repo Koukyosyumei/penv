@@ -2464,19 +2464,10 @@ impl Thumb {
                 };
             }
             0xbeab => {
-                if let Some(mut handler) = bus.semihosting.take() {
-                    let result = handler.call(bus, r[0], r[1], output, &mut std::io::stderr().lock());
-                    bus.semihosting = Some(handler);
-                    let (value, exit) = result?;
-                    r[0] = value;
-                    if let Some(exit) = exit {
-                        return Err(InstructionError::SemihostingExit(exit, next));
-                    }
-                } else {
-                    crate::monitor_log::record(2, &format!(
-                        "Semihosting handler is not registered; R0=0x{:X} R1=0x{:X}", r[0], r[1]
-                    ));
-                    r[0] = u32::MAX;
+                let (value, exit) = bus.call_semihosting(r[0], r[1], output)?;
+                r[0] = value;
+                if let Some(exit) = exit {
+                    return Err(InstructionError::SemihostingExit(exit, next));
                 }
             }
             0xbe00..=0xbeff => return Ok(false),

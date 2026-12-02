@@ -697,8 +697,8 @@ pub struct Bus {
     pub thumb_opcode_hooks: crate::thumb::opcode_counter::OpcodeLogHooks,
     pub(crate) thumb_python_opcodes: Vec<(usize, crate::thumb::opcode_counter::HookPhase, u32, u32, usize)>,
     pub(crate) thumb_opcode_worker: Option<crate::cpu_python_hook::SharedHook>,
-    pub(crate) arm_semihosting_uarts: [Option<String>; 2],
-    pub(crate) arm_semihosting_name: Option<String>,
+    pub(crate) semihosting_uarts: [Option<String>; 2],
+    pub(crate) semihosting_name: Option<String>,
     pub(crate) arm_semihosting_slot: Option<usize>,
     pub semihosting: Option<crate::semihosting::Semihosting>,
     ram_io_pages: BTreeSet<u32>,
@@ -9659,10 +9659,31 @@ impl Bus {
         }
     }
 
-    pub(crate) fn observe_semihosting_output(&mut self, stream: usize, bytes: &[u8]) {
-        if self.arm_semihosting_uarts[stream].is_some() {
-            self.observe_uart_output(TesterPort::Semihosting(stream), bytes, self.monitor_log_enabled(1));
+    pub(crate) fn call_semihosting(
+        &mut self, operation: u32, argument: u32, output: &mut impl Write,
+    ) -> Result<(u32, Option<crate::semihosting::Exit>), String> {
+        let Some(mut handler) = self.semihosting.take() else {
+            crate::monitor_log::record(2, &format!(
+                "Semihosting handler is not registered; R0=0x{operation:X} R1=0x{argument:X}"
+            ));
+            return Ok((u32::MAX, None));
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = handler.call(self, operation, argument, &mut stdout, &mut stderr);
+        self.semihosting = Some(handler);
+        output.write_all(&stdout).map_err(|error| error.to_string())?;
+        std::io::stderr().lock().write_all(&stderr).map_err(|error| error.to_string())?;
+        for (stream, bytes) in [(0, stdout.as_slice()), (1, stderr.as_slice())] {
+            if self.semihosting_uarts[stream].is_some() {
+                self.observe_uart_output(TesterPort::Semihosting(stream), bytes, self.monitor_log_enabled(1));
+            }
         }
+        if let Ok((_, Some(exit))) = result {
+            let name = self.semihosting_name.as_deref().unwrap_or("cpu.semihosting");
+            crate::monitor_log::record(1, &format!("{name}: {exit}"));
+        }
+        result
     }
 
     fn write_uart_input(&mut self, name: &str, bytes: impl Iterator<Item = u8>, tester: bool) -> Result<(), String> {
@@ -9884,7 +9905,7 @@ impl Bus {
         let name = target.strip_prefix("sysbus.").unwrap_or(target);
         if let Ok(index) = self.virtual_console_index(name) {
             Ok(TesterPort::VirtualConsole(index))
-        } else if let Some(index) = self.arm_semihosting_uarts.iter().position(|uart| {
+        } else if let Some(index) = self.semihosting_uarts.iter().position(|uart| {
             uart.as_deref().is_some_and(|path| {
                 path == name || path.rsplit('.').next() == Some(name)
             })

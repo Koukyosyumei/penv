@@ -1611,6 +1611,9 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "CPU.SemihostingHandler" | "UART.SemihostingUart" if cortex_m => {
+                keys(entry, &[])?;
+            }
             _ => return Err(entry.error(&format!("unsupported platform model {:?}", entry.model))),
         }
     }
@@ -2079,6 +2082,16 @@ fn load_platform(
                 }
                 _ => unreachable!(),
             }
+        }
+        let mut handlers = entries.iter().filter(|device| device.model == "CPU.SemihostingHandler");
+        let mut uarts = entries.iter().filter(|device| device.model == "UART.SemihostingUart");
+        if let Some(handler) = handlers.next() {
+            if let Some(duplicate) = handlers.next() {
+                return Err(duplicate.error("multiple semihosting handlers are unsupported"));
+            }
+            crate::semihosting::configure(&mut machine.bus, &entry.name, handler, uarts)?;
+        } else if let Some(uart) = uarts.next() {
+            return Err(uart.error("a semihosting UART requires a handler"));
         }
         let cortex_m7 = cpu_type == Some(r#""cortex-m7""#);
         let cortex_m85 = cpu_type == Some(r#""cortex-m85""#);
