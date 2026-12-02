@@ -477,6 +477,7 @@ impl Thumb {
             || Self::select_or_minmax_kind(high, low).is_some()
             || Self::is_fp_half_move(high, low)
             || high & 0xffe0 == 0xee00 && low & 0x0f7f == 0x0910
+            || high & 0xffc0 == 0xee00 && low & 0x0fff == 0x0b10
             || Self::is_secure_fp_clear(high, low)
             || matches!(high & 0xff00, 0xec00 | 0xed00 | 0xee00)
                 && matches!(low & 0xf00, 0xa00 | 0xb00)
@@ -624,6 +625,17 @@ impl Thumb {
             } else {
                 self.fp[sn] = r[rt] & mask;
             }
+        } else if (self.armv81m || self.arm_interworking) && high & 0xffc0 == 0xee00 && low & 0x0fff == 0x0b10 {
+            let rt = (low >> 12) as usize;
+            let lane = ((high & 15) * 2 + ((high >> 5) & 1)) as usize;
+            if matches!(rt, 13 | 15) {
+                return Ok(false);
+            }
+            if high & 0x10 != 0 {
+                r[rt] = self.fp[lane];
+            } else {
+                self.fp[lane] = r[rt];
+            }
         } else if (self.armv81m || self.arm_interworking) && high & 0xffb0 == 0xeeb0 && low & 0xfe0 == 0xb00 {
             let destination = (low >> 12) as usize * 2 + (((high >> 6) & 1) as usize * 32);
             if destination >= self.fp.len() {
@@ -638,6 +650,20 @@ impl Thumb {
             let right = ((low & 15) * 2 + ((low >> 5) & 1) * 32) as usize;
             let get = |index: usize| self.fp.get(index..index + 2)
                 .map(|words| f64::from_bits(u64::from(words[0]) | u64::from(words[1]) << 32));
+            if low & 0xc0 == 0xc0 {
+                match high & 0xffbf {
+                    kind @ (0xeeb7 | 0xeebc | 0xeebd) => {
+                        let Some(value) = get(right) else { return Ok(false) };
+                        self.fp[sd] = match kind {
+                            0xeeb7 => (value as f32).to_bits(),
+                            0xeebc => value as u32,
+                            _ => value as i32 as u32,
+                        };
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
             let Some(accumulator) = get(destination) else { return Ok(false) };
             let subtract = low & 0x40 != 0;
             let value = if high & 0xffbf == 0xeeb8 && subtract {
@@ -663,14 +689,6 @@ impl Thumb {
                         };
                         self.fpscr = (self.fpscr & 0x0fff_ffff) | flags;
                         accumulator
-                    }
-                    (7, true, true) => {
-                        self.fp[sd] = (b as f32).to_bits();
-                        return Ok(true);
-                    }
-                    (12 | 13, true, true) => {
-                        self.fp[sd] = if high & 15 == 12 { b as u32 } else { b as i32 as u32 };
-                        return Ok(true);
                     }
                     _ => return Ok(false),
                 }
@@ -768,6 +786,11 @@ mod tests {
         assert!(cpu.execute_fpu(0xeeb8, 0x2be6, 0, &mut registers, &mut bus, &mut output).unwrap());
         let bits = u64::from(cpu.fp[4]) | u64::from(cpu.fp[5]) << 32;
         assert_eq!(f64::from_bits(bits), -23.0);
+        let value = 16.25f64.to_bits();
+        cpu.fp[14] = value as u32;
+        cpu.fp[15] = (value >> 32) as u32;
+        assert!(cpu.execute_fpu(0xeef7, 0x7bc7, 0, &mut registers, &mut bus, &mut output).unwrap());
+        assert_eq!(f32::from_bits(cpu.fp[15]), 16.25);
     }
 
     #[test]

@@ -228,7 +228,12 @@ enum BinaryOperation {
     FusedMultiplyAddFloat,
     AddFloat { subtract: bool },
     MultiplyHigh,
-    ComplexMultiplyFloat { rotation: u32 },
+    ComplexMultiplyFloat { rotation: u32, accumulate: bool },
+    ComplexAddFloat { rotate_270: bool },
+    FloatSign { negate: bool },
+    SaturatingVariableShift,
+    IncrementingDuplicate { register: usize, increment: u32 },
+
     RoundFloat {
         mode: u32,
         exact: bool,
@@ -272,6 +277,20 @@ impl VectorArithmetic {
     pub(super) fn decode(high: u32, low: u32) -> Option<Self> {
         use BinaryOperation::*;
         let instruction = high << 16 | low;
+        if instruction & 0xffc1_1f7e == 0xee01_0f6e && (high >> 4) & 3 != 3 {
+            return Some(Self {
+                operation: IncrementingDuplicate {
+                    register: (high & 14) as usize,
+                    increment: 1 << ((low & 1) | ((low >> 6) & 2)),
+                },
+                destination: (low >> 13) as usize,
+                left: 0,
+                right: 0,
+                scalar: false,
+                unsigned: true,
+                bits: 8 << ((high >> 4) & 3),
+            });
+        }
         let float = match instruction & 0xfff1_1ff1 {
             0xff00_0d50 => Some((MultiplyFloat, false)),
             0xef00_0c50 => Some((FusedMultiplyAddFloat, false)),
@@ -282,7 +301,15 @@ impl VectorArithmetic {
             _ if instruction & 0xfff1_0ff0 == 0xee30_0f40 && !matches!(low & 15, 13 | 15) =>
                 Some((AddFloat { subtract: low & 0x1000 != 0 }, true)),
             _ if instruction & 0xfff1_0ff0 == 0xfe30_0e00 =>
-                Some((ComplexMultiplyFloat { rotation: (low & 1) | ((low >> 11) & 2) }, false)),
+                Some((ComplexMultiplyFloat { rotation: (low & 1) | ((low >> 11) & 2), accumulate: false }, false)),
+            _ if instruction & 0xfe71_1ff1 == 0xfc30_0840 =>
+                Some((ComplexMultiplyFloat { rotation: (high >> 7) & 3, accumulate: true }, false)),
+            _ if instruction & 0xfef1_1ff1 == 0xfc90_0840 =>
+                Some((ComplexAddFloat { rotate_270: high & 0x100 != 0 }, false)),
+            _ if instruction & 0xffff_1f71 == 0xffb9_0740 =>
+                Some((FloatSign { negate: low & 0x80 != 0 }, false)),
+            _ if instruction & 0xefff_1ff0 == 0xee39_1ee0 && !matches!(low & 15, 13 | 15) =>
+                Some((SaturatingVariableShift, true)),
             _ if instruction & 0xfff1_1ff0 == 0xee31_0e60 && !matches!(low & 15, 13 | 15) =>
                 Some((MultiplyFloat, true)),
             _ => None,
@@ -291,10 +318,14 @@ impl VectorArithmetic {
             return Some(Self {
                 operation,
                 destination: (low >> 13) as usize,
-                left: ((high >> 1) & 7) as usize,
+                left: match operation {
+                    FloatSign { .. } => ((low >> 1) & 7) as usize,
+                    SaturatingVariableShift => (low >> 13) as usize,
+                    _ => ((high >> 1) & 7) as usize,
+                },
                 right: if scalar { (low & 15) as usize } else { ((low >> 1) & 7) as usize },
                 scalar,
-                unsigned: !matches!(operation, MultiplyHigh) || high & 0x1000 != 0,
+                unsigned: !matches!(operation, MultiplyHigh | SaturatingVariableShift) || high & 0x1000 != 0,
                 bits: 32,
             });
         }
@@ -590,6 +621,18 @@ impl Thumb {
             return;
         }
         let mut result = 0u128;
+        if let IncrementingDuplicate { register, increment } = inst.operation {
+            let mut value = registers[register];
+            for shift in (0..128).step_by(inst.bits as usize) {
+                result |= (u128::from(value) & mask) << shift;
+                value = value.wrapping_add(increment);
+            }
+            self.write_vector(inst.destination, result, predicate);
+            registers[register] = value;
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
         if let NarrowShift {
             shift,
             rounding,
@@ -636,7 +679,7 @@ impl Thumb {
                     i64::from((if subtract { a - b } else { a + b }).to_bits())
                 }
                 MultiplyHigh => ((i128::from(a) * i128::from(b)) >> 32) as i64,
-                ComplexMultiplyFloat { rotation } => {
+                ComplexMultiplyFloat { rotation, accumulate } => {
                     let pair = shift & !63;
                     let imaginary_lane = shift & 32 != 0;
                     let (a_lane, b_lane, negate) = match rotation {
@@ -647,7 +690,32 @@ impl Thumb {
                     };
                     let a = f32::from_bits((left >> (pair + a_lane)) as u32);
                     let b = f32::from_bits((right >> (pair + 32 * u32::from(b_lane))) as u32);
-                    i64::from(((if negate { -a } else { a }) * b).to_bits())
+                    let a = if negate { -a } else { a };
+                    let value = if accumulate {
+                        a.mul_add(b, f32::from_bits((self.vector(inst.destination) >> shift) as u32))
+                    } else {
+                        a * b
+                    };
+                    i64::from(value.to_bits())
+                }
+                ComplexAddFloat { rotate_270 } => {
+                    let a = f32::from_bits(a as u32);
+                    let b = f32::from_bits((right >> (shift ^ 32)) as u32);
+                    i64::from((if (shift & 32 == 0) != rotate_270 { a - b } else { a + b }).to_bits())
+                }
+                FloatSign { negate } => {
+                    if negate { a ^ 0x8000_0000 } else { a & 0x7fff_ffff }
+                }
+                SaturatingVariableShift => {
+                    let shift = b as i8;
+                    if shift < 0 {
+                        a >> shift.unsigned_abs().min(63)
+                    } else {
+                        let value = i128::from(a) << (shift as u32).min(32);
+                        let clamped = value.clamp(i128::from(minimum), i128::from(maximum));
+                        saturated |= lane_active && value != clamped;
+                        clamped as i64
+                    }
                 }
                 MultiplyFloat => i64::from((f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits()),
                 FusedMultiplyAddFloat => {
@@ -684,7 +752,7 @@ impl Thumb {
                         i64::from(rounded as i32)
                     }
                 }
-                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } => {
+                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } => {
                     unreachable!()
                 }
                 SaturatingAbsolute | SaturatingNegate => {
