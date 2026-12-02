@@ -2641,6 +2641,7 @@ impl Thumb {
                         || self.move_wide(inst, low, r)
                         || self.extract_bits(inst, low, r)
                         || self.insert_bits(inst, low, r)
+                        || self.thumb2 && self.saturate_integer(inst, low, r)
                         || self.modified_immediate(inst, low, r))
                 {
                     next = architectural_pc;

@@ -154,21 +154,32 @@ impl Thumb {
                 if q + count > 8 {
                     return Err("MVE structure transfer register list exceeds Q7".into());
                 }
-                let lanes = 16 / (count * width);
-                for lane in 0..lanes {
-                    for member in 0..count {
-                        let address =
-                            base.wrapping_add((beat * 16 + (lane * count + member) * width) as u32);
-                        let byte = (beat * lanes + lane) * width;
-                        let word = (q + member) * 4 + byte / 4;
-                        let shift = (byte % 4) * 8;
+                let offsets = if count == 2 {
+                    [[0, 4, 24, 28], [8, 12, 16, 20]][beat]
+                } else {
+                    [[0, 4, 40, 44], [8, 12, 48, 52], [16, 20, 56, 60], [24, 28, 32, 36]][beat]
+                };
+                let lane_mask = u32::MAX >> (32 - width * 8);
+                for offset in offsets {
+                    let address = base.wrapping_add(offset as u32);
+                    let mut value = if load { self.data_read::<4>(bus, address)? } else { 0 };
+                    for element in 0..4 / width {
+                        let index = offset / width + element;
+                        let register = q + index % count;
+                        let byte = index / count * width;
+                        let word = register * 4 + byte / 4;
+                        let shift = byte % 4 * 8;
+                        let memory_shift = element * width * 8;
                         if load {
-                            let mask = u32::MAX >> (32 - width * 8) << shift;
-                            let value = read_element(self, bus, address, width, false)?;
-                            fp[word] = (fp[word] & !mask) | (value << shift);
+                            let lane = (value >> memory_shift) & lane_mask;
+                            fp[word] = (fp[word] & !(lane_mask << shift)) | (lane << shift);
                         } else {
-                            self.data_write(bus, address, width, fp[word] >> shift, output)?;
+                            let lane = (fp[word] >> shift) & lane_mask;
+                            value |= lane << memory_shift;
                         }
+                    }
+                    if !load {
+                        self.data_write(bus, address, 4, value, output)?;
                     }
                 }
                 updated_base = base.wrapping_add((16 * count) as u32);
@@ -1699,6 +1710,34 @@ mod arithmetic_tests {
             let operation = VectorArithmetic::decode(high, low).unwrap();
             cpu.execute_vector_arithmetic(operation, &mut registers);
             assert_eq!(cpu.vector(0), u128::from(word) * 0x00000001_00000001_00000001_00000001);
+        }
+    }
+
+    #[test]
+    fn structure_load_updates_only_lanes_owned_by_each_pattern() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        cpu.write_vector(0, u128::MAX, u16::MAX);
+        cpu.write_vector(1, u128::MAX, u16::MAX);
+        let mut bus = Bus::default();
+        bus.map_ram(0x1000, 32).unwrap();
+        let bytes = std::array::from_fn::<_, 32, _>(|index| index as u8);
+        bus.memory(0x1000, 32).unwrap().copy_from_slice(&bytes);
+        let mut registers = [0; 32];
+        registers[0] = 0x1000;
+        for low in [0x1e00, 0x1e20] {
+            let load = VectorTransfer::decode(0xfc90, low).unwrap();
+            cpu.execute_vector_transfer(load, 0xfc90, low, &mut registers, &mut bus, &mut std::io::sink()).unwrap();
+            for channel in 0..2 {
+                let expected = std::array::from_fn::<_, 16, _>(|lane| {
+                    if low == 0x1e20 || !(4..12).contains(&lane) {
+                        bytes[lane * 2 + channel]
+                    } else {
+                        255
+                    }
+                });
+                assert_eq!(cpu.vector(channel), u128::from_le_bytes(expected));
+            }
         }
     }
 

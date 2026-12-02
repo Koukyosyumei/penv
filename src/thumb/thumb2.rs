@@ -92,6 +92,50 @@ impl Thumb {
         true
     }
 
+    pub(super) fn saturate_integer(&mut self, high: u32, low: u32, registers: &mut [u32; 32]) -> bool {
+        if high & 0xff50 != 0xf300 || low & 0x8020 != 0 {
+            return false;
+        }
+        let source = (high & 15) as usize;
+        let destination = ((low >> 8) & 15) as usize;
+        if matches!(source, 13 | 15) || matches!(destination, 13 | 15) {
+            return false;
+        }
+        let shift = ((low >> 10) & 28) | ((low >> 6) & 3);
+        let arithmetic = high & 0x20 != 0;
+        let unsigned = high & 0x80 != 0;
+        let packed = arithmetic && shift == 0;
+        if packed && (low & 0x10 != 0 || self.cortex_m3) {
+            return false;
+        }
+        let bits = (low & 31) + u32::from(!unsigned);
+        let (minimum, maximum) = if unsigned {
+            (0, (1i64 << bits) - 1)
+        } else {
+            let half = 1i64 << (bits - 1);
+            (-half, half - 1)
+        };
+        let mut saturated = false;
+        let mut clamp = |value: i32| {
+            let value = i64::from(value);
+            let clipped = value.clamp(minimum, maximum);
+            saturated |= clipped != value;
+            clipped as u32
+        };
+        let value = registers[source];
+        registers[destination] = if packed {
+            let lower = clamp(i32::from(value as i16)) & 0xffff;
+            let upper = clamp(i32::from((value >> 16) as i16));
+            lower | upper << 16
+        } else {
+            clamp(if arithmetic { (value as i32) >> shift } else { (value << shift) as i32 })
+        };
+        if saturated {
+            self.set_apsr(self.apsr() | (1 << 27));
+        }
+        true
+    }
+
     pub(super) fn modified_immediate(&mut self, high: u32, low: u32, r: &mut [u32; 32]) -> bool {
         if high & 0xfa00 != 0xf000 || low & 0x8000 != 0 {
             return false;
@@ -746,6 +790,23 @@ impl Thumb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_saturation_clips_signed_and_packed_values_and_sets_sticky_q() {
+        let mut cpu = Thumb::default();
+        let mut registers = [0; 32];
+        registers[3] = 300;
+        assert!(cpu.saturate_integer(0xf303, 0x0307, &mut registers));
+        assert_eq!(registers[3], 127);
+        assert_ne!(cpu.apsr() & (1 << 27), 0);
+        registers[1] = 0x0100_ff00;
+        assert!(cpu.saturate_integer(0xf321, 0x0007, &mut registers));
+        assert_eq!(registers[0], 0x007f_ff80);
+        registers[2] = 0;
+        assert!(cpu.saturate_integer(0xf382, 0x0000, &mut registers));
+        assert_eq!(registers[0], 0);
+        assert_ne!(cpu.apsr() & (1 << 27), 0);
+    }
 
     #[test]
     fn unaligned_thumb_data_is_limited_to_ram_and_respects_ccr() {
