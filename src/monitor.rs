@@ -2554,7 +2554,7 @@ fn run_commands<'a>(
                 machine.bus.add_arm_gpio_led(parent, name, *pin, false).map(|()| None)
             }
             Action::SpiFlashOverlay(parent, chip_select, model, size) => {
-                machine.bus.attach_cadence_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
+                machine.bus.attach_monitor_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
             }
             Action::ArmStm32UartOverlay(settings) =>
                 machine.bus.map_arm_stm32_uart(settings).map(|()| None),
@@ -6044,7 +6044,8 @@ fn symbol_context(token: &str) -> Result<String, String> {
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
-    if let [flash, backing] = entries.as_slice()
+    if let [first, second] = entries.as_slice()
+        && let (flash, backing) = if first.model == "Memory.MappedMemory" { (second, first) } else { (first, second) }
         && matches!(flash.model.as_str(), "SPI.Micron_MT25Q" | "SPI.Cypress_S25H")
         && backing.model == "Memory.MappedMemory" && backing.registration.is_none()
     {

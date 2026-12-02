@@ -891,6 +891,36 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "SPI.OpenTitan_SpiHost" => {
+                let mut chip_selects = None;
+                let mut interrupts = [const { None }; 2];
+                let mut fatal_alert = None;
+                for (_, line) in &entry.body {
+                    if let Some(count) = line.strip_prefix("numberOfCSLines:") {
+                        let value = number(count.trim()).map_err(|error| entry.error(&error))?;
+                        if chip_selects.replace(value).is_some() {
+                            return Err(entry.error("duplicate numberOfCSLines"));
+                        }
+                        continue;
+                    }
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected SPI host output route"))?;
+                    let slot = match signal.trim() {
+                        "Error" => &mut interrupts[0],
+                        "SpiEvent" => &mut interrupts[1],
+                        "FatalAlert" => &mut fatal_alert,
+                        _ => return Err(entry.error("unknown SPI host output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate SPI host output route"));
+                    }
+                }
+                let chip_selects = chip_selects.filter(|&count| count != 0)
+                    .ok_or_else(|| entry.error("expected nonzero numberOfCSLines"))?;
+                let mut host = crate::opentitan_spi_host::Host::new(entry.name.clone(), entry.address()?, chip_selects);
+                host.interrupts = interrupts;
+                host.fatal_alert = fatal_alert;
+                machine.bus.map_opentitan_spi_host(host).map_err(|error| entry.error(&error))?;
+            }
             "I2C.OpenTitan_I2C" => {
                 let mut device = crate::bus::OpenTitanI2cMapping {
                     name: entry.name.clone(), base: entry.address()?, model: Default::default(),

@@ -612,6 +612,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_spi_hosts: Vec<crate::opentitan_spi_host::Host>,
     pub(crate) opentitan_i2cs: Vec<OpenTitanI2cMapping>,
     pub(crate) opentitan_uarts: Vec<crate::opentitan_uart::Uart>,
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
@@ -4060,6 +4061,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_spi_hosts.iter().any(|host| overlaps_range(start, end, host.base, crate::opentitan_spi_host::Host::SIZE))
             || self.opentitan_i2cs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_i2c::OpenTitanI2c::SIZE))
             || self.opentitan_uarts.iter().any(|uart| overlaps_range(start, end, uart.base, crate::opentitan_uart::Uart::SIZE))
             || self.cadence_uarts.iter().any(|uart| {
@@ -4541,6 +4543,33 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_spi_host(&mut self, host: crate::opentitan_spi_host::Host) -> Result<(), String> {
+        self.check_peripheral_range(host.base, crate::opentitan_spi_host::Host::SIZE)?;
+        self.opentitan_spi_hosts.push(host);
+        Ok(())
+    }
+
+    pub(crate) fn attach_monitor_spi_flash(&mut self, parent: &str, chip_select: usize, model: crate::arm32::spi_nor::Model, size: u32) -> Result<(), String> {
+        let name = parent.trim_start_matches("sysbus.");
+        if let Some(host) = self.opentitan_spi_hosts.iter_mut().find(|host| host.name == name) {
+            let chip_select = u32::try_from(chip_select).map_err(|_| "invalid SPI chip select")?;
+            host.attach(chip_select, crate::arm32::spi_nor::Flash::new(model, size)?)
+        } else {
+            self.attach_cadence_spi_flash(parent, chip_select, model, size)
+        }
+    }
+
+    fn sync_opentitan_spi_host_interrupts(&mut self, index: usize) {
+        let host = &self.opentitan_spi_hosts[index];
+        let active = host.active_interrupts();
+        for (bit, route) in host.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, active & (1 << bit) != 0);
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_i2c(&mut self, device: OpenTitanI2cMapping) -> Result<(), String> {
@@ -6164,6 +6193,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_spi_hosts.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_spi_host::Host::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_i2cs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_i2c::OpenTitanI2c::SIZE).then(|| device.base + offset);
         }
@@ -11884,6 +11916,11 @@ impl Bus {
         {
             return Ok(value);
         }
+        if matches!(N, 1 | 2 | 4)
+            && let Some((host, offset)) = self.opentitan_spi_hosts.iter_mut()
+                .find_map(|host| host.offset(address).map(|offset| (host, offset))) {
+            return Ok(host.read(offset) & (u32::MAX >> (32 - N * 8)));
+        }
         if let Some((device, offset)) = self.opentitan_i2cs.iter_mut()
             .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
             return Ok(crate::bus_translation::NativePeripheral::read(&mut device.model, None, offset.into()) as u32);
@@ -13792,6 +13829,13 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if matches!(width, 1 | 2 | 4)
+            && let Some((index, offset)) = self.opentitan_spi_hosts.iter().enumerate()
+                .find_map(|(index, host)| host.offset(address).map(|offset| (index, offset))) {
+            self.opentitan_spi_hosts[index].write(offset, width, value);
+            self.sync_opentitan_spi_host_interrupts(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_i2cs.iter().enumerate()
