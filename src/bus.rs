@@ -670,6 +670,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
     pub(crate) opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
     pub(crate) opentitan_key_managers: Vec<OpenTitanKeyManagerMapping>,
     pub(crate) opentitan_aes: Vec<OpenTitanAesMapping>,
@@ -4124,6 +4125,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
             || self.opentitan_csrngs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_csrng::Csrng::SIZE))
             || self.opentitan_key_managers.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_key_manager::KeyManager::SIZE))
             || self.opentitan_aes.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_aes::OpenTitanAes::SIZE))
@@ -4611,6 +4613,20 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_hmac(&mut self, device: crate::opentitan_hmac::Hmac) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_hmac::Hmac::SIZE)?;
+        self.opentitan_hmacs.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_hmac_interrupt(&mut self, index: usize) {
+        let device = &self.opentitan_hmacs[index];
+        if let Some((name, source)) = &device.irq
+            && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+            plic.set_line(*source, device.interrupt());
+        }
     }
 
     pub(crate) fn map_opentitan_csrng(&mut self, device: crate::opentitan_csrng::Csrng) -> Result<(), String> {
@@ -6343,6 +6359,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_hmacs.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_hmac::Hmac::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_csrngs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_csrng::Csrng::SIZE).then(|| device.base + offset);
         }
@@ -12081,6 +12100,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_hmacs.iter()
+            .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
+            return Ok(value);
+        }
         if let Some(value) = self.opentitan_csrngs.iter_mut()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
@@ -14014,6 +14037,13 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if matches!(width, 1 | 2 | 4)
+            && let Some((index, offset)) = self.opentitan_hmacs.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset))) {
+            self.opentitan_hmacs[index].write(offset, width, value);
+            self.sync_opentitan_hmac_interrupt(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_csrngs.iter().enumerate()

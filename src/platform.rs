@@ -892,6 +892,21 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Miscellaneous.OpenTitan_HMAC" => {
+                let mut device = crate::opentitan_hmac::Hmac::new(entry.name.clone(), entry.address()?);
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected HMAC output route"))?;
+                    let slot = match signal.trim() {
+                        "IRQ" => &mut device.irq,
+                        "FatalAlert" => &mut device.fatal_alert,
+                        _ => return Err(entry.error("unknown OpenTitan HMAC output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate HMAC output route"));
+                    }
+                }
+                machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_CSRNG" => {
                 let mut entropy_source = None;
                 let mut interrupts = [const { None }; 4];
