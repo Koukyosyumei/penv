@@ -6781,6 +6781,10 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(index) = self.rv64_devices.uart_index(bare) {
+            let uart = &self.rv64_devices.uarts[index];
+            return (u64::from(offset) < uart.size()).then(|| uart.base.checked_add(offset)).flatten();
+        }
         if let Some(device) = self.opentitan_test_status.iter().find(|device| device.name == bare) {
             return (offset < OpenTitanTestStatus::SIZE).then(|| device.base + offset);
         }
