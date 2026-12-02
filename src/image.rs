@@ -267,9 +267,15 @@ fn load_impl(
     if renode_elf_load {
         return Err("--renode-elf-load requires an RV64 ELF".into());
     }
-    if !cortex_m && !aarch32 && (slot.is_some() || machine.first_rv32_hart().is_none()) {
+    let rv32_isa = match slot {
+        Some(slot) if !cortex_m && !aarch32 && !aarch64 => Some(&*machine.hart_mut(slot)),
+        Some(_) => None,
+        None => machine.first_rv32_hart(),
+    }.map(|cpu| (cpu.compressed_instructions(), cpu.embedded_base()));
+    if !cortex_m && !aarch32 && rv32_isa.is_none() {
         return Err("RV64 requires a little-endian RISC-V ELF64 executable".into());
     }
+    let (compressed, embedded_base) = rv32_isa.unwrap_or_default();
     if header[..7] != *b"\x7fELF\x01\x01\x01"
         || half(&header, 16) != 2
         || word(&header, 20) != 1
@@ -300,8 +306,8 @@ fn load_impl(
     } else if half(&header, 18) != 243
         || flags
             & !(abi_flags
-                | u32::from(machine.first_rv32_hart().unwrap().compressed_instructions())
-                | (u32::from(machine.first_rv32_hart().unwrap().embedded_base()) << 3))
+                | u32::from(compressed)
+                | (u32::from(embedded_base) << 3))
             != 0
     {
         return Err("expected a RISC-V ELF32 executable with supported ISA flags".into());
@@ -316,7 +322,7 @@ fn load_impl(
     }
 
     let minimum_instruction_size = if (aarch32 && entry & 1 != 0)
-        || machine.first_rv32_hart().is_some_and(|cpu| cpu.compressed_instructions()) {
+        || compressed {
         2
     } else {
         4
@@ -424,7 +430,7 @@ fn load_impl(
         load_code_symbols(&mut file, &header, length, symbols)?;
     }
     if let Some(slot) = slot {
-        machine.set_scoped_arm32_elf_entry(slot, entry)?;
+        machine.set_scoped_elf32_entry(slot, entry);
     } else {
         machine.set_elf32_entry(entry);
     }

@@ -2863,9 +2863,13 @@ fn run_commands<'a>(
             }
             Action::PeripheralRead(target, offset, width) => {
                 let (aligned, shift, mask) = peripheral_word_access(*offset, *width)?;
-                let address = machine.bus.named_word_register(target, aligned)
-                    .ok_or_else(|| format!("unknown peripheral register {target} {offset:#x}"))?;
-                let value = machine.bus.read_scalar::<4>(address, true).map_err(|error| error.to_string())?;
+                let value = if let Some(value) = machine.bus.read_named_scoped_ram_word(target, aligned) {
+                    value
+                } else {
+                    let address = machine.bus.named_word_register(target, aligned)
+                        .ok_or_else(|| format!("unknown peripheral register {target} {offset:#x}"))?;
+                    machine.bus.read_scalar::<4>(address, true).map_err(|error| error.to_string())?
+                };
                 session.number_mode.print(u64::from((value >> shift) & mask), *width as usize, &mut output.reply())
                     .map(|()| None)
             }
@@ -7113,7 +7117,7 @@ fn execute(
             ))
         }
         ["sysbus", "LoadELF", value, options @ ..]
-            if boot.started || boot.has_platform() && (options.iter().any(|option| option.starts_with("cpu="))
+            if boot.started || boot.has_platform() && (options.len() == 2 || options.iter().any(|option| option.starts_with("cpu="))
                 || boot.runtime.iter().any(|entry| matches!(entry.action,
                     Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)
                     | Action::RiscvNmiVector(..) | Action::LoadMonitorElf(..)
@@ -9514,7 +9518,10 @@ fn monitor_elf_options(
     let mut address_mode = Vec::new();
     let mut cpu = None;
     for option in options {
-        if let Some(target) = option.strip_prefix("cpu=") {
+        let target = option.strip_prefix("cpu=").or_else(|| {
+            (address_mode.len() == 1 && cpu.is_none()).then_some(*option)
+        });
+        if let Some(target) = target {
             let target = unquote(resolve(variables, target)?);
             if target.is_empty() || cpu.replace(target.to_owned()).is_some() {
                 return Err("expected one LoadELF CPU target".into());

@@ -1890,8 +1890,8 @@ impl Machine {
 
     pub(crate) fn scoped_elf_cpu(&mut self, cpu: &str) -> Result<(usize, String), String> {
         let hart = self.named_hart(cpu)?;
-        if hart.arm32.is_none() && hart.arm64.is_none() && hart.thumb.is_none() {
-            return Err(format!("scoped LoadELF currently requires an ARM target, got {cpu:?}"));
+        if hart.rv64.is_some() || hart.legacy_cpu.is_some() {
+            return Err(format!("unsupported scoped LoadELF target {cpu:?}"));
         }
         Ok((hart.slot, hart.name.clone().ok_or("scoped ELF target has no CPU name")?))
     }
@@ -1906,14 +1906,13 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn set_scoped_arm32_elf_entry(&mut self, slot: usize, entry: u32) -> Result<(), String> {
+    pub(crate) fn set_scoped_elf32_entry(&mut self, slot: usize, entry: u32) {
         let redirected = u32::try_from(self.bus.redirect_image_entry(u64::from(entry)))
             .unwrap_or(entry);
         let hart = self.hart_mut(slot);
-        hart.pc = hart.arm32.as_mut().ok_or("scoped ELF target is not AArch32")?.image_entry(redirected);
+        hart.pc = hart.arm32.as_mut().map_or(redirected, |cpu| cpu.image_entry(redirected));
         hart.pc_written = true;
         self.halted &= !(1 << slot);
-        Ok(())
     }
 
     pub(crate) fn has_aarch64_cpu(&self) -> bool {

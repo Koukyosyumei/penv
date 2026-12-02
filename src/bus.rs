@@ -1617,6 +1617,7 @@ impl Bus {
                 self.regions.pop();
                 return Err(format!("memory at {address:#x} conflicts with peripheral: {error}"));
             }
+            self.regions[backing].name = Some(name.to_owned());
             None
         } else {
             self.map_ram64(address, size as usize)?;
@@ -1624,6 +1625,20 @@ impl Bus {
         };
         self.register_traceable_memory(name, global_address.as_slice(), size);
         Ok(())
+    }
+
+    pub(crate) fn read_named_scoped_ram_word(&self, name: &str, offset: u32) -> Option<u32> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let alias = self.aliases.iter().find(|alias| {
+            alias.harts != 0 && self.regions[alias.backing].name.as_deref() == Some(name)
+        })?;
+        let offset = offset as usize;
+        if offset.checked_add(4)? > alias.length {
+            return None;
+        }
+        let start = alias.offset + offset;
+        let bytes = self.regions[alias.backing].bytes.get(start..start + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
     }
 
     pub(crate) fn monitor_bus_device_names(&self) -> impl Iterator<Item = &str> {

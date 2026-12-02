@@ -82,6 +82,11 @@ impl Entry {
             .strip_prefix("sysbus")
             .filter(|s| s.starts_with(char::is_whitespace))
             .ok_or_else(|| self.error("unsupported bus registration"))?;
+        let address = if matches!(self.model.as_str(), "Memory.MappedMemory" | "Memory.ArrayMemory") {
+            address.split_once(" as ").map_or(address, |(address, _)| address)
+        } else {
+            address
+        };
         Ok(Some(address.trim()))
     }
 
@@ -823,6 +828,17 @@ fn load_platform(
                 }
             }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
+                if entry.registration.as_deref() == Some("none") {
+                    continue;
+                }
+                let memory_alias = entry.registration.as_deref()
+                    .filter(|registration| registration.starts_with("sysbus ") && !registration.contains('{'))
+                    .and_then(|registration| registration.split_once(" as "))
+                    .map(|(_, alias)| {
+                        quoted_string(alias.trim()).filter(|alias| !alias.is_empty())
+                            .ok_or_else(|| entry.error("expected a quoted memory registration alias"))
+                    })
+                    .transpose()?;
                 let init_start = entry.body.iter().position(|(_, text)| text == "init:");
                 let (properties, init) = init_start.map_or((entry.body.as_slice(), &[][..]), |index| {
                     (&entry.body[..index], &entry.body[index + 1..])
@@ -905,6 +921,9 @@ fn load_platform(
                         machine.bus.map_ram_views(&addresses, length as usize)
                     }.map_err(|error| entry.error(&error))?;
                     machine.bus.register_traceable_memory(&entry.name, &addresses, length);
+                    if let Some(alias) = memory_alias.as_deref() {
+                        machine.bus.register_traceable_memory(alias, &addresses, length);
+                    }
                 }
                 for (_, command) in init {
                     let words = command.split_ascii_whitespace().collect::<Vec<_>>();
