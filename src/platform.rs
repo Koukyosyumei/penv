@@ -1648,6 +1648,12 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "Miscellaneous.AmbiqApollo4_PowerController" | "Miscellaneous.AmbiqApollo4_Security"
+                | "Timers.AmbiqApollo4_Watchdog" if cortex_m => {
+                keys(entry, &[])?;
+                machine.bus.map_apollo4_system_device(entry.address()?, &entry.name, &entry.model)
+                    .map_err(|error| entry.error(&error))?;
+            }
             "Timers.AmbiqApollo4_SystemTimer" if cortex_m => {
                 let mut routes = [None; 9];
                 for (_, wire) in &entry.body {
@@ -2165,6 +2171,7 @@ fn load_platform(
             );
         }
         let mut cpu_type = None;
+        let mut performance = None;
         let mut vectors = None;
         let mut cpu_wait = false;
         let mut trustzone = false;
@@ -2173,6 +2180,7 @@ fn load_platform(
             entry,
             &[
                 "cpuType",
+                "PerformanceInMips",
                 "vectorTableOffset",
                 "InitVectorTableOffset",
                 "isCpuWaitSignalSet",
@@ -2184,6 +2192,10 @@ fn load_platform(
         )? {
             match key {
                 "cpuType" => cpu_type = Some(value),
+                "PerformanceInMips" => {
+                    performance = Some(number(value).map_err(|error| entry.error(&error))?);
+                }
+
                 "cpuId" if number(value).ok() == Some(0) => {}
                 "cpuId" => return Err(entry.error("single Cortex-M CPU requires cpuId 0")),
                 "enableTrustZone" => {
@@ -3299,6 +3311,10 @@ fn load_platform(
         }
         machine.primary.name = Some(entry.name.clone());
         machine.primary.configure_cortex_m(vectors, cortex_m3 || cortex_m4f);
+        if let Some(mips) = performance {
+            machine.set_monitor_cpu_rate(mips).map_err(|error| entry.error(&error))?;
+            machine.bus.platform_cpu_mips = Some(mips);
+        }
         if !cortex_m3 && !cortex_m4f {
             // Renode's Cortex-M0 models also decode Thumb-2 data-processing instructions.
             machine.primary.enable_renode_thumb2();

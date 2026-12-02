@@ -3983,9 +3983,11 @@ impl Machine {
     }
 
     pub(crate) fn renode_default_mips(&self, include_rv64: bool) -> Option<u32> {
-        (self.is_cortex_m() || self.is_egis_platform() || self.bus.is_miv()
-            || include_rv64 && self.primary.rv64.is_some())
-            .then_some((crate::bus::CORTEX_M_STEP_HZ / 1_000_000) as u32)
+        self.bus.platform_cpu_mips.or_else(|| {
+            (self.is_cortex_m() || self.is_egis_platform() || self.bus.is_miv()
+                || include_rv64 && self.primary.rv64.is_some())
+                .then_some((crate::bus::CORTEX_M_STEP_HZ / 1_000_000) as u32)
+        })
     }
 
     pub(crate) fn set_monitor_cpu_rate(&mut self, mips: u32) -> Result<(), String> {

@@ -618,6 +618,11 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    pub(crate) platform_cpu_mips: Option<u32>,
+    apollo4_power: Vec<(u32, String, crate::apollo4_power::Power)>,
+    apollo4_security: Vec<(u32, String, crate::apollo4_security::Security)>,
+    apollo4_watchdogs: Vec<(u32, String, crate::apollo4_watchdog::Watchdog)>,
+    apollo4_watchdog_reset: bool,
     apollo4_stimers: Vec<crate::apollo4_stimer::SystemTimer>,
     apollo4_timers: Vec<crate::apollo4_timer::Timer>,
     apollo4_rtcs: Vec<crate::apollo4_rtc::Rtc>,
@@ -4521,6 +4526,9 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_power.iter().any(|(base, _, _)| overlaps_range(start, end, *base, crate::apollo4_power::Power::SIZE))
+            || self.apollo4_security.iter().any(|(base, _, _)| overlaps_range(start, end, *base, crate::apollo4_security::Security::SIZE))
+            || self.apollo4_watchdogs.iter().any(|(base, _, _)| overlaps_range(start, end, *base, crate::apollo4_watchdog::Watchdog::SIZE))
             || self.apollo4_stimers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::apollo4_stimer::SystemTimer::SIZE))
             || self.apollo4_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::apollo4_timer::Timer::SIZE))
             || self.apollo4_rtcs.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::apollo4_rtc::Rtc::SIZE))
@@ -6884,6 +6892,13 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        let system_device = self.apollo4_power.iter().map(|(base, name, _)| (base, name, crate::apollo4_power::Power::SIZE))
+            .chain(self.apollo4_security.iter().map(|(base, name, _)| (base, name, crate::apollo4_security::Security::SIZE)))
+            .chain(self.apollo4_watchdogs.iter().map(|(base, name, _)| (base, name, crate::apollo4_watchdog::Watchdog::SIZE)))
+            .find(|(_, name, _)| *name == bare);
+        if let Some((base, _, size)) = system_device {
+            return (offset < size).then(|| base + offset);
+        }
         if let Some(timer) = self.apollo4_stimers.iter().find(|timer| timer.name == bare) {
             return (offset < crate::apollo4_stimer::SystemTimer::SIZE).then(|| timer.base + offset);
         }
@@ -7425,6 +7440,7 @@ impl Bus {
         }
         if self.andes_watchdogs.iter().any(|watchdog| watchdog.name == name)
             || self.andes_pit.iter().any(|pit| pit.name == name)
+            || self.apollo4_security.iter().any(|(_, target, _)| target == name)
             || self.apollo4_ioms.iter().any(|iom| iom.has_log_target(name))
             || self.plic_index(name).is_some()
             || self.opentitan_otbns.iter().any(|device| device.name == name)
@@ -7595,6 +7611,7 @@ impl Bus {
             .is_some_and(Stm32F0Flash::take_reload_request);
         if !scheduled
             && !system
+            && !self.apollo4_watchdog_reset
             && !reload
             && !self
                 .nrf_peripherals
@@ -7613,6 +7630,19 @@ impl Bus {
     }
 
     fn reset_cortex_m_device_state(&mut self, reload: bool) {
+        self.apollo4_watchdog_reset = false;
+        for (_, _, power) in &mut self.apollo4_power {
+            power.reset();
+        }
+        for (_, _, security) in &mut self.apollo4_security {
+            security.reset();
+        }
+        if !self.apollo4_watchdogs.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for (_, _, watchdog) in &mut self.apollo4_watchdogs {
+                *watchdog = crate::apollo4_watchdog::Watchdog::new(now);
+            }
+        }
         if let Some(handler) = self.semihosting.as_mut() {
             handler.reset();
         }
@@ -7839,6 +7869,9 @@ impl Bus {
         {
             let samples = ports.map(|base| self.nrf_gpio_sample(base));
             self.nrf_peripherals[index].gpiote_sample(samples);
+        }
+        if !self.apollo4_watchdogs.is_empty() {
+            self.tick_apollo4_watchdogs();
         }
         if !self.apollo4_timers.is_empty() || !self.apollo4_stimers.is_empty() {
             self.tick_apollo4_timers();
@@ -10505,6 +10538,100 @@ impl Bus {
         )
     }
 
+    pub(crate) fn map_apollo4_system_device(
+        &mut self, base: u32, name: &str, model: &str,
+    ) -> Result<(), String> {
+        use crate::{apollo4_power::Power, apollo4_security::Security, apollo4_watchdog::Watchdog};
+        match model {
+            "Miscellaneous.AmbiqApollo4_PowerController" => {
+                self.check_peripheral_range(base, Power::SIZE)?;
+                self.apollo4_power.push((base, name.into(), Power::new()));
+            }
+            "Miscellaneous.AmbiqApollo4_Security" => {
+                self.check_peripheral_range(base, Security::SIZE)?;
+                self.apollo4_security.push((base, name.into(), Security::default()));
+            }
+            "Timers.AmbiqApollo4_Watchdog" => {
+                self.check_peripheral_range(base, Watchdog::SIZE)?;
+                let now = self.monitor_time_ns(self.uart_clock_step);
+                self.apollo4_watchdogs.push((base, name.into(), Watchdog::new(now)));
+            }
+            _ => return Err(format!("unknown Apollo4 system device {model:?}")),
+        }
+        Ok(())
+    }
+
+    fn tick_apollo4_watchdogs(&mut self) {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for (_, name, watchdog) in &mut self.apollo4_watchdogs {
+            if watchdog.advance(now) {
+                crate::monitor_log::record(2, &format!("{name}: Watchog reset triggered"));
+                self.apollo4_watchdog_reset = true;
+            }
+        }
+    }
+
+    fn apollo4_system_read(&mut self, address: u32, width: usize) -> Option<u32> {
+        let offset = |base: u32, size: u32| address.checked_sub(base).filter(|&offset| offset < size);
+        let aligned = |offset: u32| offset & !3;
+        let extract = |value: u32| (value >> ((address & 3) * 8)) & (u32::MAX >> (32 - 8 * width));
+        if let Some((offset, device)) = self.apollo4_power.iter()
+            .find_map(|(base, _, dev)| offset(*base, crate::apollo4_power::Power::SIZE).map(|offset| (offset, dev)))
+        {
+            return Some(extract(device.read(aligned(offset))));
+        }
+        if let Some((offset, device)) = self.apollo4_security.iter()
+            .find_map(|(base, _, dev)| offset(*base, crate::apollo4_security::Security::SIZE).map(|offset| (offset, dev)))
+        {
+            return Some(extract(device.read(aligned(offset))));
+        }
+        if width == 4 && let Some((index, offset)) = self.apollo4_watchdogs.iter().enumerate()
+            .find_map(|(index, (base, _, _))| offset(*base, crate::apollo4_watchdog::Watchdog::SIZE).map(|offset| (index, offset)))
+        {
+            self.tick_apollo4_watchdogs();
+            return Some(self.apollo4_watchdogs[index].2.read(offset));
+        }
+        None
+    }
+
+    fn apollo4_system_write(&mut self, address: u32, width: usize, value: u32) -> bool {
+        let offset = |base: u32, size: u32| (address & !3).checked_sub(base).filter(|&offset| offset < size);
+        let merge = |old: u32| {
+            let shift = (address & 3) * 8;
+            let mask = (u32::MAX >> (32 - width * 8)) << shift;
+            (old & !mask) | ((value << shift) & mask)
+        };
+        if let Some((offset, device)) = self.apollo4_power.iter_mut()
+            .find_map(|(base, _, dev)| offset(*base, crate::apollo4_power::Power::SIZE).map(|offset| (offset, dev)))
+        {
+            device.write(offset, merge(device.read(offset)));
+            return true;
+        }
+        if let Some((index, offset)) = self.apollo4_security.iter().enumerate()
+            .find_map(|(index, (base, _, _))| offset(*base, crate::apollo4_security::Security::SIZE).map(|offset| (index, offset)))
+        {
+            let device = &mut self.apollo4_security[index].2;
+            if let Some((source, count)) = device.write(offset, merge(device.read(offset))) {
+                let result = if count == 0 { Some(crate::apollo4_security::Security::crc32(&[])) }
+                    else { self.memory_slice(source, count).ok().map(crate::apollo4_security::Security::crc32) };
+                let (_, name, device) = &mut self.apollo4_security[index];
+                device.complete(result);
+                if let Some(crc) = result {
+                    crate::monitor_log::record(0, &format!("{name}: CRC32 calculation result: 0x{crc:08X}"));
+                }
+            }
+            return true;
+        }
+        if width == 4 && let Some((index, offset)) = self.apollo4_watchdogs.iter().enumerate()
+            .find_map(|(index, (base, _, _))| offset(*base, crate::apollo4_watchdog::Watchdog::SIZE).map(|offset| (index, offset)))
+        {
+            self.tick_apollo4_watchdogs();
+            self.apollo4_watchdogs[index].2.write(offset, value);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn map_apollo4_stimer(&mut self, timer: crate::apollo4_stimer::SystemTimer) -> Result<(), String> {
         self.check_peripheral_range(timer.base, crate::apollo4_stimer::SystemTimer::SIZE)?;
         self.apollo4_stimers.push(timer);
@@ -12406,6 +12533,11 @@ impl Bus {
         if N == 4 && let Some((_, _, value)) = self.subobject_testers.iter().find(|(base, _, _)| *base == address) {
             return Ok(*value);
         }
+        if matches!(N, 1 | 2 | 4) && address.is_multiple_of(N as u32)
+            && let Some(value) = self.apollo4_system_read(address, N)
+        {
+            return Ok(value);
+        }
         if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.apollo4_stimers.iter().enumerate()
                 .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset)))
@@ -13967,6 +14099,11 @@ impl Bus {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
+            return Ok(());
+        }
+        if matches!(width, 1 | 2 | 4) && address.is_multiple_of(width as u32)
+            && self.apollo4_system_write(address, width, value)
+        {
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

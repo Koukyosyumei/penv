@@ -1,3 +1,6 @@
+mod apollo4_power;
+mod apollo4_security;
+mod apollo4_watchdog;
 mod apollo4_adc;
 mod apollo4_gpio;
 mod apollo4_iom;
