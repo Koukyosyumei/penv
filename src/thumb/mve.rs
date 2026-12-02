@@ -272,9 +272,11 @@ enum BinaryOperation {
     WidenMultiply { top: bool },
     AddInteger,
     MultiplyInteger,
+    ModifiedImmediate { value: u32, combine: bool, invert: bool },
     VariableShift { rounding: bool },
     SaturatingDoubleMultiplyHigh { rounding: bool },
     ReduceInteger { accumulator: usize, minimum: bool },
+    MultiplyAccumulate { accumulator: usize, accumulate: bool, exchange: bool },
     LongMultiplyAccumulate { low: usize, high: usize, accumulate: bool, exchange: bool, rounded_high: bool },
     ReduceFloat { accumulator: usize, minimum: bool, absolute: bool },
     ShiftRight { amount: u32 },
@@ -341,6 +343,36 @@ impl VectorArithmetic {
                 scalar: false,
                 unsigned: true,
                 bits: 8 << ((high >> 4) & 3),
+            });
+        }
+        if instruction & 0xeff8_10d0 == 0xef80_0050 {
+            let mode = (low >> 8) & 15;
+            let invert = low & 0x20 != 0;
+            if mode == 15 && invert {
+                return None;
+            }
+            let byte = ((high & 0x1000) >> 5) | ((high & 7) << 4) | (low & 15);
+            let value = match mode {
+                0..=7 => byte << (8 * (mode / 2)),
+                8 | 9 => byte | (byte << 16),
+                10 | 11 => (byte << 8) | (byte << 24),
+                12 => (byte << 8) | 0xff,
+                13 => (byte << 16) | 0xffff,
+                14 => byte * 0x0101_0101,
+                _ => {
+                    let exponent = if byte & 0x40 != 0 { 0x1f << 25 } else { 1 << 30 };
+                    (byte & 0x80) << 24 | (byte & 0x3f) << 19 | exponent
+                }
+            };
+            let destination = (low >> 13) as usize;
+            return Some(Self {
+                operation: ModifiedImmediate { value, combine: mode < 12 && mode & 1 != 0, invert: invert && mode != 14 },
+                destination,
+                left: destination,
+                right: 0,
+                scalar: false,
+                unsigned: true,
+                bits: 32,
             });
         }
         let size = (high >> 4) & 3;
@@ -433,6 +465,25 @@ impl VectorArithmetic {
                 scalar: false,
                 unsigned: high & 0x1000 != 0,
                 bits: 8 << reduction_size,
+            });
+        }
+        if instruction & 0xeff0_0ed1 == 0xeef0_0e00
+            && !(high & 1 != 0 && low & 0x100 != 0)
+            && (high & 0x1000 == 0 || low & 0x1000 == 0)
+        {
+            let bits = if low & 0x100 != 0 { 8 } else if high & 1 == 0 { 16 } else { 32 };
+            return Some(Self {
+                operation: MultiplyAccumulate {
+                    accumulator: ((low >> 13) * 2) as usize,
+                    accumulate: low & 0x20 != 0,
+                    exchange: low & 0x1000 != 0,
+                },
+                destination: 0,
+                left: ((high >> 1) & 7) as usize,
+                right: ((low >> 1) & 7) as usize,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
+                bits,
             });
         }
         let acc_high = ((high >> 4) & 7) * 2 + 1;
@@ -809,6 +860,20 @@ impl Thumb {
             self.fp_active = true;
             return;
         }
+        if let MultiplyAccumulate { accumulator, accumulate, exchange } = inst.operation {
+            let mut result = if accumulate { registers[accumulator] } else { 0 };
+            for shift in (0..128).step_by(inst.bits as usize) {
+                if predicate & (1 << (shift / 8)) != 0 {
+                    let left_shift = if exchange { shift ^ inst.bits } else { shift };
+                    let product = (lane(left >> left_shift) as u32).wrapping_mul(lane(right >> shift) as u32);
+                    result = result.wrapping_add(product);
+                }
+            }
+            registers[accumulator] = result;
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
         if let LongMultiplyAccumulate { low, high, accumulate, exchange, rounded_high } = inst.operation {
             let mut result = if accumulate {
                 u64::from(registers[low]) | u64::from(registers[high]) << 32
@@ -973,6 +1038,15 @@ impl Thumb {
                     }
                     i64::from(value.to_bits())
                 }
+                ModifiedImmediate { value, combine, invert } => {
+                    let value = match (combine, invert) {
+                        (false, false) => value,
+                        (false, true) => !value,
+                        (true, false) => a as u32 | value,
+                        (true, true) => a as u32 & !value,
+                    };
+                    i64::from(value)
+                }
                 MultiplyInteger => a.wrapping_mul(b),
                 VariableShift { rounding } => {
                     let amount = b as i8;
@@ -1091,7 +1165,7 @@ impl Thumb {
                         i64::from(rounded as i32)
                     }
                 }
-                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } | ReduceFloat { .. } | ReduceInteger { .. } | LongMultiplyAccumulate { .. } => {
+                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } | ReduceFloat { .. } | ReduceInteger { .. } | LongMultiplyAccumulate { .. } | MultiplyAccumulate { .. } => {
                     unreachable!()
                 }
                 SaturatingAbsolute | SaturatingNegate => {
@@ -1585,6 +1659,23 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn vector_modified_immediates_can_replace_set_and_clear_bits() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        let mut registers = [0; 32];
+        for (high, low, word) in [
+            (0xef80, 0x0051, 1u32),
+            (0xef82, 0x015a, 43),
+            (0xef82, 0x017a, 1),
+            (0xef82, 0x0e5a, 0x2a2a_2a2a),
+        ] {
+            let operation = VectorArithmetic::decode(high, low).unwrap();
+            cpu.execute_vector_arithmetic(operation, &mut registers);
+            assert_eq!(cpu.vector(0), u128::from(word) * 0x00000001_00000001_00000001_00000001);
+        }
+    }
 
     #[test]
     fn vector_address_writeback_and_byte_loads_use_their_encoded_width() {
