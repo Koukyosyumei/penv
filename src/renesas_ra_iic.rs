@@ -63,11 +63,11 @@ impl Target {
         }
     }
 
-    fn read(&mut self) -> u8 {
+    fn read(&mut self, now: u64) -> u8 {
         match self {
             Self::Eeprom(eeprom) => eeprom.read(),
             Self::GasSensor { sensor, .. } => sensor.read(),
-            Self::MotionSensor { sensor, .. } => sensor.read(),
+            Self::MotionSensor { sensor, .. } => sensor.read(now),
             Self::PressureSensor { reading, offset, .. } => {
                 let byte = reading.get(*offset).copied().unwrap_or(0);
                 *offset = offset.saturating_add(1);
@@ -301,9 +301,9 @@ impl Iic {
         self.state = State::Idle;
     }
 
-    pub(crate) fn read_target(&mut self) -> u8 {
+    pub(crate) fn read_target(&mut self, now: u64) -> u8 {
         match self.state {
-            State::Read(address, _) => self.devices.get_mut(&address).map_or(0, Target::read),
+            State::Read(address, _) => self.devices.get_mut(&address).map_or(0, |target| target.read(now)),
             _ => 0,
         }
     }
@@ -379,7 +379,7 @@ impl Iic {
         self.irq_levels = levels;
     }
 
-    pub(crate) fn read(&mut self, address: u32) -> u8 {
+    pub(crate) fn read(&mut self, address: u32, now: u64) -> u8 {
         let offset = (address - self.base) as usize;
         match offset {
             1 => {
@@ -400,7 +400,7 @@ impl Iic {
                 let value = if dummy {
                     0
                 } else {
-                    self.devices.get_mut(&address).map_or(0, Target::read)
+                    self.devices.get_mut(&address).map_or(0, |target| target.read(now))
                 };
                 self.state = State::Read(address, false);
                 let end = std::mem::take(&mut self.requested_end);
@@ -492,9 +492,9 @@ mod tests {
         iic.write(1, 2, clocks);
         iic.write(0x12, 0x89, clocks);
         iic.tick(|_, _| {});
-        assert_eq!(iic.read(9) & NACK, 0);
-        assert_eq!(iic.read(0x13), 0);
-        assert_eq!(std::array::from_fn::<_, 4, _>(|_| iic.read(0x13)), [0x20, 0x11, 0x53, 0x04]);
+        assert_eq!(iic.read(9, 0) & NACK, 0);
+        assert_eq!(iic.read(0x13, 0), 0);
+        assert_eq!(std::array::from_fn::<_, 4, _>(|_| iic.read(0x13, 0)), [0x20, 0x11, 0x53, 0x04]);
     }
 
     #[test]
@@ -513,8 +513,8 @@ mod tests {
         iic.write(1, 4, clocks);
         iic.write(0x12, 0xc7, clocks);
         iic.tick(|_, _| {});
-        assert_eq!(iic.read(0x13), 0);
-        let response = std::array::from_fn::<_, 9, _>(|_| iic.read(0x13));
+        assert_eq!(iic.read(0x13, 0), 0);
+        let response = std::array::from_fn::<_, 9, _>(|_| iic.read(0x13, 0));
         assert_eq!(response, [0x55, 0x93, 0x7b, 0x35, 0x0d, 0x08, 0xec, 0x00, 0x43]);
     }
 
@@ -545,9 +545,9 @@ mod tests {
         iic.write(1, 4, clocks);
         iic.write(0x12, 0x65, clocks);
         iic.tick(|_, _| {});
-        assert_eq!(iic.read(0x13), 0);
-        assert_eq!(iic.read(0x13), 0x15);
-        assert_eq!(iic.read(0x13), 0x48);
+        assert_eq!(iic.read(0x13, 0), 0);
+        assert_eq!(iic.read(0x13, 0), 0x15);
+        assert_eq!(iic.read(0x13, 0), 0x48);
     }
 
     #[test]
@@ -560,9 +560,9 @@ mod tests {
         iic.write(7, 0xfc, clocks);
         iic.write(1, 2, clocks);
         iic.write(0x12, 0xa0, clocks);
-        assert_eq!(iic.read(9) & END, 0);
+        assert_eq!(iic.read(9, 0) & END, 0);
         iic.tick(|event, high| events.push((event, high)));
-        assert_eq!(iic.read(9) & END, END);
+        assert_eq!(iic.read(9, 0) & END, END);
         iic.write(0x12, 0x34, clocks);
         iic.write(0x12, 0xc5, clocks);
         iic.write(1, 8, clocks);
@@ -573,14 +573,14 @@ mod tests {
         iic.write(1, 4, clocks);
         iic.write(0x12, 0xa1, clocks);
         iic.tick(|event, high| events.push((event, high)));
-        assert_eq!(iic.read(0x13), 0);
+        assert_eq!(iic.read(0x13, 0), 0);
         iic.write(1, 8, clocks);
-        assert_eq!(iic.read(0x13), 0xc5);
-        assert_eq!(iic.read(9) & STOP, STOP);
+        assert_eq!(iic.read(0x13, 0), 0xc5);
+        assert_eq!(iic.read(9, 0) & STOP, STOP);
         assert!(events.contains(&(21, true)));
         iic.write(1, 2, clocks);
         iic.write(0x12, 0xa2, clocks);
         iic.tick(|_, _| {});
-        assert_eq!(iic.read(9) & NACK, NACK);
+        assert_eq!(iic.read(9, 0) & NACK, NACK);
     }
 }

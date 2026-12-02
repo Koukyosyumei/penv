@@ -3098,7 +3098,19 @@ impl Bus {
             .ok_or_else(|| format!("unknown LSM6DSO sensor {name:?}"))
     }
 
+    pub(crate) fn feed_renesas_motion(
+        &mut self, name: &str, kind: crate::icm20948::SampleKind, file: &std::path::Path,
+    ) -> Option<Result<(), String>> {
+        let (controller, sensor) = name.strip_prefix("sysbus.").unwrap_or(name).split_once('.')?;
+        let (sensor, child) = sensor.split_once('.').map_or((sensor, None), |(sensor, child)| (sensor, Some(child)));
+        let sensor = self.renesas_sensor_bus(controller)?.motion_sensor(sensor)?;
+        Some(sensor.feed(child, kind, file))
+    }
+
     pub fn feed_magnetic(&mut self, name: &str, file: &std::path::Path) -> Result<(), String> {
+        if let Some(result) = self.feed_renesas_motion(name, crate::icm20948::SampleKind::Magnetic, file) {
+            return result;
+        }
         self.h7_i2c
             .iter_mut()
             .find_map(|bus| bus.find_magnetometer(name))
@@ -13507,12 +13519,13 @@ impl Bus {
         if N == 1 && let Some(uart) = self.samd5_uarts.iter_mut().find(|uart| uart.contains(address)) {
             return Ok(u32::from(uart.read(address)));
         }
-        if N == 1 && let Some(device) = self.renesas_ra_iic.iter_mut().find(|device| device.contains(address)) {
-            return Ok(u32::from(device.read(address)));
+        if N == 1 && let Some(index) = self.renesas_ra_iic.iter().position(|device| device.contains(address)) {
+            let now = self.monitor_time_ns(self.uart_clock_step).min(u128::from(u64::MAX)) as u64;
+            return Ok(u32::from(self.renesas_ra_iic[index].read(address, now)));
         }
-        if let Some(device) = self.renesas_ra_sci.iter_mut().find(|uart| uart.supports_access(address, N))
-        {
-            return Ok(device.read(address));
+        if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.supports_access(address, N)) {
+            let now = self.monitor_time_ns(self.uart_clock_step).min(u128::from(u64::MAX)) as u64;
+            return Ok(self.renesas_ra_sci[index].read(address, now));
         }
         if matches!(N, 1 | 2) && address as usize & (N - 1) == 0
             && let Some(timer) = self.renesas_ra_agt.iter().find(|timer| timer.contains(address))

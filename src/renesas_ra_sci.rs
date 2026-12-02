@@ -150,11 +150,11 @@ impl Sci {
         }
     }
 
-    pub(crate) fn read(&mut self, address: u32) -> u32 {
+    pub(crate) fn read(&mut self, address: u32, now: u64) -> u32 {
         if let Some(registers) = &self.ra6 {
             let offset = (address - self.base) as usize;
             if self.iic_mode() && matches!(offset, 5 | 0x10) {
-                return self.iic().map_or(0, |iic| u32::from(iic.read_target()));
+                return self.iic().map_or(0, |iic| u32::from(iic.read_target(now)));
             }
             return match offset {
                 4 => u32::from(registers[4] & 0x38) | 0x84 | (u32::from(!self.input.is_empty()) << 6),
@@ -294,18 +294,18 @@ mod tests {
         sci.write(9, 1, clocks);
         sci.write(2, u32::from(RA6_TRANSMIT_IRQ | RA6_TRANSMIT_END_IRQ), clocks);
         sci.write(0xb, 0x51, clocks);
-        assert_eq!(sci.read(0xb), 0x58);
+        assert_eq!(sci.read(0xb, 0), 0x58);
         sci.tick(|event, level| events.push((event, level)));
         sci.write(3, 0x89, clocks);
         sci.tick(|event, level| events.push((event, level)));
-        assert_eq!(sci.read(0xc), 0);
-        assert_eq!(sci.read(0xb), 0x50);
+        assert_eq!(sci.read(0xc, 0), 0);
+        assert_eq!(sci.read(0xb, 0), 0x50);
         assert_eq!(events, [(12, true), (12, false), (11, true), (11, false)]);
-        let bytes = std::array::from_fn::<_, 4, _>(|_| sci.read(5) as u8);
+        let bytes = std::array::from_fn::<_, 4, _>(|_| sci.read(5, 0) as u8);
         assert_eq!(bytes, crate::stm32f1_i2c::Hs3001::default().measurement());
         sci.write(0xb, 0x54, clocks);
         sci.write(3, 0x91, clocks);
-        assert_eq!(sci.read(0xc), 1);
+        assert_eq!(sci.read(0xc, 0), 1);
     }
 
     #[test]
@@ -313,7 +313,7 @@ mod tests {
         let mut sci = Sci::new_ra6(0x1000, "sci0".into(), [Some(10), Some(11), Some(12)]);
         assert!(sci.supports_access(0x1003, 1));
         assert!(!sci.supports_access(0x1000, 4));
-        assert_eq!(sci.read(0x1001), 0xff);
+        assert_eq!(sci.read(0x1001, 0), 0xff);
         assert_eq!(sci.write(0x1003, b'A'.into(), 2_000), None);
         sci.write(0x1002, u32::from(RA6_RECEIVE | RA6_RECEIVE_IRQ | RA6_TRANSMIT | RA6_TRANSMIT_IRQ | RA6_TRANSMIT_END_IRQ), 2_000);
         let mut events = Vec::new();
@@ -322,9 +322,9 @@ mod tests {
         sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12]);
         sci.queue_input([b'B'].into_iter());
-        assert_eq!(sci.read(0x1004), 0xc4);
-        assert_eq!(sci.read(0x1005), u32::from(b'B'));
-        assert_eq!(sci.read(0x1004), 0x84);
+        assert_eq!(sci.read(0x1004, 0), 0xc4);
+        assert_eq!(sci.read(0x1005, 0), u32::from(b'B'));
+        assert_eq!(sci.read(0x1004, 0), 0x84);
         assert_eq!(sci.write(0x1003, b'C'.into(), 2_000), Some(b'C'));
         sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12, 10, 11, 12]);
@@ -334,7 +334,7 @@ mod tests {
     fn transfers_uart_bytes_and_delivers_selected_events() {
         let mut sci = Sci::new(0, "sci0".into(), [Some(10), Some(11), Some(12)]);
         sci.queue_input([1].into_iter());
-        assert_eq!(sci.read(0), 0);
+        assert_eq!(sci.read(0, 0), 0);
         assert_eq!(sci.write(4, b'A'.into(), 2_000), None);
         sci.write(
             8,
@@ -347,7 +347,7 @@ mod tests {
         sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12]);
         sci.queue_input([b'B'].into_iter());
-        assert_eq!(sci.read(0), u32::from(b'B'));
+        assert_eq!(sci.read(0, 0), u32::from(b'B'));
         assert_eq!(sci.write(4, b'C'.into(), 2_000), Some(b'C'));
         sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12, 10, 11, 12]);

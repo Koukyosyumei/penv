@@ -3215,7 +3215,9 @@ fn run_commands<'a>(
             }
             Action::I2cAccelerationFeed(target, path, multi_frequency) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
-                if !multi_frequency && let Ok(sensor) = machine.bus.find_imu(target) {
+                if let Some(result) = machine.bus.feed_renesas_motion(target, crate::icm20948::SampleKind::Acceleration, path) {
+                    result.map(|()| None)
+                } else if !multi_frequency && let Ok(sensor) = machine.bus.find_imu(target) {
                     sensor.feed_resd(path, false).map(|()| None)
                 } else {
                     machine.bus.lis2dw12(target)?.feed(path, now_ns, *multi_frequency).map(|()| None)
@@ -3226,8 +3228,13 @@ fn run_commands<'a>(
                 let image = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 machine.bus.set_nrf_camera_source(Some(target), image).map(|()| None)
             }
-            Action::I2cAngularRateFeed(target, path) =>
-                machine.bus.find_imu(target)?.feed_resd(path, true).map(|()| None),
+            Action::I2cAngularRateFeed(target, path) => {
+                if let Some(result) = machine.bus.feed_renesas_motion(target, crate::icm20948::SampleKind::AngularRate, path) {
+                    result.map(|()| None)
+                } else {
+                    machine.bus.find_imu(target)?.feed_resd(path, true).map(|()| None)
+                }
+            }
             Action::I2cAccelerationRead(target, axis) => {
                 let now_ns = machine.monitor_elapsed_ns().min(u128::from(u64::MAX)) as u64;
                 let value = machine.bus.lis2dw12(target)?.axis(*axis, now_ns);
