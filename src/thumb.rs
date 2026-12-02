@@ -79,6 +79,7 @@ pub struct Thumb {
     itstate: u8,
     clock_gated: bool,
     retired_instructions: u64,
+    secure_faulted_instructions: u64,
     negative: bool,
     zero: bool,
     carry: bool,
@@ -125,6 +126,7 @@ pub enum ThumbStep {
     Breakpoint,
     Exception,
     ExceptionReturnFault,
+    SecureFault,
     Semihosting(crate::semihosting::Exit),
 }
 
@@ -348,7 +350,7 @@ impl Thumb {
     }
 
     pub fn executed_instructions(&self) -> u64 {
-        self.retired_instructions
+        self.retired_instructions.wrapping_add(self.secure_faulted_instructions)
     }
 
     pub fn vector_base(&self) -> u32 {
@@ -1929,6 +1931,7 @@ impl Thumb {
         &mut self, pc: u32, status: u32, data_address: Option<u32>, r: &mut [u32; 32], bus: &mut Bus,
     ) -> Result<u32, String> {
         const SECUREFAULT: u16 = 7;
+        self.secure_faulted_instructions = self.secure_faulted_instructions.wrapping_add(1);
         let nvic = bus.nvic.as_mut().ok_or("SecureFault requires NVIC")?;
         if let Some(address) = data_address {
             nvic.record_secure_data_fault(address);
@@ -1970,7 +1973,7 @@ impl Thumb {
             bus.execute_thumb_block_hook(false, *pc, self.itstate)?;
             if let Some(status) = self.security_fetch_fault(bus, *pc, None) {
                 *pc = self.secure_fault(fault_pc, status, None, r, bus)?;
-                return Ok(ThumbStep::Exception);
+                return Ok(ThumbStep::SecureFault);
             }
             let first = bus.thumb_fetch(*pc);
             if self.trustzone && let Ok(half) = first.as_ref().copied() {
@@ -1985,7 +1988,7 @@ impl Thumb {
                 }
                 if let Some(status) = fault {
                     *pc = self.secure_fault(fault_pc, status, None, r, bus)?;
-                    return Ok(ThumbStep::Exception);
+                    return Ok(ThumbStep::SecureFault);
                 }
             }
             let step = first.map_err(InstructionError::Host)
@@ -1993,7 +1996,7 @@ impl Thumb {
             if let Some(address) = bus.thumb_security_data_fault.take() {
                 self.itstate = fault_itstate;
                 *pc = self.secure_fault(fault_pc, 0, Some(address), r, bus)?;
-                return Ok(ThumbStep::Exception);
+                return Ok(ThumbStep::SecureFault);
             }
             if let Some((address, execute)) = bus.take_thumb_mpu_fault() {
                 const MEMMANAGE: u16 = 4;

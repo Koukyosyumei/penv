@@ -1094,7 +1094,7 @@ impl Nvic {
                 return Some(self.ccr);
             }
             if address == BASE + 0xd24 {
-                let active = [(4, 0), (5, 1), (3, 2), (6, 3), (2, 5),
+                let active = [(4, 0), (5, 1), (3, 2), (6, 3), (7, 4), (2, 5),
                     (11, 7), (12, 8), (14, 10), (15, 11)];
                 return Some(active.into_iter().fold(self.fault_enables | (u32::from(self.hardfault_pending) << 21), |value, (exception, bit)| {
                     let set = self.active.contains(exception) || self.active_system & (1 << exception) != 0;
@@ -1232,7 +1232,8 @@ impl Nvic {
             return true;
         }
         if width == 4 && address == BASE + 0xd24 {
-            self.fault_enables = value & (7 << 16);
+            let supported = (7 << 16) | if self.security.is_some() { 1 << 19 } else { 0 };
+            self.fault_enables = value & supported;
             return true;
         }
         if width == 4 && address == BASE + 0xd28 {

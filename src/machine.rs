@@ -321,7 +321,7 @@ pub(crate) enum Step {
     Retired,
     RetiredAndPaused,
     Trap,
-    CortexMExceptionReturnFault,
+    CortexMSynchronousFault,
     AsynchronousException,
     Stop(Stop),
 }
@@ -4285,9 +4285,9 @@ impl Machine {
                 }
                 Step::RetiredAndPaused => return Ok((Stop::Paused, retired + 1)),
                 Step::Trap => {}
-                Step::CortexMExceptionReturnFault => {
-                    // Monitor stepping ends at the handler selected by the return
-                    // instruction, before attempting to execute its first instruction.
+                Step::CortexMSynchronousFault => {
+                    // A synchronous fault consumes the selected step at exception entry.
+                    // The first instruction of the handler belongs to the next step.
                     if selected.is_some() {
                         retired += 1;
                     }
@@ -5149,7 +5149,7 @@ impl Hart {
                     ThumbStep::Retired => Step::Retired,
                     ThumbStep::Breakpoint => Step::Stop(Stop::Ebreak),
                     ThumbStep::Exception => Step::Trap,
-                    ThumbStep::ExceptionReturnFault => Step::CortexMExceptionReturnFault,
+                    ThumbStep::ExceptionReturnFault | ThumbStep::SecureFault => Step::CortexMSynchronousFault,
                     ThumbStep::Semihosting(exit) => Step::Stop(Stop::Semihosting(exit)),
                 })
                 .map_err(|error| format!("pc={:#010x}: {error}", self.pc));
