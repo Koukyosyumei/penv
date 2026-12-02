@@ -3781,14 +3781,24 @@ pub(crate) fn virtio_block_configuration<Source>(
     if size != crate::virtio_block::Device::SIZE {
         return Err("VirtIO block requires a 512-byte MMIO aperture".into());
     }
-    let [(_, wire)] = body else { return Err("VirtIO block requires one interrupt route".into()); };
-    let (output, target) = wire.split_once("->").ok_or("VirtIO block requires an IRQ route")?;
-    if !matches!(output.trim(), "" | "IRQ") {
-        return Err("unexpected VirtIO interrupt output".into());
+    let mut config = crate::virtio_block::Configuration { name: name.to_owned(), base, irq: None, disk_id: None };
+    for (_, line) in body {
+        if let Some((output, target)) = line.split_once("->") {
+            if !matches!(output.trim(), "" | "IRQ") || config.irq.is_some() {
+                return Err("unexpected VirtIO interrupt output".into());
+            }
+            let (controller, interrupt) = target.trim().split_once('@').ok_or("expected VirtIO controller@interrupt")?;
+            config.irq = Some((controller.trim().to_owned(), number(interrupt.trim())? as usize));
+        } else {
+            let (key, value) = line.split_once(':').ok_or("invalid VirtIO property")?;
+            if key.trim() != "diskId" || config.disk_id.is_some() {
+                return Err(format!("unexpected VirtIO property {key:?}"));
+            }
+            config.disk_id = Some(value.trim().strip_prefix('"').and_then(|id| id.strip_suffix('"'))
+                .ok_or("expected quoted VirtIO disk ID")?.to_owned());
+        }
     }
-    let (controller, interrupt) = target.trim().split_once('@').ok_or("expected VirtIO controller@interrupt")?;
-    Ok(crate::virtio_block::Configuration { name: name.to_owned(), base,
-        target: controller.trim().to_owned(), interrupt: number(interrupt.trim())? as usize })
+    Ok(config)
 }
 
 fn sysbus_range(entry: &Entry, default_size: u32) -> Result<(u32, u32), String> {

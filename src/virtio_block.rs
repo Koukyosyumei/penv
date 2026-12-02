@@ -21,15 +21,21 @@ const DESC_WRITE: u16 = 2;
 pub(crate) struct Configuration {
     pub(crate) name: String,
     pub(crate) base: u32,
-    pub(crate) target: String,
-    pub(crate) interrupt: usize,
+    pub(crate) irq: Option<(String, usize)>,
+    pub(crate) disk_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Interrupt {
+    Gic(usize, usize),
+    Plic(usize, u32),
 }
 
 pub(crate) struct Device {
     pub(crate) name: String,
     pub(crate) base: u32,
-    pub(crate) slot: usize,
-    pub(crate) interrupt: usize,
+    pub(crate) interrupt: Option<Interrupt>,
+    disk_id: [u8; 20],
     state: State,
     image: Option<Image>,
     generation: u8,
@@ -127,9 +133,30 @@ impl Descriptor {
 impl Device {
     pub(crate) const SIZE: u32 = 0x200;
 
-    pub(crate) fn new(config: &Configuration, slot: usize) -> Self {
-        Self { name: config.name.clone(), base: config.base, slot, interrupt: config.interrupt,
+    pub(crate) fn new(config: &Configuration, interrupt: Option<Interrupt>, machine: &str) -> Self {
+        let default = format!("{machine}.{}", config.name);
+        let name = config.disk_id.as_deref().filter(|name| !name.is_empty()).unwrap_or(&default);
+        let mut disk_id = [0; 20];
+        if !name.is_ascii() {
+            crate::monitor_log::record(2, &format!("Disk Id ({name}) contains non-ASCII characters, they will be replaced with '?'"));
+        }
+        let mut encoded = name.chars().map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' });
+        for (slot, byte) in disk_id.iter_mut().zip(&mut encoded) {
+            *slot = byte;
+        }
+        if encoded.next().is_some() {
+            crate::monitor_log::record(2, &format!("Disk Id longer than {}, truncating it to '{}'", disk_id.len(), Self::id_text(&disk_id)));
+        }
+        Self { name: config.name.clone(), base: config.base, interrupt, disk_id,
             state: State::default(), image: None, generation: 0 }
+    }
+
+    fn id_text(id: &[u8; 20]) -> &str {
+        std::str::from_utf8(id).expect("disk ID is ASCII").trim_end_matches(char::from(0))
+    }
+
+    pub(crate) fn disk_id(&self) -> &str {
+        Self::id_text(&self.disk_id)
     }
 
     pub(crate) fn load_image(&mut self, path: &Path, persistent: bool) -> io::Result<()> {
@@ -181,7 +208,7 @@ impl Device {
             }
             0x44 if state.selected_queue == 0 => queue.ready = value & 1 != 0 && queue.size != 0,
             0x50 if value == 0 && queue.ready && state.status & 4 != 0 => {
-                if queue.consume(bus, self.image.as_mut())? {
+                if queue.consume(bus, self.image.as_mut(), &self.disk_id)? {
                     state.interrupt_status |= 1;
                 }
             }
@@ -209,7 +236,7 @@ impl Device {
 }
 
 impl Queue {
-    fn consume(&mut self, bus: &mut Bus, mut image: Option<&mut Image>) -> io::Result<bool> {
+    fn consume(&mut self, bus: &mut Bus, mut image: Option<&mut Image>, disk_id: &[u8; 20]) -> io::Result<bool> {
         let available = read16(bus, self.available.checked_add(2).ok_or_else(dma_error)?)?;
         let count = available.wrapping_sub(self.consumed);
         if u32::from(count) > self.size {
@@ -220,7 +247,7 @@ impl Queue {
             let entry = 4 + 2 * u64::from(u32::from(self.consumed) % self.size);
             let head = read16(bus, self.available.checked_add(entry).ok_or_else(dma_error)?)?;
             let descriptors = self.chain(bus, head)?;
-            let length = request(bus, image.as_deref_mut(), &descriptors)?;
+            let length = request(bus, image.as_deref_mut(), &descriptors, disk_id)?;
             let entry = 4 + 8 * u64::from(u32::from(self.completed) % self.size);
             let address = self.used.checked_add(entry).ok_or_else(dma_error)?;
             let used = bus.memory64(address, 8).ok_or_else(dma_error)?;
@@ -251,7 +278,7 @@ impl Queue {
     }
 }
 
-fn request(bus: &mut Bus, image: Option<&mut Image>, descriptors: &[Descriptor]) -> io::Result<u32> {
+fn request(bus: &mut Bus, image: Option<&mut Image>, descriptors: &[Descriptor], disk_id: &[u8; 20]) -> io::Result<u32> {
     let [header, data @ .., status] = descriptors else {
         return Err(io::Error::other("invalid VirtIO block request"));
     };
@@ -267,11 +294,34 @@ fn request(bus: &mut Bus, image: Option<&mut Image>, descriptors: &[Descriptor])
         (0 | 1, Some(image)) => transfer(bus, image, start, data, operation == 0)
             .map_or((1, 0), |bytes| (0, bytes)),
         (4, Some(image)) => (u8::from(image.flush().is_err()), 0),
+        (8, _) => write_disk_id(bus, data, disk_id).map_or((1, 0), |bytes| (0, bytes)),
         (0 | 1 | 4, None) => (1, 0),
         _ => (2, 0),
     };
     bus.memory64(status.address, 1).ok_or_else(dma_error)?[0] = reply;
     Ok(completed + 1)
+}
+
+fn write_disk_id(bus: &mut Bus, data: &[Descriptor], mut id: &[u8]) -> io::Result<u32> {
+    let capacity = data.iter().try_fold(0usize, |capacity, descriptor| {
+        if !descriptor.writable() || bus.ram64(descriptor.address, descriptor.size).is_none() {
+            return Err(dma_error());
+        }
+        capacity.checked_add(descriptor.size).ok_or_else(dma_error)
+    })?;
+    if capacity < id.len() {
+        return Err(dma_error());
+    }
+    let length = id.len() as u32;
+    for descriptor in data {
+        let count = id.len().min(descriptor.size);
+        bus.memory64(descriptor.address, count).ok_or_else(dma_error)?.copy_from_slice(&id[..count]);
+        id = &id[count..];
+        if id.is_empty() {
+            return Ok(length);
+        }
+    }
+    Err(dma_error())
 }
 
 fn transfer(bus: &mut Bus, image: &mut Image, start: u64, data: &[Descriptor], read: bool) -> io::Result<u32> {
@@ -313,4 +363,30 @@ fn read16(bus: &Bus, address: u64) -> io::Result<u16> {
 
 fn dma_error() -> io::Error {
     io::Error::other("invalid VirtIO DMA range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_id_returns_the_same_ascii_identifier_as_the_monitor() {
+        let config = Configuration { name: "blké".into(), base: 0x1000, irq: None, disk_id: None };
+        let device = Device::new(&config, None, "machine-0");
+        assert_eq!(device.disk_id(), "machine-0.blk?");
+
+        let mut bus = Bus::default();
+        bus.map_ram64(0, 0x1000).unwrap();
+        bus.memory64(0, 4).unwrap().copy_from_slice(&8u32.to_le_bytes());
+        let descriptors = [
+            Descriptor { address: 0, size: 16, flags: DESC_NEXT, next: 1 },
+            Descriptor { address: 32, size: 10, flags: DESC_NEXT | DESC_WRITE, next: 2 },
+            Descriptor { address: 64, size: 10, flags: DESC_NEXT | DESC_WRITE, next: 3 },
+            Descriptor { address: 96, size: 1, flags: DESC_WRITE, next: 0 },
+        ];
+        assert_eq!(request(&mut bus, None, &descriptors, &device.disk_id).unwrap(), 21);
+        assert_eq!(bus.ram64(32, 10).unwrap(), &device.disk_id[..10]);
+        assert_eq!(bus.ram64(64, 10).unwrap(), &device.disk_id[10..]);
+        assert_eq!(bus.ram64(96, 1).unwrap(), &[0]);
+    }
 }

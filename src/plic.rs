@@ -67,6 +67,14 @@ impl Plic {
         self
     }
 
+    pub(crate) fn validate_source(&self, source: u32) -> Result<(), String> {
+        if (1..=self.sources).contains(&source) {
+            Ok(())
+        } else {
+            Err(format!("PLIC source {source} is out of range"))
+        }
+    }
+
     pub fn set_line(&mut self, source: u32, asserted: bool) {
         if source == 0 || source > self.sources {
             return;

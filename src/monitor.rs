@@ -1078,8 +1078,10 @@ enum Action {
     XadcSource(String, String, u16, u32),
     CosimulationOverlay(crate::cosimulation::Configuration),
     VirtioBlockOverlay(crate::virtio_block::Configuration),
+    VirtioBlockDiskId(String),
     VirtioBlockImage(String, Asset, PathBuf, bool),
     CosimulationLibrary(String, Asset, PathBuf),
+    CosimulationInactiveLibrary(String),
     XadcVoltage(String, String, f64),
     ArmStm32UartOverlay(crate::bus::ArmStm32Uart),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
@@ -2524,7 +2526,12 @@ fn run_commands<'a>(
             }
             Action::ArmStm32UartOverlay(settings) =>
                 machine.bus.map_arm_stm32_uart(settings).map(|()| None),
-            Action::VirtioBlockOverlay(config) => machine.bus.map_virtio_block(config).map(|()| None),
+            Action::VirtioBlockOverlay(config) => machine.bus
+                .map_virtio_block(config, session.selected_machine().unwrap_or("machine-0")).map(|()| None),
+            Action::VirtioBlockDiskId(target) => {
+                let id = machine.bus.virtio_block_disk_id(target).ok_or("unknown VirtIO block device")?;
+                writeln!(output.reply(), "{id}").map(|()| None).map_err(|error| error.to_string())
+            }
             Action::VirtioBlockImage(target, asset, root, persistent) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 machine.bus.load_virtio_block_image(target, &path, *persistent).map(|()| None)
@@ -2533,6 +2540,13 @@ fn run_commands<'a>(
             Action::CosimulationLibrary(target, asset, root) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
                 machine.bus.connect_cosimulation(target, &path).map(|()| None)
+            }
+            Action::CosimulationInactiveLibrary(target) => {
+                let target = target.trim_start_matches("sysbus.");
+                if !machine.bus.cosimulation.iter().any(|device| device.name == target) {
+                    return Err(format!("unknown co-simulation peripheral {target:?}"));
+                }
+                Ok(None)
             }
             Action::XadcSource(parent, name, channel, microvolts) => machine.bus.xilinx_xadc_mut(parent)?
                 .attach_source(name.clone(), *channel, *microvolts).map(|()| None),
@@ -6888,6 +6902,7 @@ fn execute(
             monitor_string(resolve(arguments)?).ok_or("expected quoted ATAG boot arguments")?,
             crate::parse_address(resolve(size)?)?, crate::parse_address(resolve(address)?)?,
         )),
+        [target, "DiskId"] => Some(Action::VirtioBlockDiskId(resolve(target)?.into())),
         [target, "LoadImage", file, persistent @ ..] if persistent.len() <= 1 => {
             let file = monitor_path_token(resolve(file)?).ok_or("expected @disk-image path")?;
             let persistent = persistent.first().map(|value| resolve(value)
@@ -6898,7 +6913,10 @@ fn execute(
             let file = monitor_path_token(resolve(file)?).ok_or("expected @co-simulation library path")?;
             Some(Action::CosimulationLibrary(resolve(target)?.into(), Asset::new(file, script), root.to_owned()))
         }
-        [_, "SimulationFilePathWindows" | "SimulationFilePathMacOS", _] if cfg!(target_os = "linux") => None,
+        [target, "SimulationFilePathWindows" | "SimulationFilePathMacOS", file] if cfg!(target_os = "linux") => {
+            monitor_path_token(resolve(file)?).ok_or("expected @co-simulation library path")?;
+            Some(Action::CosimulationInactiveLibrary(resolve(target)?.into()))
+        }
         ["machine", "CFIFlashFromFile", file, address, name, options @ ..] if options.len() <= 3 => {
             use crate::dma_engine::Width;
             let file = monitor_path_token(resolve(file)?).ok_or("expected @flash-image")?;
@@ -8243,7 +8261,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockImage(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)

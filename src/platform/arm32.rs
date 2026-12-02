@@ -488,7 +488,7 @@ pub(super) fn construct(
                 machine.bus.map_zynq7000_slcr(Slcr::new(base, [Some(cpu0), slot("cpu1")?]))?;
             }
             "Storage.VirtIOBlockDevice" => {
-                machine.bus.map_virtio_block(&super::virtio_block_configuration(&entry.name, entry.registration.as_deref(), &entry.body)?)?;
+                machine.bus.map_virtio_block(&super::virtio_block_configuration(&entry.name, entry.registration.as_deref(), &entry.body)?, "machine-0")?;
             }
             "CoSimulated.CoSimulatedPeripheral" => {
                 machine.bus.map_cosimulation(&super::cosimulation_configuration(&entry.name, entry.registration.as_deref(), &entry.body)?)?;

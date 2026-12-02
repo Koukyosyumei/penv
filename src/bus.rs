@@ -4753,16 +4753,38 @@ impl Bus {
         }
     }
 
-    pub(crate) fn map_virtio_block(&mut self, config: &crate::virtio_block::Configuration) -> Result<(), String> {
+    pub(crate) fn map_virtio_block(&mut self, config: &crate::virtio_block::Configuration, machine: &str) -> Result<(), String> {
+        use crate::virtio_block::Interrupt;
         self.check_peripheral_range(config.base, crate::virtio_block::Device::SIZE)?;
-        let &slot = self.arm_gic_names.get(&config.target)
-            .ok_or_else(|| format!("unknown VirtIO interrupt controller {:?}", config.target))?;
-        let (gic, _) = self.arm_gic_for_cpu(slot).ok_or("VirtIO interrupt controller has no CPU")?;
-        if config.interrupt >= gic.shared_interrupt_count() || self.virtio_block.iter().any(|device| device.name == config.name) {
-            return Err("invalid or duplicate VirtIO block configuration".into());
+        if self.virtio_block.iter().any(|device| device.name == config.name) {
+            return Err("duplicate VirtIO block configuration".into());
         }
-        self.virtio_block.push(crate::virtio_block::Device::new(config, slot));
+        let interrupt = match &config.irq {
+            None => None,
+            Some((target, line)) => {
+                let line = *line;
+                if let Some(index) = self.plic_index(target) {
+                    let source = u32::try_from(line).map_err(|_| "VirtIO PLIC source is out of range")?;
+                    self.plics[index].1.validate_source(source)?;
+                    Some(Interrupt::Plic(index, source))
+                } else {
+                    let &slot = self.arm_gic_names.get(target)
+                        .ok_or_else(|| format!("unknown VirtIO interrupt controller {target:?}"))?;
+                    let (gic, _) = self.arm_gic_for_cpu(slot).ok_or("VirtIO interrupt controller has no CPU")?;
+                    if line >= gic.shared_interrupt_count() {
+                        return Err("VirtIO GIC interrupt is out of range".into());
+                    }
+                    Some(Interrupt::Gic(slot, line))
+                }
+            }
+        };
+        self.virtio_block.push(crate::virtio_block::Device::new(config, interrupt, machine));
         Ok(())
+    }
+
+    pub(crate) fn virtio_block_disk_id(&self, name: &str) -> Option<&str> {
+        self.virtio_block.iter().find(|device| device.name == name.trim_start_matches("sysbus."))
+            .map(crate::virtio_block::Device::disk_id)
     }
 
     pub(crate) fn load_virtio_block_image(&mut self, name: &str, path: &Path, persistent: bool) -> Result<(), String> {
@@ -4775,9 +4797,15 @@ impl Bus {
 
     fn refresh_virtio_block_irq(&mut self, index: usize) {
         let device = &self.virtio_block[index];
-        let (slot, line, level) = (device.slot, device.interrupt, device.irq());
-        if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
-            gic.set_shared(line, level);
+        let level = device.irq();
+        match device.interrupt {
+            Some(crate::virtio_block::Interrupt::Gic(slot, line)) => {
+                if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                    gic.set_shared(line, level);
+                }
+            }
+            Some(crate::virtio_block::Interrupt::Plic(index, source)) => self.plics[index].1.set_line(source, level),
+            None => {}
         }
     }
 

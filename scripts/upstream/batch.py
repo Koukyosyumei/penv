@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from live import LiveEndpoint
 
 # These suites launch host services or invoke the upstream runner recursively.
-HOST_SUITES = {"tests/peripherals/VirtIO.robot", "tests/tools/renode-test.robot",
+HOST_SUITES = {"tests/tools/renode-test.robot",
                "tests/network-logging/network-logging.robot"}
 EXTERNAL_INPUTS = {
     "tests/unit-tests/riscv-isa-tests.robot": ("RISCV_TESTS_PATH", "/riscv-tests/isa"),
