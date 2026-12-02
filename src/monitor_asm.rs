@@ -104,7 +104,7 @@ pub(crate) fn assemble_source(
     let has_data = instructions.iter().any(|line| {
         let syntax = unquoted_assembly(line);
         let instruction = syntax.split_once(':').map_or(syntax.as_str(), |(_, text)| text.trim_start());
-        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".string" | ".align" | ".balign"))
+        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".string" | ".align" | ".balign" | ".fill"))
     });
     let labels: std::collections::HashSet<_> = instructions.iter()
         .filter_map(|line| {
@@ -238,6 +238,19 @@ fn unsupported_assembly_directive(instruction: &str, thumb: bool) -> bool {
             .is_some_and(|alignment| alignment <= 12 && words.next().is_none()),
         Some(".balign") => !words.next().and_then(|word| word.parse::<u32>().ok())
             .is_some_and(|alignment| alignment <= 4096 && alignment.is_power_of_two() && words.next().is_none()),
+        Some(".fill") => {
+            let mut fields = instruction[".fill".len()..].split(',').map(str::trim);
+            let number = |field: &str| {
+                let field = field.strip_prefix('(').and_then(|field| field.strip_suffix(')')).unwrap_or(field);
+                crate::parse_address64(field.trim()).ok()
+            };
+            let count = fields.next().and_then(number);
+            let width = fields.next().map(number).unwrap_or(Some(1));
+            let value = fields.next().map(number).unwrap_or(Some(0));
+            fields.next().is_some() || value.is_none() || !count.zip(width).is_some_and(|(count, width)| {
+                (1..=8).contains(&width) && count.checked_mul(width).is_some_and(|bytes| bytes <= 65_536)
+            })
+        }
         _ => true,
     }
 }
