@@ -2850,9 +2850,8 @@ impl Cpu {
                         *pc = vector;
                         return Ok(Step::Trap);
                     }
-                    if !target.is_multiple_of(width as u32) {
-                        return Err(format!("unaligned ARM exclusive access at {target:#010x}"));
-                    }
+                    // Renode's AArch32 exclusive helpers use ordinary guest
+                    // loads and stores at the original byte address.
                     let physical = self.guest_address(bus, slot, target, access)?;
                     if load {
                         registers[rd] = self.load(bus, slot, target, width.min(4))?;
