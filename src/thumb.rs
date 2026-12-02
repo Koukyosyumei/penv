@@ -562,6 +562,30 @@ impl Thumb {
         self.active_exception == 0 && self.thread_unprivileged
     }
 
+    pub(crate) fn monitor_stack_register(
+        &mut self, process: bool, secure: Option<bool>, value: Option<u32>, r: &mut [u32; 32],
+    ) -> Result<Option<u32>, String> {
+        if secure.is_some() && !self.trustzone {
+            return Err("banked stack registers require TrustZone".into());
+        }
+        if secure.is_some_and(|secure| secure != self.secure) {
+            let bank = &mut self.inactive_security_bank;
+            let target = if process { &mut bank.psp } else { &mut bank.msp };
+            if let Some(value) = value {
+                *target = value & !3;
+                return Ok(None);
+            }
+            return Ok(Some(*target));
+        }
+        let register = if process { 9 } else { 8 };
+        if let Some(value) = value {
+            self.system_write(register, value, r);
+            Ok(None)
+        } else {
+            Ok(self.system_read(register, r))
+        }
+    }
+
     pub(crate) fn system_read(&self, register: u32, r: &[u32; 32]) -> Option<u32> {
         let ipsr = u32::from(self.active_exception);
         Some(match register {
@@ -589,6 +613,8 @@ impl Thumb {
             10 | 11 if self.cortex_m33 || self.armv81m => {
                 if self.unprivileged() { 0 } else if register == 10 { self.msplim } else { self.psplim }
             }
+            0x88 if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msp,
+            0x89 if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psp,
             0x8a if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msplim,
             0x8b if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psplim,
             16 => u32::from(self.interrupts_masked),
@@ -614,6 +640,8 @@ impl Thumb {
                     if register == 10 { self.msplim = value & !7; } else { self.psplim = value & !7; }
                 }
             }
+            0x88 if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msp = value & !3,
+            0x89 if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psp = value & !3,
             0x8a if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.msplim = value & !7,
             0x8b if self.secure_state() && !self.unprivileged() => self.inactive_security_bank.psplim = value & !7,
             16 => self.interrupts_masked = value & 1 != 0,

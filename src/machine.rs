@@ -1064,6 +1064,16 @@ impl Machine {
             if thumb.thumb2 && let Some(result) = thumb.monitor_fp_register(&register, value) {
                 return result;
             }
+            if let Some(secure) = match register.as_str() {
+                "mspcurr" | "pspcurr" => Some(None),
+                "msps" | "psps" => Some(Some(true)),
+                "mspns" | "pspns" => Some(Some(false)),
+                _ => None,
+            } {
+                let value = value.map(u32::try_from).transpose().map_err(|_| "register value exceeds Cortex-M width")?;
+                return thumb.monitor_stack_register(register.starts_with('p'), secure, value, &mut hart.registers)
+                    .map(|value| value.map(u64::from));
+            }
             let system = match register.as_str() {
                 "apsr" => Some(0),
                 "ipsr" => Some(5),
