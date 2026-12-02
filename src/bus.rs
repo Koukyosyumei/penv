@@ -710,6 +710,7 @@ pub struct Bus {
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
+    pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
     pub(crate) opentitan_entropy: Vec<crate::opentitan_entropy::Source>,
     pub(crate) opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
     pub(crate) opentitan_key_managers: Vec<OpenTitanKeyManagerMapping>,
@@ -4178,6 +4179,7 @@ impl Bus {
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
+            || self.opentitan_edns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_edn::Device::SIZE))
             || self.opentitan_entropy.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_entropy::Source::SIZE))
             || self.opentitan_csrngs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_csrng::Csrng::SIZE))
             || self.opentitan_key_managers.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_key_manager::KeyManager::SIZE))
@@ -4807,6 +4809,31 @@ impl Bus {
             && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
             plic.set_line(*source, device.interrupt());
         }
+    }
+
+    pub(crate) fn map_opentitan_edn(&mut self, device: crate::opentitan_edn::Device) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_edn::Device::SIZE)?;
+        self.opentitan_edns.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_edn_interrupts(&mut self, index: usize) {
+        let edn = &self.opentitan_edns[index];
+        let active = edn.active_interrupts();
+        for (bit, route) in edn.routes[..2].iter().enumerate() {
+            let Some((name, irq)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*irq, active & (1 << bit) != 0);
+            }
+        }
+    }
+
+    fn write_opentitan_csrng(&mut self, index: usize, offset: u32, value: u32) {
+        let csrng = &mut self.opentitan_csrngs[index];
+        let entropy = self.opentitan_entropy.iter().position(|source| source.name == csrng.entropy_source);
+        csrng.write(offset, value, || entropy.and_then(|index| self.opentitan_entropy[index].hardware_seed()));
+        if let Some(index) = entropy { self.sync_opentitan_entropy_interrupts(index); }
+        self.sync_opentitan_csrng_interrupts(index);
     }
 
     pub(crate) fn map_opentitan_entropy(&mut self, device: crate::opentitan_entropy::Source) -> Result<(), String> {
@@ -6589,6 +6616,9 @@ impl Bus {
         }
         if let Some(device) = self.opentitan_hmacs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_hmac::Hmac::SIZE).then(|| device.base + offset);
+        }
+        if let Some(device) = self.opentitan_edns.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_edn::Device::SIZE).then(|| device.base + offset);
         }
         if let Some(device) = self.opentitan_entropy.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_entropy::Source::SIZE).then(|| device.base + offset);
@@ -12377,6 +12407,10 @@ impl Bus {
             .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_edns.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
+            return Ok(value);
+        }
         if let Some((index, offset)) = self.opentitan_entropy.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, N).map(|offset| (index, offset))) {
             let value = self.opentitan_entropy[index].read(offset);
@@ -14388,6 +14422,16 @@ impl Bus {
             self.sync_opentitan_hmac_interrupt(index);
             return Ok(());
         }
+        if let Some((index, offset)) = self.opentitan_edns.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
+            let edn = &mut self.opentitan_edns[index];
+            if let Some(command) = edn.write(offset, value)
+                && let Some(csrng) = self.opentitan_csrngs.iter().position(|csrng| csrng.name == edn.csrng) {
+                self.write_opentitan_csrng(csrng, 0x18, command);
+            }
+            self.sync_opentitan_edn_interrupts(index);
+            return Ok(());
+        }
         if let Some((index, offset)) = self.opentitan_entropy.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             self.opentitan_entropy[index].write(offset, value);
@@ -14396,11 +14440,7 @@ impl Bus {
         }
         if let Some((index, offset)) = self.opentitan_csrngs.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
-            let csrng = &mut self.opentitan_csrngs[index];
-            let entropy = self.opentitan_entropy.iter().position(|source| source.name == csrng.entropy_source);
-            csrng.write(offset, value, || entropy.and_then(|index| self.opentitan_entropy[index].hardware_seed()));
-            if let Some(index) = entropy { self.sync_opentitan_entropy_interrupts(index); }
-            self.sync_opentitan_csrng_interrupts(index);
+            self.write_opentitan_csrng(index, offset, value);
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()

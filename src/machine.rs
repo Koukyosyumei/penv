@@ -2474,6 +2474,11 @@ impl Machine {
                 self.bus.opentitan_hmacs[index].reset();
                 self.bus.sync_opentitan_hmac_interrupt(index);
             }
+            for index in 0..self.bus.opentitan_edns.len() {
+                if skip.contains(&self.bus.opentitan_edns[index].name) { continue; }
+                self.bus.opentitan_edns[index].reset();
+                self.bus.sync_opentitan_edn_interrupts(index);
+            }
             for index in 0..self.bus.opentitan_entropy.len() {
                 if skip.contains(&self.bus.opentitan_entropy[index].name) { continue; }
                 self.bus.opentitan_entropy[index].reset();

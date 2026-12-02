@@ -23,6 +23,7 @@ pub mod svd;
 pub mod opentitan_aes;
 pub mod opentitan_aon_timer;
 pub mod opentitan_csrng;
+pub mod opentitan_edn;
 pub mod opentitan_entropy;
 pub mod opentitan_flash;
 pub mod opentitan_gpio;

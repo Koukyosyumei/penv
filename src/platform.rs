@@ -958,6 +958,27 @@ fn load_platform(
                 }
                 machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
             }
+            "Miscellaneous.OpenTitan_EntropyDistributionNetwork" => {
+                let mut csrng = None;
+                let mut routes = [const { None }; 4];
+                let signals = ["CommandRequestDone", "FatalError", "RecoverableAlert", "FatalAlert"];
+                for (_, line) in &entry.body {
+                    if let Some(name) = line.strip_prefix("cryptoRandomGenerator:") {
+                        if csrng.replace(name.trim()).is_some() { return Err(entry.error("duplicate EDN generator")); }
+                        continue;
+                    }
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected EDN output route"))?;
+                    let index = signals.iter().position(|name| *name == signal.trim())
+                        .ok_or_else(|| entry.error("unknown EDN output"))?;
+                    if routes[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate EDN output route"));
+                    }
+                }
+                let csrng = csrng.ok_or_else(|| entry.error("missing EDN cryptoRandomGenerator"))?;
+                let mut device = crate::opentitan_edn::Device::new(entry.name.clone(), entry.address()?, csrng.into());
+                device.routes = routes;
+                machine.bus.map_opentitan_edn(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_EntropySource" => {
                 let mut device = crate::opentitan_entropy::Source::new(entry.name.clone(), entry.address()?);
                 let signals = ["EsEntropyValidIRQ", "EsHealthTestFailedIRQ", "EsObserveFifoReadyIRQ",
