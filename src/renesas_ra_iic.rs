@@ -285,6 +285,46 @@ impl Iic {
         self.regs[9] = (self.regs[9] & !(START | RECEIVE | END | TRANSMIT)) | STOP;
     }
 
+    fn select_target(&mut self, frame: u8) -> bool {
+        let address = frame >> 1;
+        self.state = if frame & 1 == 0 { State::Write(address) } else { State::Read(address, false) };
+        if let Some(target) = self.devices.get_mut(&address) {
+            target.start(frame & 1 != 0);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn end_transfer(&mut self) {
+        self.finish_write();
+        self.state = State::Idle;
+    }
+
+    pub(crate) fn read_target(&mut self) -> u8 {
+        match self.state {
+            State::Read(address, _) => self.devices.get_mut(&address).map_or(0, Target::read),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn write_target(&mut self, value: u8) -> bool {
+        match self.state {
+            State::Idle => return self.select_target(value),
+            State::Write(address) => {
+                if let Some(target) = self.devices.get_mut(&address) {
+                    self.sensor_irq = target.write(value).or(self.sensor_irq);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn take_sensor_irq(&mut self) -> Option<usize> {
+        self.sensor_irq.take()
+    }
+
     fn select_address(&mut self, value: u8) {
         let address = value >> 1;
         if let Some(device) = self.devices.get_mut(&address) {
@@ -311,7 +351,7 @@ impl Iic {
                 self.pending_address = Some((remaining - 1, value));
             }
         }
-        if let Some(event) = self.sensor_irq.take() {
+        if let Some(event) = self.take_sensor_irq() {
             drive(event, true);
             drive(event, false);
         }

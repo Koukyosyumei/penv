@@ -21,6 +21,7 @@ pub(crate) struct Sci {
     pending: u8,
     irq_delay: u32,
     ra6: Option<[u8; 0x20]>,
+    iic: Option<Box<crate::renesas_ra_iic::Iic>>,
 }
 
 impl Sci {
@@ -36,14 +37,24 @@ impl Sci {
             pending: 0,
             irq_delay: 0,
             ra6: None,
+            iic: None,
         }
     }
 
     pub(crate) fn new_ra6(base: u32, name: String, routes: [Option<usize>; 3]) -> Self {
         let mut sci = Self::new(base, name, routes);
         sci.ra6 = Some([0; 0x20]);
+        sci.iic = Some(Box::new(crate::renesas_ra_iic::Iic::new(base, sci.name.clone(), [None; 4])));
         sci.reset();
         sci
+    }
+
+    pub(crate) fn iic(&mut self) -> Option<&mut crate::renesas_ra_iic::Iic> {
+        self.iic.as_deref_mut()
+    }
+
+    fn iic_mode(&self) -> bool {
+        self.ra6.as_ref().is_some_and(|regs| regs[0] & 0x80 == 0 && regs[9] & 1 != 0)
     }
 
     pub(crate) fn supports_access(&self, address: u32, width: usize) -> bool {
@@ -63,6 +74,10 @@ impl Sci {
         self.input.clear();
         self.pending = 0;
         self.irq_delay = 0;
+        if let Some(iic) = self.iic() {
+            iic.reset();
+            iic.reset_sensors();
+        }
         if let Some(registers) = &mut self.ra6 {
             registers.fill(0);
             registers[1] = 0xff;
@@ -108,6 +123,9 @@ impl Sci {
                 self.update_interrupts();
             }
         }
+        if let Some(event) = self.iic().and_then(crate::renesas_ra_iic::Iic::take_sensor_irq) {
+            pulse(event);
+        }
         let pending = std::mem::take(&mut self.pending);
         for (index, route) in self.routes.iter().enumerate() {
             if pending & (1 << index) != 0
@@ -121,6 +139,9 @@ impl Sci {
     pub(crate) fn read(&mut self, address: u32) -> u32 {
         if let Some(registers) = &self.ra6 {
             let offset = (address - self.base) as usize;
+            if self.iic_mode() && matches!(offset, 5 | 0x10) {
+                return self.iic().map_or(0, |iic| u32::from(iic.read_target()));
+            }
             return match offset {
                 4 => u32::from(registers[4] & 0x38) | 0x84 | (u32::from(!self.input.is_empty()) << 6),
                 5 | 0x10 => {
@@ -175,6 +196,9 @@ impl Sci {
 
     fn write_ra6(&mut self, offset: u32, value: u8, step_hz: u32) -> Option<u8> {
         let uart = self.uart_mode();
+        if self.iic_mode() && self.write_ra6_iic(offset, value) {
+            return None;
+        }
         let registers = self.ra6.as_mut().unwrap();
         match offset {
             1 if registers[2] & (RA6_RECEIVE | RA6_TRANSMIT) != 0 => {}
@@ -204,11 +228,74 @@ impl Sci {
         }
         None
     }
+    fn write_ra6_iic(&mut self, offset: u32, value: u8) -> bool {
+        let control = self.ra6.as_ref().unwrap()[2];
+        let registers = self.ra6.as_mut().unwrap();
+        match offset {
+            3 | 0xe => {
+                registers[0xb] &= !8;
+                let ack = self.iic().is_some_and(|iic| iic.write_target(value));
+                if !ack {
+                    self.ra6.as_mut().unwrap()[0xc] |= 1;
+                }
+                if control & RA6_TRANSMIT_IRQ != 0 {
+                    self.pending |= 2;
+                }
+            }
+            0xa => {
+                registers[0xa] = value & 3;
+                if value & 0x20 != 0 && control & RA6_TRANSMIT_IRQ != 0 {
+                    self.pending |= 2;
+                }
+            }
+            0xb => {
+                let request = value & 7;
+                registers[0xb] = value & 0xf0 | registers[0xb] & value & 8;
+                if request.is_power_of_two() {
+                    registers[0xb] |= 8;
+                    registers[0xc] = 0;
+                    if let Some(iic) = self.iic() {
+                        iic.end_transfer();
+                    }
+                    if control & RA6_TRANSMIT_END_IRQ != 0 {
+                        self.pending |= 4;
+                    }
+                }
+            }
+            0xc => {}
+            _ => return false,
+        }
+        true
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ra6_simple_iic_reads_a_sensor_and_signals_bus_conditions() {
+        let mut sci = Sci::new_ra6(0, "sci0".into(), [None, Some(11), Some(12)]);
+        sci.iic().unwrap().attach_hs3001(0x44, "sensor".into()).unwrap();
+        let mut events = Vec::new();
+        let clocks = 10_000;
+        sci.write(9, 1, clocks);
+        sci.write(2, u32::from(RA6_TRANSMIT_IRQ | RA6_TRANSMIT_END_IRQ), clocks);
+        sci.write(0xb, 0x51, clocks);
+        assert_eq!(sci.read(0xb), 0x58);
+        sci.tick(|event| events.push(event));
+        sci.write(3, 0x89, clocks);
+        sci.tick(|event| events.push(event));
+        assert_eq!(sci.read(0xc), 0);
+        assert_eq!(sci.read(0xb), 0x50);
+        assert_eq!(events, [12, 11]);
+        let bytes = std::array::from_fn::<_, 4, _>(|_| sci.read(5) as u8);
+        assert_eq!(bytes, crate::stm32f1_i2c::Hs3001::default().measurement());
+        sci.write(0xb, 0x54, clocks);
+        sci.write(3, 0x91, clocks);
+        assert_eq!(sci.read(0xc), 1);
+    }
 
     #[test]
     fn ra6_byte_registers_drive_uart_interrupts() {

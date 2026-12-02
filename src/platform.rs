@@ -1516,14 +1516,14 @@ fn load_platform(
             "Memory.GenericI2cEeprom" => i2c_eeproms.push(entry),
             "Sensors.HS3001" | "Sensors.ZMOD4xxx" | "Sensors.ICP_101xx" | "Sensors.ICM20948" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
                 .is_some_and(|parent| entries.iter().any(|device| device.name == parent
-                    && device.model == "I2C.RenesasRA_IIC")) =>
+                    && matches!(device.model.as_str(), "I2C.RenesasRA_IIC" | "SCI.RenesasRA6M5_SCI"))) =>
             renesas_iic_sensors.push(entry),
             "Sensors.AK09916" if entries.iter().any(|sensor|
                 sensor.model == "Sensors.ICM20948" && entry.registration.as_deref()
                     .and_then(|value| value.split_whitespace().next()) == Some(sensor.name.as_str())
                     && sensor.registration.as_deref().and_then(|value| value.split_whitespace().next())
                         .is_some_and(|parent| entries.iter().any(|device| device.name == parent
-                            && device.model == "I2C.RenesasRA_IIC"))) =>
+                            && matches!(device.model.as_str(), "I2C.RenesasRA_IIC" | "SCI.RenesasRA6M5_SCI")))) =>
                 renesas_iic_aux_sensors.push(entry),
             "I2C.SHT45" | "I2C.BME280" | "Sensors.LIS2DW12" => i2c_sensors.push(entry),
             "Timers.STM32F4_RTC" => {
