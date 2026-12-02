@@ -618,6 +618,7 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    apollo4_timers: Vec<crate::apollo4_timer::Timer>,
     apollo4_rtcs: Vec<crate::apollo4_rtc::Rtc>,
     apollo4_ioms: Vec<crate::apollo4_iom::Controller>,
     apollo4_gpios: Vec<crate::apollo4_gpio::Gpio>,
@@ -4519,6 +4520,7 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::apollo4_timer::Timer::SIZE))
             || self.apollo4_rtcs.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::apollo4_rtc::Rtc::SIZE))
             || self.apollo4_ioms.iter().any(|iom| overlaps_range(start, end, iom.base, crate::apollo4_iom::Controller::SIZE))
             || self.apollo4_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::apollo4_gpio::Gpio::SIZE))
@@ -6880,6 +6882,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(timer) = self.apollo4_timers.iter().find(|timer| timer.name == bare) {
+            return (offset < crate::apollo4_timer::Timer::SIZE).then(|| timer.base + offset);
+        }
         if let Some(rtc) = self.apollo4_rtcs.iter().find(|rtc| rtc.name == bare) {
             return (offset < crate::apollo4_rtc::Rtc::SIZE).then(|| rtc.base + offset);
         }
@@ -7606,6 +7611,12 @@ impl Bus {
         if let Some(handler) = self.semihosting.as_mut() {
             handler.reset();
         }
+        if !self.apollo4_timers.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for timer in &mut self.apollo4_timers {
+                timer.reset(now);
+            }
+        }
         if !self.apollo4_rtcs.is_empty() {
             let now = self.monitor_time_ns(self.uart_clock_step);
             for rtc in &mut self.apollo4_rtcs {
@@ -7817,6 +7828,9 @@ impl Bus {
         {
             let samples = ports.map(|base| self.nrf_gpio_sample(base));
             self.nrf_peripherals[index].gpiote_sample(samples);
+        }
+        if !self.apollo4_timers.is_empty() {
+            self.tick_apollo4_timers();
         }
         if !self.apollo4_rtcs.is_empty() {
             let now = self.monitor_time_ns(self.uart_clock_step);
@@ -10480,6 +10494,39 @@ impl Bus {
         )
     }
 
+    pub(crate) fn map_apollo4_timer(&mut self, timer: crate::apollo4_timer::Timer) -> Result<(), String> {
+        self.check_peripheral_range(timer.base, crate::apollo4_timer::Timer::SIZE)?;
+        self.apollo4_timers.push(timer);
+        Ok(())
+    }
+
+    fn tick_apollo4_timers(&mut self) {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        let mut changed = false;
+        for timer in &mut self.apollo4_timers {
+            changed |= timer.advance(now);
+        }
+        if changed {
+            self.refresh_apollo4_timer_irqs();
+        }
+    }
+
+    fn refresh_apollo4_timer_irqs(&mut self) {
+        if let Some(nvic) = &mut self.nvic {
+            let mut lines = [None; 256];
+            for timer in &self.apollo4_timers {
+                for &(channel, line) in &timer.routes {
+                    *lines[usize::from(line)].get_or_insert(false) |= timer.irq(channel);
+                }
+            }
+            for (line, level) in lines.into_iter().enumerate() {
+                if let Some(level) = level {
+                    nvic.set_external_level(line as u16, level);
+                }
+            }
+        }
+    }
+
     pub(crate) fn map_apollo4_rtc(&mut self, rtc: crate::apollo4_rtc::Rtc) -> Result<(), String> {
         self.check_peripheral_range(rtc.base, crate::apollo4_rtc::Rtc::SIZE)?;
         self.apollo4_rtcs.push(rtc);
@@ -10533,9 +10580,13 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn apollo4_gpio_nvic_lines(&self) -> usize {
-        self.apollo4_gpios.iter().flat_map(|gpio| gpio.routes.iter().flatten())
-            .map(|&line| usize::from(line) + 1).max().unwrap_or(0)
+    pub(crate) fn apollo4_nvic_lines(&self) -> usize {
+        self.apollo4_gpios.iter().flat_map(|gpio| gpio.routes.iter().flatten().copied())
+            .chain(self.apollo4_timers.iter().flat_map(|timer| timer.routes.iter().map(|&(_, line)| line)))
+            .chain(self.apollo4_rtcs.iter().map(|rtc| rtc.line))
+            .chain(self.apollo4_ioms.iter().map(|iom| iom.line))
+            .chain(self.apollo4_adcs.iter().map(|adc| adc.line))
+            .map(|line| usize::from(line) + 1).max().unwrap_or(0)
     }
 
     pub(crate) fn drive_apollo4_gpio(&mut self, name: &str, pin: u32, high: bool) -> Option<Result<(), String>> {
@@ -12316,6 +12367,13 @@ impl Bus {
             return Ok(*value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.apollo4_timers.iter().enumerate()
+                .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset)))
+        {
+            self.tick_apollo4_timers();
+            return Ok(self.apollo4_timers[index].read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.apollo4_rtcs.iter().enumerate()
                 .find_map(|(index, rtc)| rtc.offset(address).map(|offset| (index, offset)))
         {
@@ -13862,6 +13920,16 @@ impl Bus {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.apollo4_timers.iter().enumerate()
+                .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.tick_apollo4_timers();
+            self.apollo4_timers[index].write(offset, value, now);
+            self.refresh_apollo4_timer_irqs();
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

@@ -1648,6 +1648,11 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "Timers.AmbiqApollo4_Timer" if cortex_m => {
+                let routes = apollo4_timer_routes(entry, &entries)?;
+                let timer = crate::apollo4_timer::Timer::new(entry.address()?, entry.name.clone(), routes);
+                machine.bus.map_apollo4_timer(timer).map_err(|error| entry.error(&error))?;
+            }
             "Timers.AmbiqApollo4_RTC" if cortex_m => {
                 let irq = apollo4_single_irq(entry, &entries)?;
                 let rtc = crate::apollo4_rtc::Rtc::new(entry.address()?, entry.name.clone(), irq);
@@ -3270,7 +3275,7 @@ fn load_platform(
         }
         let nvic_lines = (irq_lines as usize).max(machine.bus.renesas_icu_output_count())
             .max(machine.bus.samd5_uart_nvic_lines())
-            .max(machine.bus.apollo4_gpio_nvic_lines());
+            .max(machine.bus.apollo4_nvic_lines());
         machine.bus.nvic.as_mut().unwrap().set_external_lines(nvic_lines);
         if let Some(controller) = nvic.filter(|controller| controller.registration.is_some()) {
             machine.bus.set_nvic_name(controller.name.clone());
@@ -4299,10 +4304,52 @@ pub(crate) fn has_empty_time_provider(entry: &Entry) -> bool {
     })
 }
 
+fn apollo4_timer_routes(entry: &Entry, entries: &[Entry]) -> Result<Vec<(usize, u8)>, String> {
+    let mut routes = Vec::new();
+    for (_, wire) in &entry.body {
+        let (source, targets) = wire.split_once("->")
+            .ok_or_else(|| entry.error("expected Apollo4 timer interrupt route"))?;
+        let channel = usize::from(irq_index(source.trim(), 16).map_err(|error| entry.error(&error))?);
+        for destination in targets.split('|') {
+            let (target, pin) = destination.trim().split_once('@')
+                .ok_or_else(|| entry.error("expected interrupt receiver and input"))?;
+            let receiver = entries.iter().find(|device| device.name == target.trim())
+                .ok_or_else(|| entry.error("unknown Apollo4 timer interrupt receiver"))?;
+            let line = match receiver.model.as_str() {
+                "IRQControllers.NVIC" => irq_index(pin.trim(), 256).map_err(|error| entry.error(&error))?,
+                "Miscellaneous.CombinedInput" => {
+                    let mut inputs = None;
+                    let mut output = None;
+                    for (_, line) in &receiver.body {
+                        if let Some(value) = line.strip_prefix("numberOfInputs:") {
+                            inputs = Some(number(value.trim()).map_err(|error| receiver.error(&error))?);
+                        } else if line.trim_start().starts_with("->") {
+                            output = Some(line.trim_start());
+                        }
+                    }
+                    let inputs = inputs.ok_or_else(|| receiver.error("missing combined input count"))?;
+                    let _ = irq_index(pin.trim(), inputs).map_err(|error| entry.error(&error))?;
+                    let output = output.ok_or_else(|| receiver.error("missing combined input output"))?;
+                    apollo4_nvic_wire(receiver, output, entries)?
+                }
+                _ => return Err(entry.error("Apollo4 timer interrupt requires an NVIC or combined input")),
+            };
+            if !routes.contains(&(channel, line)) {
+                routes.push((channel, line));
+            }
+        }
+    }
+    Ok(routes)
+}
+
 fn apollo4_single_irq(entry: &Entry, entries: &[Entry]) -> Result<u8, String> {
     let [(_, wire)] = entry.body.as_slice() else {
         return Err(entry.error("Apollo4 peripheral requires an NVIC interrupt route"));
     };
+    apollo4_nvic_wire(entry, wire, entries)
+}
+
+fn apollo4_nvic_wire(entry: &Entry, wire: &str, entries: &[Entry]) -> Result<u8, String> {
     let (source, destination) = wire.split_once("->").ok_or_else(|| entry.error("expected IRQ route"))?;
     let (target, pin) = destination.trim().split_once('@')
         .ok_or_else(|| entry.error("expected an NVIC interrupt pin"))?;
