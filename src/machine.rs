@@ -588,6 +588,33 @@ impl Machine {
         self.next_hart = 0;
     }
 
+    pub(crate) fn append_arm32_hart(&mut self, configured: &mut Self) -> Result<(), String> {
+        let count = self.hart_count();
+        if self.primary.arm32.is_none()
+            || self.secondary.iter().any(|hart| hart.arm32.is_none())
+            || configured.hart_count() != count + 1
+            || std::iter::once(&self.primary).chain(&self.secondary)
+                .zip(std::iter::once(&configured.primary).chain(&configured.secondary))
+                .any(|(existing, next)| existing.name != next.name)
+        {
+            return Err("CPU overlay must append an AArch32 CPU to the current platform".into());
+        }
+        let hart = configured.secondary.pop().ok_or("missing configured CPU")?;
+        if hart.arm32.is_none() || self.bus.arm_gic.is_some() {
+            return Err("live AArch32 CPU registration requires a platform without a GIC".into());
+        }
+        let name = hart.name.clone().ok_or("missing CPU name")?;
+        let mips = self.bus.monitor_step_hz() / 1_000_000 / count as u64;
+        self.capture_monitor_reset_harts();
+        let mut reset_harts = std::mem::take(&mut self.monitor_reset_harts).into_vec();
+        reset_harts.push(hart.clone());
+        self.monitor_reset_harts = reset_harts.into_boxed_slice();
+        self.secondary.push(hart);
+        self.bus.guest_cpu_names.push(name);
+        self.set_monitor_cpu_rate(mips as u32)?;
+        Ok(())
+    }
+
     pub fn hart_count(&self) -> usize {
         1 + self.secondary.len()
     }

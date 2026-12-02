@@ -1085,6 +1085,7 @@ enum Action {
     VirtioBlockImage(String, Asset, PathBuf, bool),
     OpenTitanLoadVmem(String, Asset, PathBuf),
     OtbnLoadElf(String, Asset, PathBuf),
+    ArmCpuOverlay(String, PathBuf),
     OtbnPattern(String, String, String),
     OtbnCommand(String, u32),
     OtbnRegister(String, usize, Option<bool>),
@@ -2630,6 +2631,22 @@ fn run_commands<'a>(
             Action::Pl330Overlay(base) => {
                 let device = crate::arm32::pl330::Pl330::new(*base, Default::default(), Vec::new());
                 machine.bus.map_arm_pl330(device).map(|()| None)
+            }
+            Action::ArmCpuOverlay(source, root) => {
+                let path = machine.monitor_platform.as_deref().ok_or("CPU overlay requires a platform")?;
+                let original = fs::read_to_string(path).map_err(|error| error.to_string())?;
+                let origin = path.parent().unwrap_or(Path::new("."));
+                let mut boot = Boot::default();
+                boot.inline_repl.push((origin.to_owned(), original));
+                boot.inline_repl.push((root.clone(), source.clone()));
+                boot.materialize_platform()?;
+                let mut next = crate::platform::load_monitor_configuration(
+                    boot.platform.as_deref().expect("materialized platform"), root, machine.monitor_asset_dir.as_deref(),
+                )?;
+                machine.append_arm32_hart(&mut next)?;
+                machine.monitor_platform = boot.platform;
+                session.named_machines.generated.extend(boot.generated_repl);
+                Ok(None)
             }
             Action::RamOverlay(entries) => {
                 let regions = entries.iter().map(|(name, cpu, address, size)| {
@@ -6086,6 +6103,13 @@ fn symbol_context(token: &str) -> Result<String, String> {
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [cpu] = entries.as_slice()
+        && cpu.model == "CPU.ARMv7R" && cpu.registration.as_deref() == Some("sysbus")
+        && cpu.body.iter().all(|(_, property)| property.split_once(':')
+            .is_some_and(|(key, _)| matches!(key.trim(), "cpuType" | "cpuId" | "numberOfMPURegions")))
+    {
+        return Ok(Action::ArmCpuOverlay(source.to_owned(), root.to_owned()));
+    }
     if let [first, second] = entries.as_slice()
         && let (flash, backing) = if first.model == "Memory.MappedMemory" { (second, first) } else { (first, second) }
         && matches!(flash.model.as_str(), "SPI.Micron_MT25Q" | "SPI.Cypress_S25H")
@@ -8434,7 +8458,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::ArmCpuOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..)
                         | Action::AssembleBlock(..)
