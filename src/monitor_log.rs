@@ -352,6 +352,11 @@ pub(crate) fn handle(
                     let current = revision();
                     checked.replace(current) != current && find(true).is_some()
                 })?;
+                // The timer is due at the current virtual millisecond even if
+                // the started scheduler is waiting for a single-step CPU.
+                if positive_sub_ms && stop == Stop::Paused && machine.monitor_is_active() {
+                    stop = Stop::Limit;
+                }
                 found = find(keep);
                 if pause && (found.is_some() || (stop == Stop::Limit && limit == steps)) {
                     machine.set_monitor_active(false);

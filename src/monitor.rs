@@ -1265,7 +1265,7 @@ enum Action {
     CpuFpuEnabled(String, Option<bool>),
     CpuMpuBackground(String, Option<bool>),
     CpuTranslateAddress(String, u32, bool, bool),
-    ExternalMmu(String, crate::machine::external_mmu::Command),
+    ExternalMmu(String, crate::machine::external_mmu::Command, String),
     CpuSau(String, String, Option<u32>),
     CpuIdau(String, Option<bool>),
     CpuIdauRegion(String, usize, u32, u32, bool, bool),
@@ -1985,8 +1985,15 @@ fn run_commands<'a>(
                 }
                 Ok(None)
             }
-            Action::ExternalMmu(cpu, command) => (|| {
-                if let Some(value) = machine.monitor_external_mmu(cpu, *command)? {
+            Action::ExternalMmu(cpu, command, source) => (|| {
+                let result = machine.monitor_external_mmu(cpu, *command).map_err(|error| {
+                    if error == "External MMU not enabled" {
+                        format!("KeywordException: There was an error executing command '{source}': {error}")
+                    } else {
+                        error
+                    }
+                })?;
+                if let Some(value) = result {
                     writeln!(output.reply(), "{value}").map_err(|error| error.to_string())?;
                 }
                 Ok(None)
@@ -4384,7 +4391,9 @@ pub fn serve(
                     {
                         frame(&mut output, "REJECTED", error.as_bytes())
                     }
-                    Err(error) if error.starts_with("KeywordException: ") || error.starts_with("<monitor>:1: KeywordException: ") => {
+                    Err(error) if error.starts_with("KeywordException: ") || error.starts_with("<monitor>:1: KeywordException: ")
+                        || error.starts_with("<monitor>:1: CpuAbortException: ") =>
+                    {
                         let message = error.strip_prefix("<monitor>:1: ").unwrap_or(&error);
                         frame(&mut output, "REJECTED", message.as_bytes())
                     }
@@ -8640,7 +8649,7 @@ fn execute(
                 (method, [id]) if method.starts_with("Get") => Command::Get(number(id)?, field),
                 _ => return Err(format!("invalid arguments for {method}")),
             };
-            Some(Action::ExternalMmu(resolve(target)?.into(), command))
+            Some(Action::ExternalMmu(resolve(target)?.into(), command, text.to_owned()))
         }
         [target, "TranslateAddress", address, access @ ("Read" | "Write" | "Execute")] => Some(Action::CpuTranslateAddress(
             resolve(target)?.trim_start_matches("sysbus.").into(),

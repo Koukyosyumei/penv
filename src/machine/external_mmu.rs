@@ -107,23 +107,49 @@ impl ExternalMmu {
 
     fn window_mut(&mut self, id: u64) -> Result<&mut Window, String> {
         self.windows.iter_mut().find(|window| window.id == id)
-            .ok_or_else(|| format!("Failed to find external MMU window with ID {id}"))
+            .ok_or_else(|| format!("CpuAbortException: Failed to find external MMU window with ID {id}"))
     }
 
-    pub(super) fn translate(&self, address: u32, width: usize, access: u8) -> Result<u32, BusError> {
+    pub(super) fn translate(
+        &self, bus: &crate::bus::Bus, address: u32, width: usize, access: u8,
+    ) -> Result<u32, BusError> {
         let start = u64::from(address);
         let end = start + width as u64;
         let window = self.windows.iter().filter(|window| {
             window.start <= start && end <= window.end && window.access_type & access != 0
         }).max_by_key(|window| (window.start, window.id));
-        window.filter(|window| window.privileges & access != 0)
-            .map(|window| address.wrapping_add(window.addend as u32)).ok_or(BusError::Page(address))
+        if let Some(window) = window.filter(|window| window.privileges & access != 0) {
+            return Ok(address.wrapping_add(window.addend as u32));
+        }
+        if bus.guest_access.is_some() {
+            let kind = match access {
+                crate::pmp::READ => "Read",
+                crate::pmp::WRITE => "Write",
+                _ => "Execute",
+            };
+            let message = format!("External MMU fault at 0x{address:X} when trying to access as {kind}");
+            crate::monitor_log::record(-1, &message);
+            if bus.monitor_log_enabled(-1) {
+                eprintln!("{message}");
+            }
+            if window.is_none() {
+                let message = format!("MMU fault - the address 0x{address:X} is not specified in any of the existing ranges");
+                crate::monitor_log::record(3, &message);
+                if bus.monitor_log_enabled(3) {
+                    eprintln!("{message}");
+                }
+            }
+        }
+        Err(BusError::Page(address))
     }
 }
 
 fn aligned_address(address: u64, maximum: u64) -> Result<u64, String> {
-    if address > maximum || !address.is_multiple_of(4096) {
-        return Err(format!("invalid page-aligned external MMU window address {address:#x}"));
+    if address > maximum {
+        return Err(format!("external MMU window address {address:#x} exceeds the CPU address space"));
+    }
+    if !address.is_multiple_of(4096) {
+        return Err(format!("CpuAbortException: MMU ranges must be aligned to the page size (0x1000), the address {address:#x} is not."));
     }
     Ok(address)
 }

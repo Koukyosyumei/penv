@@ -431,6 +431,11 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 or re.fullmatch(r"[\w.]+\s+(?:AccelerationX|AccelerationY|AccelerationZ|HighPercentage|LowPercentage|Pressure)", command)
                 or re.fullmatch(r"[\w.]+ (?:Config|Address)CSRRead \S+", command)
                 or re.fullmatch(r"[\w.]+\s+(?:PC|SP|CPSR|ExceptionLevel|SecurityState|MSTATUS|MEPC|MCAUSE|MTVAL|SEPC|ExecutionMode|Frequency|PerformanceInMips|CSRValidation|DiskId|JVT)", command)
+                or re.match(
+                    r"[\w.]+\s+(?:EnableExternalWindowMmu|AcquireExternalMmuWindow|ExternalMmuWindowsCount|"
+                    r"(?:Get|Set)MmuWindow(?:Start|End|Addend|Privileges)|"
+                    r"Reset(?:MmuWindow|MmuWindowsCoveringAddress|AllMmuWindows))(?:\s|$)", command,
+                )
             )
             if self.proc is None:
                 if select:

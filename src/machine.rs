@@ -5048,8 +5048,8 @@ impl Hart {
         let mut translated = address;
         if let Some(mmu) = &self.external_mmu {
             match mmu.position {
-                Position::Replace => return mmu.translate(address, width, permissions),
-                Position::Before => translated = mmu.translate(address, width, permissions)?,
+                Position::Replace => return mmu.translate(bus, address, width, permissions),
+                Position::Before => translated = mmu.translate(bus, address, width, permissions)?,
                 _ => {}
             }
         }
@@ -5066,7 +5066,7 @@ impl Hart {
             .then_some(())
             .ok_or(BusError::Denied(address))?;
         match self.external_mmu.as_deref() {
-            Some(mmu) if mmu.position == Position::After => mmu.translate(physical, width, permissions),
+            Some(mmu) if mmu.position == Position::After => mmu.translate(bus, physical, width, permissions),
             _ => Ok(physical),
         }
     }
