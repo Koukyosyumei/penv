@@ -1637,6 +1637,9 @@ impl Machine {
 
     pub fn set_named_entry(&mut self, name: &str, entry: u32) -> Result<(), String> {
         let hart = self.named_hart(name)?;
+        if let Some(cpu) = &mut hart.legacy_cpu {
+            cpu.set_pc(u64::from(entry))?;
+        }
         if let Some(cpu) = &mut hart.rv64 {
             cpu.set_program_counter(u64::from(entry));
         }
@@ -1756,7 +1759,7 @@ impl Machine {
             return Ok(None);
         }
         let hart = self.named_hart(name)?;
-        Ok(Some(hart.pc))
+        u32::try_from(hart.program_counter()).map(Some).map_err(|_| "program counter exceeds 32 bits".into())
     }
 
     pub fn set_cortex_m_monitor_pc(
