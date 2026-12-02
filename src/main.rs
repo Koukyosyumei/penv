@@ -29,6 +29,7 @@ pub mod opentitan_hmac;
 pub mod opentitan_i2c;
 pub mod opentitan_key_manager;
 pub mod opentitan_kmac;
+pub mod opentitan_lifecycle;
 pub mod opentitan_otp;
 pub mod opentitan_power;
 pub mod opentitan_reset;

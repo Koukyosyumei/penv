@@ -3,6 +3,7 @@ use std::collections::HashSet;
 #[derive(Clone, Copy)]
 pub(crate) enum Cause {
     Software,
+    LifeCycle,
     Watchdog { sleeping: bool },
     Wakeup,
 }
@@ -10,7 +11,7 @@ pub(crate) enum Cause {
 impl Cause {
     fn domain(self) -> usize {
         match self {
-            Self::Software => 0,
+            Self::Software | Self::LifeCycle => 0,
             Self::Watchdog { .. } => 1,
             Self::Wakeup => 2,
         }
@@ -87,6 +88,7 @@ impl Manager {
     pub fn record(&mut self, cause: Cause) {
         match cause {
             Cause::Software => self.reason |= 4,
+            Cause::LifeCycle => {}
             Cause::Wakeup => self.reason = 2,
             Cause::Watchdog { sleeping } => self.reason = 0x10 | (u32::from(sleeping) << 1),
         }

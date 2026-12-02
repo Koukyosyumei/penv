@@ -895,6 +895,7 @@ fn load_platform(
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
+            "Miscellaneous.OpenTitan_LifeCycleController" => map_opentitan_lifecycle(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_OneTimeProgrammableMemoryController" => map_opentitan_otp(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_ResetManager" => map_opentitan_reset_manager(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_PowerManager" => {
@@ -5308,6 +5309,55 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
     }
 }
 
+fn map_opentitan_lifecycle(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut props = HashMap::new();
+    let mut alerts = [const { None }; 3];
+    for (_, line) in &entry.body {
+        if let Some((signal, target)) = line.split_once("->") {
+            let index = match signal.trim() {
+                "FatalProgAlert" => 0, "FatalStateAlert" => 1, "FatalBusAlert" => 2,
+                _ => return Err(entry.error("unknown life cycle alert")),
+            };
+            if alerts[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                return Err(entry.error("duplicate life cycle alert"));
+            }
+        } else {
+            let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected life cycle property"))?;
+            if props.insert(name.trim(), value.trim()).is_some() {
+                return Err(entry.error("duplicate life cycle property"));
+            }
+        }
+    }
+    let otp = props.remove("otpController").ok_or_else(|| entry.error("missing OTP controller"))?;
+    let reset = props.remove("resetManager").ok_or_else(|| entry.error("missing reset manager"))?;
+    let mut device = crate::opentitan_lifecycle::Device::new(entry.name.clone(), entry.address()?, otp.into(), reset.into());
+    device.alerts = alerts;
+    for (name, bytes) in [("DeviceId", &mut device.id[..]), ("TestExitToken", &mut device.tokens[0][..])] {
+        if let Some(hex) = props.remove(name) {
+            parse_opentitan_lifecycle_hex(entry, name, hex, bytes)?;
+        }
+    }
+    device.id.reverse();
+    for (index, name) in [(1, "TestUnlockToken"), (2, "RMAToken")] {
+        if let Some(hex) = props.remove(name) {
+            parse_opentitan_lifecycle_hex(entry, name, hex, &mut device.tokens[index])?;
+        }
+    }
+    if let Some(name) = props.keys().next() { return Err(entry.error(&format!("unknown life cycle property {name}"))); }
+    bus.map_opentitan_lifecycle(device).map_err(|error| entry.error(&error))
+}
+
+fn parse_opentitan_lifecycle_hex(entry: &Entry, name: &str, hex: &str, output: &mut [u8]) -> Result<(), String> {
+    let hex = hex.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| entry.error(&format!("expected quoted {name}")))?;
+    let bytes = crate::hex_string::decode(hex, false, false).map_err(|error| entry.error(error))?;
+    if bytes.len() != output.len() {
+        return Err(entry.error(&format!("invalid {name} size")));
+    }
+    output.copy_from_slice(&bytes);
+    Ok(())
+}
+
 fn map_opentitan_otp(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
     let mut otp = crate::opentitan_otp::Otp::new(entry.name.clone(), entry.address()?);
     let alerts = ["FatalMacroAlert", "FatalCheckErrorAlert", "FatalBusAlert", "FatalPrimitiveOtpAlert", "RecoverablePrimitiveOtpAlert"];
@@ -5330,7 +5380,7 @@ fn map_opentitan_otp(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), Str
             if bytes.len() != expected || !otp.chains[index].is_empty() {
                 return Err(entry.error("incorrect OTP chain length or duplicate chain"));
             }
-            otp.chains[index] = bytes.chunks_exact(2).map(|word| u16::from_be_bytes(word.try_into().unwrap())).collect();
+            otp.chains[index] = bytes.chunks_exact(2).map(|word| u16::from_le_bytes(word.try_into().unwrap())).collect();
         }
     }
     bus.map_opentitan_otp(otp).map_err(|error| entry.error(&error))

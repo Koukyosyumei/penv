@@ -671,6 +671,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_lifecycles: Vec<crate::opentitan_lifecycle::Device>,
     pub(crate) opentitan_otps: Vec<crate::opentitan_otp::Otp>,
     pub(crate) opentitan_reset_managers: Vec<crate::opentitan_reset::Manager>,
     pub(crate) opentitan_power_managers: Vec<crate::opentitan_power::Manager>,
@@ -4136,6 +4137,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_lifecycles.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_lifecycle::Device::SIZE))
             || self.opentitan_otps.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otp::Otp::SIZE))
             || self.opentitan_reset_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_reset::Manager::SIZE))
             || self.opentitan_power_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_power::Manager::SIZE))
@@ -4629,6 +4631,12 @@ impl Bus {
             return Err("duplicate PL011 name".into());
         }
         self.pl011_uarts.push(uart);
+        Ok(())
+    }
+
+    pub(crate) fn map_opentitan_lifecycle(&mut self, device: crate::opentitan_lifecycle::Device) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_lifecycle::Device::SIZE)?;
+        self.opentitan_lifecycles.push(device);
         Ok(())
     }
 
@@ -6485,6 +6493,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_lifecycles.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_lifecycle::Device::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_otps.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_otp::Otp::SIZE).then(|| device.base + offset);
         }
@@ -12250,6 +12261,11 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((device, offset)) = self.opentitan_lifecycles.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            let otp = self.opentitan_otps.iter().find(|otp| otp.name == device.otp);
+            return Ok(device.read(offset, otp));
+        }
         if let Some(value) = self.opentitan_otps.iter()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
@@ -14214,6 +14230,15 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((device, offset)) = self.opentitan_lifecycles.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            let otp = self.opentitan_otps.iter_mut().find(|otp| otp.name == device.otp);
+            if device.write(offset, value, otp)
+                && let Some(reset) = self.opentitan_reset_managers.iter_mut().find(|reset| reset.name == device.reset) {
+                reset.pending = Some(crate::opentitan_reset::Cause::LifeCycle);
+            }
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_otps.iter_mut()

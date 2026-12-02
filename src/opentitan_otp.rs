@@ -85,6 +85,78 @@ impl Otp {
         }
     }
 
+    fn consumed(&self, offset: usize, before: usize, after: usize, len: usize) -> Option<u32> {
+        let data = &self.memory[offset..offset + len * 2];
+        if data.iter().all(|&byte| byte == 0) {
+            return Some(0);
+        }
+        if self.chains[before].len() != len || self.chains[after].len() != len {
+            return None;
+        }
+        let mut result = 0;
+        for (i, word) in data.chunks_exact(2).enumerate() {
+            let value = u16::from_le_bytes(word.try_into().unwrap());
+            result <<= 1;
+            if value != self.chains[before][i] {
+                if value != self.chains[after][i] {
+                    return None;
+                }
+                result |= 1;
+            }
+        }
+        Some(result)
+    }
+
+    pub fn life_cycle(&self) -> u32 {
+        self.consumed(0x7d8, 0, 1, 20)
+            .and_then(|bits| LC_ENCODINGS.iter().position(|&state| state == bits))
+            .map_or(23, |index| index as u32)
+    }
+
+    pub fn transition_count(&self) -> u32 {
+        self.consumed(0x7a8, 2, 3, 24)
+            .map_or(0, |bits| 24 - bits.trailing_zeros().min(24))
+    }
+
+    pub fn increment_transition(&mut self) -> bool {
+        if self.chains[2].len() != 24 || self.chains[3].len() != 24 {
+            return false;
+        }
+        if self.memory[0x7a8..0x7d8].iter().all(|&byte| byte == 0) {
+            for (chunk, word) in self.memory[0x7a8..0x7d8]
+                .chunks_exact_mut(2)
+                .zip(&self.chains[2])
+            {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        if self.consumed(0x7a8, 2, 3, 24).is_none() {
+            return false;
+        }
+        let index = self.transition_count() as usize;
+        let Some(word) = self.chains[3].get(index) else {
+            return false;
+        };
+        let start = 0x7a8 + index * 2;
+        self.memory[start..start + 2].copy_from_slice(&word.to_le_bytes());
+        true
+    }
+
+    pub fn set_life_cycle(&mut self, state: u32) -> bool {
+        let Some(&mask) = LC_ENCODINGS.get(state as usize) else {
+            return false;
+        };
+        if self.chains[0].len() != 20 || self.chains[1].len() != 20 {
+            return false;
+        }
+        for index in 0..20 {
+            let chain = usize::from(mask & (1 << (19 - index)) != 0);
+            let start = 0x7d8 + index * 2;
+            self.memory[start..start + 2].copy_from_slice(&self.chains[chain][index].to_le_bytes());
+        }
+        true
+    }
+
     fn direct_read(&mut self) {
         let address = self.address as usize;
         let item = ITEMS.partition_point(|&(base, _)| base <= address) - 1;
@@ -107,6 +179,11 @@ impl Otp {
         self.status |= 1 << 15;
     }
 }
+
+const LC_ENCODINGS: [u32; 21] = [
+    0, 0x80000, 0xc0000, 0xe0000, 0xf0000, 0xf8000, 0xfc000, 0xfe000, 0xff000, 0xff800, 0xffc00,
+    0xffe00, 0xfff00, 0xfff80, 0xfffc0, 0xfffe0, 0xffff0, 0xfffe8, 0xfffe4, 0xffffb, 0xfffff,
+];
 
 const ITEMS: &[(usize, bool)] = &[
     (0x000, false), // Scratch
