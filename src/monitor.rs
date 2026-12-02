@@ -5546,6 +5546,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                 });
             } else if state.boot.started || state.boot.runtime.iter().any(|command| {
                 !is_console_action(&command.action)
+                    && !is_log_capture_setup(&command.action)
                     && !matches!(command.action, Action::EmulationSeed(_) | Action::SemihostingWorkingDirectory(..))
             }) {
                 let action = if state.boot.multiple_machines {
