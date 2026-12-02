@@ -176,6 +176,28 @@ impl Cpu {
         let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
         let rb = ((word >> 11) & 31) as usize;
         match opcode {
+            10 | 11 | 31 if opcode != 31 || matches!(word >> 1 & 1023, 0 | 32) => {
+                let compare_wide = word & (1 << 21) != 0;
+                if compare_wide && !wide {
+                    return Err(format!("invalid PowerPC doubleword comparison at {:#x}", self.pc));
+                }
+                let signed = opcode == 11 || (opcode == 31 && word >> 1 & 1023 == 0);
+                let rhs = if opcode == 31 {
+                    self.registers[rb]
+                } else if signed {
+                    displacement
+                } else {
+                    u64::from(immediate)
+                };
+                let lhs = self.registers[ra];
+                let comparison = match (compare_wide, signed) {
+                    (true, true) => (lhs as i64).cmp(&(rhs as i64)),
+                    (true, false) => lhs.cmp(&rhs),
+                    (false, true) => (lhs as i32).cmp(&(rhs as i32)),
+                    (false, false) => (lhs as u32).cmp(&(rhs as u32)),
+                };
+                self.power_write_condition(word >> 23 & 7, comparison);
+            }
             14 | 15 => self.registers[rd] = base.wrapping_add(displacement << if opcode == 15 { 16 } else { 0 }) & mask,
             24..=29 => {
                 let operand = u64::from(immediate) << if opcode & 1 != 0 { 16 } else { 0 };
@@ -218,6 +240,19 @@ impl Cpu {
                 }
                 if word & 1 != 0 {
                     self.special[3] = self.pc.wrapping_add(4) & mask;
+                }
+            }
+            20 | 21 | 23 => {
+                let shift = if opcode == 23 { self.registers[rb] as u32 & 31 } else { word >> 11 & 31 };
+                let begin = (word >> 6 & 31) + 32;
+                let end = (word >> 1 & 31) + 32;
+                let select = power_mask(begin, end) & mask;
+                let rotated = u64::from((self.registers[rd] as u32).rotate_left(shift));
+                let source = rotated << 32 | rotated;
+                let preserve = if opcode == 20 { self.registers[ra] & !select } else { 0 };
+                self.registers[ra] = (preserve | source & select) & mask;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[ra], mask);
                 }
             }
             30 if wide && word >> 2 & 7 <= 3 => {
@@ -278,6 +313,55 @@ impl Cpu {
                 }
                 bus.gdb_watch_hit = None;
             }
+            58 | 62 if wide => {
+                let kind = word & 3;
+                let load = opcode == 58;
+                let update = kind == 1;
+                if kind == 3 || (!load && kind == 2) || (update && (ra == 0 || load && ra == rd)) {
+                    return Err(format!("invalid PowerPC DS-form instruction {word:#010x} at {:#x}", self.pc));
+                }
+                let address = base.wrapping_add((immediate & !3) as i16 as i64 as u64);
+                let width = if kind == 2 { 4 } else { 8 };
+                if !address.is_multiple_of(width as u64) {
+                    return Err(format!("unaligned PowerPC access at {address:#x}"));
+                }
+                if bus.stop_before_gdb_access(slot, self.pc, address, width, !load) {
+                    return Ok(false);
+                }
+                if width == 4 {
+                    let address = u32::try_from(address).map_err(|_| "PowerPC data address exceeds the mapped bus")?;
+                    self.registers[rd] = self.read(bus, slot, address, width, big)? as i32 as i64 as u64;
+                } else if load {
+                    let value = if let Some(bytes) = bus.cpu_ram64(slot, address, 8) {
+                        let bytes = bytes.try_into().unwrap();
+                        if big { u64::from_be_bytes(bytes) } else { u64::from_le_bytes(bytes) }
+                    } else {
+                        bus.read_potato_quad_word(address).ok_or_else(|| format!("PowerPC load outside mapped memory at {address:#x}"))?
+                    };
+                    self.registers[rd] = value;
+                    if !bus.bus_watchpoints.is_empty() {
+                        bus.run_bus_watchpoints(slot, self.pc, address, width, value, false)?;
+                    }
+                } else {
+                    let value = self.registers[rd];
+                    let bytes = if big { value.to_be_bytes() } else { value.to_le_bytes() };
+                    if let Some(memory) = bus.cpu_memory64(slot, address, 8) {
+                        memory.copy_from_slice(&bytes);
+                        bus.observe_memory_store(address, width, value);
+                    } else {
+                        bus.write_potato_quad_word(address, value, output)
+                            .ok_or_else(|| format!("PowerPC store outside mapped memory at {address:#x}"))?
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if !bus.bus_watchpoints.is_empty() {
+                        bus.run_bus_watchpoints(slot, self.pc, address, width, value, true)?;
+                    }
+                }
+                if update {
+                    self.registers[ra] = address;
+                }
+                bus.gdb_watch_hit = None;
+            }
             _ => return Err(format!("unsupported PowerPC instruction {word:#010x} at {:#x}", self.pc)),
         }
         self.pc = next & mask;
@@ -298,8 +382,15 @@ impl Cpu {
     }
 
     fn power_record_result(&mut self, value: u64, mask: u64) {
-        let comparison = if value == 0 { 2 } else if value > mask >> 1 { 8 } else { 4 };
-        self.special[2] = self.special[2] & !(15 << 28) | (comparison | (self.special[5] >> 31 & 1)) << 28;
+        let comparison = if mask == u64::MAX { (value as i64).cmp(&0) } else { (value as i32).cmp(&0) };
+        self.power_write_condition(0, comparison);
+    }
+
+    fn power_write_condition(&mut self, field: u32, comparison: std::cmp::Ordering) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let bits = match comparison { Less => 8, Greater => 4, Equal => 2 } | (self.special[5] >> 31 & 1);
+        let shift = (7 - field) * 4;
+        self.special[2] = self.special[2] & !(15 << shift) | bits << shift;
     }
 
     fn read(&self, bus: &mut Bus, slot: usize, address: u32, width: usize, big: bool) -> Result<u32, String> {
@@ -335,5 +426,39 @@ fn convert_endian(value: u32, width: usize, big: bool) -> u32 {
         (true, 2) => u32::from((value as u16).swap_bytes()),
         (true, 4) => value.swap_bytes(),
         _ => value,
+    }
+}
+
+fn power_mask(begin: u32, end: u32) -> u64 {
+    let left = u64::MAX >> begin;
+    let right = u64::MAX << (63 - end);
+    if begin <= end { left & right } else { left | right }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powerpc_ds_transfers_preserve_all_64_bits_and_update_the_base() {
+        let value = 0x0123_4567_89ab_cdefu64;
+        for little in [false, true] {
+            let mut bus = Bus::default();
+            bus.map_ram(0, 0x1000).unwrap();
+            let mut cpu = Cpu::new(Architecture::PowerPc64, little);
+            cpu.instruction_little_endian = little;
+            cpu.registers[1] = 0x200;
+            cpu.registers[3] = value;
+            for (address, instruction) in [(0, 0xf861_0009u32), (4, 0xe881_0000)] {
+                let bytes = if little { instruction.to_le_bytes() } else { instruction.to_be_bytes() };
+                bus.memory64(address, 4).unwrap().copy_from_slice(&bytes);
+            }
+            assert!(matches!(cpu.step(&mut bus, 0, &mut std::io::sink()).unwrap(), Step::Retired));
+            assert_eq!(cpu.registers[1], 0x208);
+            let expected = if little { value.to_le_bytes() } else { value.to_be_bytes() };
+            assert_eq!(bus.ram64(0x208, 8).unwrap(), expected);
+            assert!(matches!(cpu.step(&mut bus, 0, &mut std::io::sink()).unwrap(), Step::Retired));
+            assert_eq!(cpu.registers[4], value);
+        }
     }
 }

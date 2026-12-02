@@ -189,6 +189,14 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+struct PotatoUart {
+    base: u32,
+    name: String,
+    transmit: u64,
+    divider: u64,
+    receive: VecDeque<u8>,
+}
+
 #[derive(Clone)]
 struct BusTag {
     start: u32,
@@ -209,6 +217,7 @@ pub enum UartWatch {
 enum TesterPort {
     Stm32(usize),
     Trivial,
+    Potato,
     LiteX,
     Nrf(usize),
     Rv64(usize),
@@ -576,6 +585,7 @@ pub struct Bus {
     nrf_cpu_hz: Option<u64>,
     nrf_clock_remainder: u64,
     uart_tx: Option<u32>,
+    potato_uart: Option<PotatoUart>,
     trivial_uart: Option<(u32, String)>,
     uart_logs: Vec<(TesterPort, String, Vec<u8>)>,
     named_stm32_gpios: Vec<(String, u32)>,
@@ -3867,6 +3877,7 @@ impl Bus {
             || self
                 .uart_tx
                 .is_some_and(|address| (start..end).contains(&u64::from(address)))
+            || self.potato_uart.as_ref().is_some_and(|uart| overlaps_range(start, end, uart.base, 0x100))
             || self.trivial_uart.as_ref().is_some_and(|(base, _)| {
                 let base = u64::from(*base);
                 start < base + 4 && base < end
@@ -4362,6 +4373,46 @@ impl Bus {
         }
         self.trivial_uart.as_ref().map(|(base, name)| (*base, name.as_str()))
             .ok_or_else(|| "CPU-less snapshot requires a TrivialUart".into())
+    }
+
+    pub(crate) fn map_potato_uart(&mut self, base: u32, name: &str) -> Result<(), String> {
+        self.check_peripheral_range(base, 0x100)?;
+        if self.potato_uart.is_some() {
+            return Err("duplicate Potato UART".into());
+        }
+        self.potato_uart = Some(PotatoUart { base, name: name.to_owned(), transmit: 0, divider: 0, receive: VecDeque::new() });
+        Ok(())
+    }
+
+    pub(crate) fn read_potato_quad_word(&mut self, address: u64) -> Option<u64> {
+        let uart = self.potato_uart.as_mut()?;
+        let offset = address.checked_sub(u64::from(uart.base)).filter(|&offset| offset < 0x100)?;
+        Some(match offset {
+            0 => uart.transmit,
+            8 => u64::from(uart.receive.pop_front().unwrap_or(0)),
+            0x10 => if uart.receive.is_empty() { 3 } else { 0 },
+            0x18 => uart.divider,
+            _ => 0,
+        })
+    }
+
+    pub(crate) fn write_potato_quad_word(
+        &mut self, address: u64, value: u64, output: &mut impl Write,
+    ) -> Option<io::Result<()>> {
+        let uart = self.potato_uart.as_mut()?;
+        let offset = address.checked_sub(u64::from(uart.base)).filter(|&offset| offset < 0x100)?;
+        if offset == 0x18 {
+            uart.divider = value;
+        }
+        if offset == 0 {
+            uart.transmit = value;
+            let byte = [value as u8];
+            if let Err(error) = output.write_all(&byte) {
+                return Some(Err(error));
+            }
+            self.observe_uart_output(TesterPort::Potato, &byte, self.monitor_log_enabled(1));
+        }
+        Some(Ok(()))
     }
 
     pub fn map_trivial_uart(&mut self, base: u32, name: &str) -> Result<(), String> {
@@ -8705,6 +8756,10 @@ impl Bus {
             }
             return Ok(());
         }
+        if port == TesterPort::Potato {
+            self.potato_uart.as_mut().unwrap().receive.extend(bytes);
+            return Ok(());
+        }
         if port == TesterPort::LiteX {
             self.litex_uart.as_mut().unwrap().queue_input(bytes.collect());
             return Ok(());
@@ -8896,6 +8951,8 @@ impl Bus {
             Ok(TesterPort::VirtualConsole(index))
         } else if self.is_trivial_uart(target) {
             Ok(TesterPort::Trivial)
+        } else if self.potato_uart.as_ref().is_some_and(|uart| uart.name == name) {
+            Ok(TesterPort::Potato)
         } else if self.litex_uart.is_some() && name == "uart" {
             Ok(TesterPort::LiteX)
         } else if let Some(index) = self.nrf_peripherals.iter()

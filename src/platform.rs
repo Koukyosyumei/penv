@@ -627,6 +627,10 @@ fn load_legacy_cpu(entries: &[Entry], root: &Path) -> Result<Machine, String> {
                 machine.bus.map_ram(address, size as usize)?;
                 machine.bus.register_traceable_memory(&entry.name, &[address], size);
             }
+            "UART.Potato_UART" => {
+                keys(entry, &[])?;
+                machine.bus.map_potato_uart(entry.address()?, &entry.name)?;
+            }
             "Python.PythonPeripheral" => {
                 let (script, size, initable) = python_peripheral_parameters(entry, root)?;
                 machine.bus.map_pydev(&script, entry.address()?, size, initable)?;
@@ -648,7 +652,7 @@ fn load_legacy_cpu(entries: &[Entry], root: &Path) -> Result<Machine, String> {
             | "MemoryControllers.ESAMemoryController" | "IRQControllers.GaislerMIC"
             | "UART.GaislerAPBUART" | "Timers.Gaisler_GPTimer" | "Network.GaislerEth"
             | "GPIOPort.Gaisler_GPIO" | "UART.MPC5567_UART" | "IRQControllers.MPC5567_INTC"
-            | "Network.FastEthernetController" | "GPIOPort.Emios" | "UART.Potato_UART" => {}
+            | "Network.FastEthernetController" | "GPIOPort.Emios" => {}
             _ => return Err(entry.error(&format!("unsupported platform model {:?}", entry.model))),
         }
     }
