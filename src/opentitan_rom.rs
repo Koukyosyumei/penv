@@ -235,3 +235,7 @@ impl Controller {
         u32::from(self.digest != self.expected_digest) << 1
     }
 }
+
+crate::snapshot::device_state!(Controller {
+    name, base, memory, size, nonce, key, fatal_alert, digest, expected_digest, cause,
+});

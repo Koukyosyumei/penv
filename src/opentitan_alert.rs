@@ -99,3 +99,7 @@ impl Handler {
         }
     }
 }
+
+crate::snapshot::device_state!(Handler {
+    name, base, routes, registers,
+});

@@ -325,3 +325,12 @@ mod tests {
         assert_eq!(plic.irq_outputs(), 0);
     }
 }
+
+crate::snapshot::device_state!(Context {
+    enabled, threshold, output,
+});
+
+crate::snapshot::device_state!(Plic {
+    base, size, priority, level, pending, claimed_by, contexts, sources, priorities_enabled,
+    andes, opentitan, fatal_alert, software,
+});

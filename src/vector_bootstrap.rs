@@ -105,3 +105,7 @@ fn vlmax(kind: u32, vlen: u32) -> Option<u32> {
     };
     Some(bits / sew)
 }
+
+crate::snapshot::device_state!(VectorBootstrap {
+    vlen, start, control, length, kind,
+});

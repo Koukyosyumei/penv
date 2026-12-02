@@ -444,3 +444,7 @@ impl Rv32Vector {
         Ok(())
     }
 }
+
+crate::snapshot::device_state!(Rv32Vector {
+    csrs, registers,
+});

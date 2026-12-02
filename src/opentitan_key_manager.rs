@@ -241,3 +241,17 @@ impl KeyManager {
         output
     }
 }
+
+crate::snapshot::device_state!(KeyMaterial {
+    device_id, life_cycle_diversification_constant, creator_key, owner_key, root_key,
+    soft_output_seed, hard_output_seed, destination_seeds, revision_seed, identity_seeds,
+});
+
+crate::snapshot::device_state!(KeyManager {
+    material, rom_digest, state, error, status, control, key, binding, salt, version,
+    max_versions, output, sideload,
+});
+
+crate::snapshot::enum_state!(WorkingState {
+    Reset = 0, Init = 1, CreatorRootKey = 2, OwnerIntermediateKey = 3, OwnerKey = 4, Disabled = 5,
+});

@@ -32,3 +32,7 @@ impl Controller {
         None
     }
 }
+
+crate::snapshot::device_state!(Controller {
+    name, base, fatal_error,
+});

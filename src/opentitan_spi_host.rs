@@ -225,3 +225,9 @@ impl Host {
         }
     }
 }
+
+crate::snapshot::device_state!(Host {
+    name, base, interrupts, fatal_alert, chip_selects, selected, chip_select, control,
+    interrupt_status, interrupt_enable, error_enable, error_status, event_enable, rx_full,
+    rx_watermark, tx_watermark, rx, tx, commands, flashes,
+});

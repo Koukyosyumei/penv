@@ -232,3 +232,7 @@ const ITEMS: &[(usize, bool)] = &[
     (0x7A8, false), // LifeCycleTransitionCount
     (0x7D8, false), // LifeCycleState
 ];
+
+crate::snapshot::device_state!(Otp {
+    name, base, alerts, chains, memory, address, result, status, error, locks, check_enabled,
+});

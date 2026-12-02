@@ -702,3 +702,11 @@ impl WideCore {
         }
     }
 }
+
+crate::snapshot::device_state!(Device {
+    name, base, routes, instructions, data, instructions_written, data_written, pending,
+    enabled, control, errors, retired, command, random, fixed_random, key_shares, last_scalar,
+    last_wide, last_special,
+});
+
+crate::snapshot::enum_state!(Command { Execute = 1, WipeData = 2, WipeInstructions = 3 });

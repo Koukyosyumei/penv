@@ -372,3 +372,7 @@ mod tests {
         assert!(!pmp.permits(0x1004, 8, WRITE, false));
     }
 }
+
+crate::snapshot::device_state!(Pmp {
+    config, address, active, entries, mseccfg, external_path,
+});

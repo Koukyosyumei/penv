@@ -334,7 +334,8 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         return Ok(((!metadata.selected.is_empty()).then_some(metadata.selected), Some(SnapshotPlatform::Inline(repl))));
     }
     let rv64_version = crate::snapshot::rv64_version(header);
-    if rv64_version.is_some() || crate::snapshot::arm32_version(header).is_some()
+    if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC)
+        || crate::snapshot::arm32_version(header).is_some()
         || crate::snapshot::arm64_version(header).is_some()
     {
         let metadata = metadata.ok_or("native CPU snapshot requires monitor metadata")?;
@@ -644,7 +645,7 @@ impl Session {
         self.execute_python(machine, &call).map(Some)
     }
 
-    fn save(&self, machine: &Machine, path: &Path) -> Result<(), String> {
+    fn save(&self, machine: &mut Machine, path: &Path) -> Result<(), String> {
         let mut data = Vec::new();
         let mut entries: Vec<_> = self.variables.iter()
             .filter(|(key, _)| !matches!(key.as_str(), "global.CWD" | "global.ORIGIN"))
@@ -732,6 +733,8 @@ impl Session {
             file.write_all(&data).map_err(|e| e.to_string())?;
             if self.named_machines.order.len() > 1 {
                 self.save_named_machines(machine, file)
+            } else if machine.is_ibex() && self.rv64_switches.is_empty() {
+                machine.write_ibex_snapshot(file)
             } else if self.rv64_switches.is_empty() {
                 machine.write_boot_snapshot(file)
             } else {
@@ -928,7 +931,7 @@ impl Session {
             let cpu_mips = match cpu_mips {
                 None => None,
                 Some(0) if machine.cpu_less => None,
-                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some() || machine.primary.arm64.is_some())
+                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some() || machine.primary.arm64.is_some() || machine.is_ibex())
                     && mips != 0 && mips.checked_mul(1_000_000)
                         .and_then(|rate| rate.checked_mul(machine.monitor_cpu_rate_divisor())).is_some() => Some(mips),
                 _ => return Err("invalid snapshot CPU speed".into()),
@@ -4326,6 +4329,9 @@ fn snapshot_platform(machine: &Machine) -> Result<Option<SnapshotPlatform>, Stri
     }
     if machine.primary.arm32.is_some() {
         return machine.arm32_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
+    }
+    if machine.is_ibex() {
+        return machine.ibex_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
     }
     if !machine.cpu_less {
         return machine.rv64_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
@@ -9614,7 +9620,7 @@ emulation GetTimeSourceInfo
         let mut session = Session { machine: Some("two".into()), ..Session::default() };
         session.named_machines.order = vec!["one".into(), "two".into()];
         session.named_machines.detached.insert("one".into(), other);
-        session.save(&active, &snapshot).unwrap();
+        session.save(&mut active, &snapshot).unwrap();
         assert_eq!(inspect_snapshot_input(&snapshot), None);
 
         let mut restored = fresh();
@@ -9646,7 +9652,7 @@ emulation GetTimeSourceInfo
         source.monitor_platform = Some(path.clone());
         source.set_monitor_cpu_rate(100).unwrap();
         source.bus.memory64(0x8000_0000, 1).unwrap()[0] = 42;
-        Session::default().save(&source, &snapshot).unwrap();
+        Session::default().save(&mut source, &snapshot).unwrap();
         drop(original);
 
         let mut boot = load_for_session(&script, &dir.0).unwrap();
@@ -9678,7 +9684,7 @@ emulation GetTimeSourceInfo
             variables: HashMap::from([("global.marker".into(), "42".into())]),
             ..Session::default()
         };
-        session.save(&source, &snapshot).unwrap();
+        session.save(&mut source, &snapshot).unwrap();
         assert_eq!(inspect_snapshot_input(&snapshot), None);
         let invalid = dir.0.join("invalid.save");
         fs::write(&invalid, b"invalid snapshot").unwrap();

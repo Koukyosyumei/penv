@@ -88,3 +88,8 @@ impl Manager {
         }
     }
 }
+
+crate::snapshot::device_state!(Manager {
+    name, base, reset_manager, irq, fatal_alert, control, wakeup_enable, interrupt,
+    interrupt_enabled, sleeping, reset_pending,
+});

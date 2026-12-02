@@ -93,3 +93,9 @@ impl TrackedRegisterBytes {
         self.states.iter().all(|&state| state == State::Read)
     }
 }
+
+crate::snapshot::device_state!(TrackedRegisterBytes {
+    bytes, states,
+});
+
+crate::snapshot::enum_state!(State { Untouched = 0, Written = 1, Read = 2 });

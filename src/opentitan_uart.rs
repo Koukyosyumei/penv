@@ -157,3 +157,8 @@ impl Uart {
         self.update_interrupts();
     }
 }
+
+crate::snapshot::device_state!(Uart {
+    name, base, interrupts, fatal_alert, control, pending, enabled, fifo_control, tx_crossed,
+    transmit, receive,
+});

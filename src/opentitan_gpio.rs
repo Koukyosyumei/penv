@@ -121,3 +121,8 @@ impl Gpio {
         self.update_irq();
     }
 }
+
+crate::snapshot::device_state!(Gpio {
+    name, base, irq, fatal_alert, input, output, masked_output, output_enable, pending,
+    interrupt_enable, rising, falling, high, low,
+});

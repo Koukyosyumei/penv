@@ -16554,3 +16554,205 @@ mod gpio_connector_tests {
 crate::snapshot::device_state!(Reservation64 {
     guest, backing, offset, width,
 });
+
+crate::snapshot::device_state!(OpenTitanClock {
+    name, base, otbn, hints,
+});
+
+crate::snapshot::device_state!(OpenTitanTestStatus {
+    name, base, value,
+});
+
+crate::snapshot::device_state!(OpenTitanKeyManagerMapping {
+    name, base, model, rom, aes, kmac, alerts,
+});
+
+crate::snapshot::device_state!(OpenTitanAesMapping {
+    name, base, model, update_error_alert, fatal_fault_alert,
+});
+
+crate::snapshot::device_state!(OpenTitanSpiDeviceMapping {
+    name, base, model, interrupts, fatal_alert,
+});
+
+crate::snapshot::device_state!(OpenTitanI2cMapping {
+    name, base, model, interrupts, fatal_alert,
+});
+
+struct OpenTitanSnapshot {
+    plics: Vec<(String, Plic)>,
+    reservations: [Option<(u32, usize)>; crate::machine::MAX_HARTS],
+    opentitan_flash: Vec<crate::opentitan_flash::Controller>,
+    opentitan_sram: Vec<crate::opentitan_sram::Controller>,
+    opentitan_rom: Vec<crate::opentitan_rom::Controller>,
+    opentitan_test_status: Vec<OpenTitanTestStatus>,
+    opentitan_lifecycles: Vec<crate::opentitan_lifecycle::Device>,
+    opentitan_otps: Vec<crate::opentitan_otp::Otp>,
+    opentitan_reset_managers: Vec<crate::opentitan_reset::Manager>,
+    opentitan_power_managers: Vec<crate::opentitan_power::Manager>,
+    opentitan_aon_timers: Vec<crate::opentitan_aon_timer::Timer>,
+    opentitan_timers: Vec<crate::opentitan_timer::Timer>,
+    opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
+    opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
+    opentitan_clocks: Vec<OpenTitanClock>,
+    opentitan_sysrsts: Vec<crate::opentitan_sysrst::Device>,
+    opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
+    opentitan_otbn_integrity_nmi: [bool; crate::machine::MAX_HARTS],
+    opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
+    opentitan_edns: Vec<crate::opentitan_edn::Device>,
+    opentitan_entropy: Vec<crate::opentitan_entropy::Source>,
+    opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
+    opentitan_key_managers: Vec<OpenTitanKeyManagerMapping>,
+    opentitan_aes: Vec<OpenTitanAesMapping>,
+    opentitan_gpios: Vec<crate::opentitan_gpio::Gpio>,
+    opentitan_spi_devices: Vec<OpenTitanSpiDeviceMapping>,
+    opentitan_spi_hosts: Vec<crate::opentitan_spi_host::Host>,
+    opentitan_i2cs: Vec<OpenTitanI2cMapping>,
+    opentitan_uarts: Vec<crate::opentitan_uart::Uart>,
+    gpio_leds: Vec<(u32, GpioLed)>,
+    led_events: bool,
+}
+
+impl Bus {
+    pub(crate) fn supports_opentitan_snapshot(&self) -> bool {
+        !self.opentitan_rom.is_empty()
+            && self.opentitan_i2cs.iter().all(|device| device.model.supports_snapshot())
+            && self.scoped_pydevs.is_empty()
+            && !self.has_redirects()
+            && self.rv64_instruction_hooks.is_empty()
+    }
+
+    pub(crate) fn save_opentitan_snapshot(&mut self, output: &mut impl Write) -> io::Result<()> {
+        use crate::snapshot::DeviceState;
+        self.plics.save_state(output)?;
+        self.reservations.save_state(output)?;
+        self.opentitan_flash.save_state(output)?;
+        self.opentitan_sram.save_state(output)?;
+        self.opentitan_rom.save_state(output)?;
+        self.opentitan_test_status.save_state(output)?;
+        self.opentitan_lifecycles.save_state(output)?;
+        self.opentitan_otps.save_state(output)?;
+        self.opentitan_reset_managers.save_state(output)?;
+        self.opentitan_power_managers.save_state(output)?;
+        self.opentitan_aon_timers.save_state(output)?;
+        self.opentitan_timers.save_state(output)?;
+        self.opentitan_kmacs.save_state(output)?;
+        self.opentitan_hmacs.save_state(output)?;
+        self.opentitan_clocks.save_state(output)?;
+        self.opentitan_sysrsts.save_state(output)?;
+        self.opentitan_otbns.save_state(output)?;
+        self.opentitan_otbn_integrity_nmi.save_state(output)?;
+        self.opentitan_alerts.save_state(output)?;
+        self.opentitan_edns.save_state(output)?;
+        self.opentitan_entropy.save_state(output)?;
+        self.opentitan_csrngs.save_state(output)?;
+        self.opentitan_key_managers.save_state(output)?;
+        self.opentitan_aes.save_state(output)?;
+        self.opentitan_gpios.save_state(output)?;
+        self.opentitan_spi_devices.save_state(output)?;
+        self.opentitan_spi_hosts.save_state(output)?;
+        self.opentitan_i2cs.save_state(output)?;
+        self.opentitan_uarts.save_state(output)?;
+        self.gpio_leds.save_state(output)?;
+        self.led_events.save_state(output)?;
+        self.save_uart_testers(output)?;
+        let python = self.snapshot_pydevs().map_err(io::Error::other)?;
+        python.len().save_state(output)?;
+        for device in python {
+            let mut bytes = Vec::new();
+            device.write_to(&mut bytes)?;
+            bytes.save_state(output)?;
+        }
+        self.save_sparse_memory(output)
+    }
+
+    pub(crate) fn load_opentitan_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+        use crate::snapshot::{DeviceState, invalid};
+        let next = OpenTitanSnapshot {
+            plics: DeviceState::load_state(input)?,
+            reservations: DeviceState::load_state(input)?,
+            opentitan_flash: DeviceState::load_state(input)?,
+            opentitan_sram: DeviceState::load_state(input)?,
+            opentitan_rom: DeviceState::load_state(input)?,
+            opentitan_test_status: DeviceState::load_state(input)?,
+            opentitan_lifecycles: DeviceState::load_state(input)?,
+            opentitan_otps: DeviceState::load_state(input)?,
+            opentitan_reset_managers: DeviceState::load_state(input)?,
+            opentitan_power_managers: DeviceState::load_state(input)?,
+            opentitan_aon_timers: DeviceState::load_state(input)?,
+            opentitan_timers: DeviceState::load_state(input)?,
+            opentitan_kmacs: DeviceState::load_state(input)?,
+            opentitan_hmacs: DeviceState::load_state(input)?,
+            opentitan_clocks: DeviceState::load_state(input)?,
+            opentitan_sysrsts: DeviceState::load_state(input)?,
+            opentitan_otbns: DeviceState::load_state(input)?,
+            opentitan_otbn_integrity_nmi: DeviceState::load_state(input)?,
+            opentitan_alerts: DeviceState::load_state(input)?,
+            opentitan_edns: DeviceState::load_state(input)?,
+            opentitan_entropy: DeviceState::load_state(input)?,
+            opentitan_csrngs: DeviceState::load_state(input)?,
+            opentitan_key_managers: DeviceState::load_state(input)?,
+            opentitan_aes: DeviceState::load_state(input)?,
+            opentitan_gpios: DeviceState::load_state(input)?,
+            opentitan_spi_devices: DeviceState::load_state(input)?,
+            opentitan_spi_hosts: DeviceState::load_state(input)?,
+            opentitan_i2cs: DeviceState::load_state(input)?,
+            opentitan_uarts: DeviceState::load_state(input)?,
+            gpio_leds: DeviceState::load_state(input)?,
+            led_events: DeviceState::load_state(input)?,
+        };
+        let testers = self.read_uart_testers_snapshot(input, 256)?;
+        let count = usize::load_state(input)?;
+        if count != self.pydevs.len() {
+            return Err(invalid("snapshot Python peripheral count differs from the platform"));
+        }
+        let mut python = Vec::with_capacity(count);
+        for original in &self.pydevs {
+            let bytes = Vec::<u8>::load_state(input)?;
+            let state = crate::pydev::PeripheralSnapshot::read_from(bytes.as_slice())?;
+            let restored = crate::pydev::Peripheral::from_snapshot(state).map_err(io::Error::other)?;
+            if restored.range() != original.range() {
+                return Err(invalid("snapshot Python peripheral range differs from the platform"));
+            }
+            python.push(restored);
+        }
+        let contents = self.read_sparse_memory(input)?;
+        for (region, contents) in self.regions.iter_mut().zip(contents) {
+            region.bytes = contents;
+        }
+        self.pydevs = python;
+        self.restore_uart_testers_snapshot(testers);
+        self.plics = next.plics;
+        self.reservations = next.reservations;
+        self.opentitan_flash = next.opentitan_flash;
+        self.opentitan_sram = next.opentitan_sram;
+        self.opentitan_rom = next.opentitan_rom;
+        self.opentitan_test_status = next.opentitan_test_status;
+        self.opentitan_lifecycles = next.opentitan_lifecycles;
+        self.opentitan_otps = next.opentitan_otps;
+        self.opentitan_reset_managers = next.opentitan_reset_managers;
+        self.opentitan_power_managers = next.opentitan_power_managers;
+        self.opentitan_aon_timers = next.opentitan_aon_timers;
+        self.opentitan_timers = next.opentitan_timers;
+        self.opentitan_kmacs = next.opentitan_kmacs;
+        self.opentitan_hmacs = next.opentitan_hmacs;
+        self.opentitan_clocks = next.opentitan_clocks;
+        self.opentitan_sysrsts = next.opentitan_sysrsts;
+        self.opentitan_otbns = next.opentitan_otbns;
+        self.opentitan_otbn_integrity_nmi = next.opentitan_otbn_integrity_nmi;
+        self.opentitan_alerts = next.opentitan_alerts;
+        self.opentitan_edns = next.opentitan_edns;
+        self.opentitan_entropy = next.opentitan_entropy;
+        self.opentitan_csrngs = next.opentitan_csrngs;
+        self.opentitan_key_managers = next.opentitan_key_managers;
+        self.opentitan_aes = next.opentitan_aes;
+        self.opentitan_gpios = next.opentitan_gpios;
+        self.opentitan_spi_devices = next.opentitan_spi_devices;
+        self.opentitan_spi_hosts = next.opentitan_spi_hosts;
+        self.opentitan_i2cs = next.opentitan_i2cs;
+        self.opentitan_uarts = next.opentitan_uarts;
+        self.gpio_leds = next.gpio_leds;
+        self.led_events = next.led_events;
+        Ok(())
+    }
+}

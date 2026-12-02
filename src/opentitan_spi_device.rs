@@ -178,3 +178,11 @@ impl NativePeripheral for SpiDevice {
         }
     }
 }
+
+crate::snapshot::device_state!(Fifo {
+    read, write,
+});
+
+crate::snapshot::device_state!(SpiDevice {
+    sram, rx, tx, control, watermark, interrupt_state, interrupt_enable,
+});

@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
 pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0c";
 pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1b";
+pub(crate) const IBEX_MAGIC: &[u8; 9] = b"PENVIBEX\x01";
 pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
@@ -270,5 +271,46 @@ impl<T: DeviceState> DeviceState for std::ops::Range<T> {
 
     fn load_state(input: &mut impl Read) -> io::Result<Self> {
         Ok(T::load_state(input)?..T::load_state(input)?)
+    }
+}
+
+macro_rules! enum_state {
+    ($type:ident { $($variant:ident = $tag:literal),+ $(,)? }) => {
+        impl $crate::snapshot::DeviceState for $type {
+            fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+                let tag: u8 = match self { $(Self::$variant => $tag),+ };
+                $crate::snapshot::DeviceState::save_state(&tag, output)
+            }
+
+            fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+                match <u8 as $crate::snapshot::DeviceState>::load_state(input)? {
+                    $($tag => Ok(Self::$variant),)+
+                    _ => Err($crate::snapshot::invalid("invalid snapshot enum tag")),
+                }
+            }
+        }
+    };
+}
+pub(crate) use enum_state;
+
+impl<T: DeviceState + Ord + std::hash::Hash> DeviceState for std::collections::HashSet<T> {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        let mut entries = self.iter().collect::<Vec<_>>();
+        entries.sort_unstable();
+        entries.len().save_state(output)?;
+        for entry in entries {
+            entry.save_state(output)?;
+        }
+        Ok(())
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        let mut values = Self::new();
+        for _ in 0..read_collection_len(input)? {
+            if !values.insert(T::load_state(input)?) {
+                return Err(invalid("duplicate snapshot set entry"));
+            }
+        }
+        Ok(values)
     }
 }

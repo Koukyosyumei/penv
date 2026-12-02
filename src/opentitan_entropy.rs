@@ -257,3 +257,8 @@ impl Source {
         }
     }
 }
+
+crate::snapshot::device_state!(Source {
+    name, base, routes, random, registers, firmware, observe, packer, raw_packer, conditioner,
+    conditioned, output, hardware_output,
+});

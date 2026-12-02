@@ -120,3 +120,7 @@ impl Hmac {
         self.pending |= 1;
     }
 }
+
+crate::snapshot::device_state!(Hmac {
+    name, base, irq, fatal_alert, pending, enabled, config, key, digest, message,
+});

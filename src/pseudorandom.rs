@@ -153,3 +153,7 @@ impl Pseudorandom {
         })
     }
 }
+
+crate::snapshot::device_state!(Sequence {
+    samples, next,
+});

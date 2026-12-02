@@ -1343,3 +1343,37 @@ mod tests {
         }
     }
 }
+
+crate::snapshot::device_state!(AddressTrigger {
+    control, address,
+});
+
+crate::snapshot::device_state!(Triggers {
+    selected, entries,
+});
+
+crate::snapshot::device_state!(Supervisor {
+    delegation, interrupt_delegation, injected_interrupts, satp, vector, scratch, epc, cause,
+    value,
+});
+
+crate::snapshot::device_state!(Counters {
+    cycle, time, instret, inhibit, machine_enable, supervisor_enable, instret_written,
+});
+
+crate::snapshot::device_state!(ClicState {
+    table, threshold, level,
+});
+
+crate::snapshot::device_state!(Csr {
+    hart_id, m_extension, zmmul, a_extension, c_extension, compressed_single, compressed_double,
+    jump_vector_table, embedded_base, sscofpmf, renode_non_leaf_ptes, cycles_per_instruction,
+    andes, status, f_extension, d_extension, fcsr, vector_bootstrap, counters, user_supported,
+    pmp, privilege, supervisor, triggers, interrupt_enable, pending, ibex, vex, minerva,
+    local_irq_mask, local_irq_pending, vex_supervisor_irq_mask, vex_supervisor_irq_pending,
+    local_irq_levels, vex_dcache_info, vector, interrupt_mode, clic, clic_iselect, scratch,
+    exception_pc, cause, trap_value, nmi_address, nmi_length, nmi_pending,
+});
+
+crate::snapshot::enum_state!(Privilege { User = 0, Supervisor = 1, Machine = 3 });
+crate::snapshot::enum_state!(InterruptMode { Auto = 0, Direct = 1, Vectored = 2 });

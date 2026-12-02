@@ -114,3 +114,7 @@ impl Device {
         }
     }
 }
+
+crate::snapshot::device_state!(Device {
+    name, base, reset_manager, irq, alert, regs, button, deadline,
+});

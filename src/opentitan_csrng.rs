@@ -246,3 +246,12 @@ impl Csrng {
         self.pending |= 1;
     }
 }
+
+crate::snapshot::device_state!(Drbg {
+    key, counter, reseeds,
+});
+
+crate::snapshot::device_state!(Csrng {
+    name, base, entropy_source, interrupts, alerts, control, pending, enabled, write_enable,
+    failed, command_error, valid, fips, selection, drbg, output, state, command,
+});

@@ -106,3 +106,8 @@ fn stub_name(address: u32) -> Option<String> {
         _ => return None,
     })
 }
+
+crate::snapshot::device_state!(AndesCsrs {
+    bfloat16, vector_bfloat16, quad_mac, misc_control, stack_control, stack_bound, stack_base,
+    stack_warning_logged,
+});

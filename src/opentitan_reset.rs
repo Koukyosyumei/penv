@@ -102,3 +102,29 @@ impl Manager {
         self.pending = None;
     }
 }
+
+crate::snapshot::device_state!(Manager {
+    name, base, reset_pc, skips, alerts, request, reason, regwen, modules, pending,
+});
+
+impl crate::snapshot::DeviceState for Cause {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let (tag, sleeping): (u8, bool) = match *self {
+            Self::Software => (0, false),
+            Self::LifeCycle => (1, false),
+            Self::Watchdog { sleeping } => (2, sleeping),
+            Self::Wakeup => (3, false),
+        };
+        (tag, sleeping).save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match <(u8, bool)>::load_state(input)? {
+            (0, false) => Ok(Self::Software),
+            (1, false) => Ok(Self::LifeCycle),
+            (2, sleeping) => Ok(Self::Watchdog { sleeping }),
+            (3, false) => Ok(Self::Wakeup),
+            _ => Err(crate::snapshot::invalid("invalid OpenTitan reset cause")),
+        }
+    }
+}

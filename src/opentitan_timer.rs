@@ -108,3 +108,8 @@ impl Timer {
         self.forced = false;
     }
 }
+
+crate::snapshot::device_state!(Timer {
+    name, base, hart, provider, fatal_alert, frequency, epoch_ns, counter, compare, config,
+    enabled, irq_enabled, forced,
+});

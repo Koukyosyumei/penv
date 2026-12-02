@@ -250,3 +250,37 @@ impl NativePeripheral for OpenTitanI2c {
         }
     }
 }
+
+crate::snapshot::device_state!(OpenTitanI2c {
+    @default(slaves)
+    mode, interrupts, interrupt_enable, fifo_control, format, rx, tx, acquired, host_transfer,
+    target_active,
+});
+
+impl OpenTitanI2c {
+    pub(crate) fn supports_snapshot(&self) -> bool {
+        self.slaves.is_empty()
+    }
+}
+
+impl crate::snapshot::DeviceState for Transfer {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let data: [u8; 3] = match *self {
+            Self::Idle => [0, 0, 0],
+            Self::Select(address) => [1, address, 0],
+            Self::Active(address, mode) => [2, address, mode],
+            Self::Missing => [3, 0, 0],
+        };
+        data.save_state(output)
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match <[u8; 3]>::load_state(input)? {
+            [0, 0, 0] => Ok(Self::Idle),
+            [1, address, 0] => Ok(Self::Select(address)),
+            [2, address, mode] => Ok(Self::Active(address, mode)),
+            [3, 0, 0] => Ok(Self::Missing),
+            _ => Err(crate::snapshot::invalid("invalid OpenTitan I2C transfer")),
+        }
+    }
+}

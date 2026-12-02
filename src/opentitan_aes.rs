@@ -195,3 +195,8 @@ impl NativePeripheral for OpenTitanAes {
         }
     }
 }
+
+crate::snapshot::device_state!(OpenTitanAes {
+    shares, iv, input, output, key, sideload, control, auxiliary, auxiliary_write_enable, ready,
+    valid, random,
+});

@@ -107,3 +107,7 @@ impl Device {
         None
     }
 }
+
+crate::snapshot::device_state!(Device {
+    name, base, csrng, routes, registers, auto, reseed, generate,
+});

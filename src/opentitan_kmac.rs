@@ -299,3 +299,21 @@ fn right_length(bytes: &[u8]) -> Option<(&[u8], usize)> {
     let bits = count.iter().fold(0usize, |n, &b| (n << 8) | b as usize);
     bits.is_multiple_of(8).then_some((data, bits / 8))
 }
+
+crate::snapshot::device_state!(Device {
+    name, base, routes, config, pending, enable, phase, error, key_len, shares, prefix,
+    sideload, message, state, rate, output,
+});
+
+impl crate::snapshot::DeviceState for Output {
+    fn save_state(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Fixed(bytes) => bytes.save_state(output),
+            _ => Err(crate::snapshot::invalid("snapshot during an active OpenTitan extendable-output digest")),
+        }
+    }
+
+    fn load_state(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        Vec::load_state(input).map(Self::Fixed)
+    }
+}

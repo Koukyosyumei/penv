@@ -120,3 +120,7 @@ impl Device {
         true
     }
 }
+
+crate::snapshot::device_state!(Device {
+    name, base, otp, reset, alerts, id, tokens, registers, claimed,
+});

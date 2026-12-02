@@ -184,3 +184,13 @@ impl Timer {
         self.advance(now);
     }
 }
+
+crate::snapshot::device_state!(Counter {
+    epoch, value, control,
+});
+
+crate::snapshot::device_state!(Timer {
+    name, base, power_manager, reset_manager, routes, frequency, wakeup, watchdog,
+    wakeup_threshold, bark_threshold, bite_threshold, unlocked, wakeup_cause, pending, previous,
+    bite_pending, sleeping,
+});

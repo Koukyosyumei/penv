@@ -311,3 +311,7 @@ mod tests {
         assert!(matches!(flash.read(0x1b4), Read::Data(a) if a == memory + 0x800));
     }
 }
+
+crate::snapshot::device_state!(Controller {
+    name, base, memory, interrupts, alerts, size, registers, cursor, info,
+});
