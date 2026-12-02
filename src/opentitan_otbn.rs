@@ -153,7 +153,10 @@ impl Device {
         let mut call_stack = Vec::with_capacity(8);
         self.retired = 0;
         self.errors = 0;
-        for _ in 0..1_000_000 {
+        // Keep a host-side bound for a guest program that never terminates.
+        // Modular exponentiation can retire more than a million instructions.
+        const INSTRUCTION_LIMIT: u32 = 16_000_000;
+        for _ in 0..INSTRUCTION_LIMIT {
             let Some(insn) = word_index(pc).map(|index| self.instructions[index]) else {
                 self.errors |= 2;
                 return;
