@@ -189,6 +189,21 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+pub(crate) struct OpenTitanI2cMapping {
+    pub name: String,
+    pub base: u32,
+    pub model: crate::opentitan_i2c::OpenTitanI2c,
+    pub interrupts: [Option<(String, u32)>; 16],
+    pub fatal_alert: Option<(String, u32)>,
+}
+
+impl OpenTitanI2cMapping {
+    fn offset(&self, address: u32, width: usize) -> Option<u32> {
+        let offset = address.checked_sub(self.base)?;
+        (width == 4 && offset % 4 == 0 && offset < crate::opentitan_i2c::OpenTitanI2c::SIZE).then_some(offset)
+    }
+}
+
 struct PotatoUart {
     base: u32,
     name: String,
@@ -597,6 +612,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_i2cs: Vec<OpenTitanI2cMapping>,
     pub(crate) opentitan_uarts: Vec<crate::opentitan_uart::Uart>,
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
@@ -4044,6 +4060,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_i2cs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_i2c::OpenTitanI2c::SIZE))
             || self.opentitan_uarts.iter().any(|uart| overlaps_range(start, end, uart.base, crate::opentitan_uart::Uart::SIZE))
             || self.cadence_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::cadence_uart::MappedCadenceUart::SIZE)
@@ -4524,6 +4541,22 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_i2c(&mut self, device: OpenTitanI2cMapping) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_i2c::OpenTitanI2c::SIZE)?;
+        self.opentitan_i2cs.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_i2c_interrupts(&mut self, index: usize) {
+        let device = &self.opentitan_i2cs[index];
+        for (bit, route) in device.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, device.model.irq(1 << bit));
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_uart(&mut self, uart: crate::opentitan_uart::Uart) -> Result<(), String> {
@@ -6131,6 +6164,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_i2cs.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_i2c::OpenTitanI2c::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_uarts.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_uart::Uart::SIZE).then(|| device.base + offset);
         }
@@ -11848,6 +11884,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((device, offset)) = self.opentitan_i2cs.iter_mut()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            return Ok(crate::bus_translation::NativePeripheral::read(&mut device.model, None, offset.into()) as u32);
+        }
         if let Some(value) = self.opentitan_uarts.iter_mut().find_map(|uart| uart.offset(address, N).map(|offset| uart.read(offset))) {
             return Ok(value);
         }
@@ -13752,6 +13792,12 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_i2cs.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
+            crate::bus_translation::NativePeripheral::write(&mut self.opentitan_i2cs[index].model, None, offset.into(), value.into());
+            self.sync_opentitan_i2c_interrupts(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_uarts.iter().enumerate()

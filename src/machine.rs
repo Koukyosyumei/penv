@@ -2439,6 +2439,10 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for index in 0..self.bus.opentitan_i2cs.len() {
+                self.bus.opentitan_i2cs[index].model.reset();
+                self.bus.sync_opentitan_i2c_interrupts(index);
+            }
             for index in 0..self.bus.opentitan_uarts.len() {
                 self.bus.opentitan_uarts[index].reset();
                 self.bus.sync_opentitan_uart_interrupts(index);

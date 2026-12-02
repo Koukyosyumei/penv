@@ -35,6 +35,13 @@ pub struct OpenTitanI2c {
 }
 
 impl OpenTitanI2c {
+    pub const SIZE: u32 = 0x1000;
+
+    pub fn reset(&mut self) {
+        let slaves = std::mem::take(&mut self.slaves);
+        *self = Self { slaves, ..Self::default() };
+    }
+
     pub fn register(&mut self, address: u8, slave: impl Slave + 'static) {
         self.slaves.insert(address, Box::new(slave));
     }

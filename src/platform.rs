@@ -891,6 +891,32 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "I2C.OpenTitan_I2C" => {
+                let mut device = crate::bus::OpenTitanI2cMapping {
+                    name: entry.name.clone(), base: entry.address()?, model: Default::default(),
+                    interrupts: Default::default(), fatal_alert: None,
+                };
+                let signals = ["FormatWatermarkIRQ", "RxWatermarkIRQ", "FormatOverflowIRQ",
+                    "RxOverflowIRQ", "NakIRQ", "SclInterfaceIRQ", "SdaInterfaceIRQ", "StretchTimeoutIRQ",
+                    "SdaUnstableIRQ", "TransactionCompleteIRQ", "TxEmptyIRQ", "TxNonEmptyIRQ",
+                    "TxOverflowIRQ", "AcqOverflowIRQ", "AckAfterStopIRQ", "HostTimeoutIRQ"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected I2C output route"))?;
+                    let signal = signal.trim();
+                    let route = opentitan_alert_route(entry, target.trim())?;
+                    let slot = if signal == "FatalAlert" {
+                        &mut device.fatal_alert
+                    } else if let Some(index) = signals.iter().position(|&name| name == signal) {
+                        &mut device.interrupts[index]
+                    } else {
+                        return Err(entry.error("unknown I2C output"));
+                    };
+                    if slot.replace(route).is_some() {
+                        return Err(entry.error("duplicate I2C output route"));
+                    }
+                }
+                machine.bus.map_opentitan_i2c(device).map_err(|error| entry.error(&error))?;
+            }
             "UART.OpenTitan_UART" => {
                 let mut uart = crate::opentitan_uart::Uart::new(entry.name.clone(), entry.address()?);
                 let signals = ["TxWatermarkIRQ", "RxWatermarkIRQ", "TxEmptyIRQ", "RxOverflowIRQ",
