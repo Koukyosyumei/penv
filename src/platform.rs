@@ -891,6 +891,32 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "SPI.OpenTitan_SpiDevice" => {
+                let mut device = crate::bus::OpenTitanSpiDeviceMapping {
+                    name: entry.name.clone(), base: entry.address()?, model: Default::default(),
+                    interrupts: Default::default(), fatal_alert: None,
+                };
+                let signals = ["GenericRxFull", "GenericRxWatermark", "GenericTxWatermark",
+                    "GenericRxError", "GenericRxOverflow", "GenericTxUnderflow", "UploadCmdFifoNotEmpty",
+                    "UploadPayloadNotEmpty", "UploadPayloadOverflow", "ReadBufferWatermark",
+                    "ReadBufferFlip", "TPMHeaderNotEmpty"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected SPI device output route"))?;
+                    let signal = signal.trim();
+                    let route = opentitan_alert_route(entry, target.trim())?;
+                    let slot = if signal == "FatalAlert" {
+                        &mut device.fatal_alert
+                    } else if let Some(index) = signals.iter().position(|&name| name == signal) {
+                        &mut device.interrupts[index]
+                    } else {
+                        return Err(entry.error("unknown SPI device output"));
+                    };
+                    if slot.replace(route).is_some() {
+                        return Err(entry.error("duplicate SPI device output route"));
+                    }
+                }
+                machine.bus.map_opentitan_spi_device(device).map_err(|error| entry.error(&error))?;
+            }
             "SPI.OpenTitan_SpiHost" => {
                 let mut chip_selects = None;
                 let mut interrupts = [const { None }; 2];

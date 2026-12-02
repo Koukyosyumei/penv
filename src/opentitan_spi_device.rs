@@ -68,6 +68,10 @@ impl Default for SpiDevice {
 }
 
 impl SpiDevice {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn transmit(&mut self, incoming: u8) -> u8 {
         let (rx, tx) = self.sram.split_at_mut(CAPACITY);
         let output = self.tx.pop(tx);

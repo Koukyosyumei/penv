@@ -189,6 +189,32 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+pub(crate) struct OpenTitanSpiDeviceMapping {
+    pub name: String,
+    pub base: u32,
+    pub model: crate::opentitan_spi_device::SpiDevice,
+    pub interrupts: [Option<(String, u32)>; 12],
+    pub fatal_alert: Option<(String, u32)>,
+}
+
+impl OpenTitanSpiDeviceMapping {
+    const SIZE: u32 = 0x2000;
+
+    fn offset(&self, address: u32, width: usize) -> Option<(u64, crate::dma_engine::Width)> {
+        use crate::dma_engine::Width;
+        let offset = address.checked_sub(self.base)?;
+        if offset >= Self::SIZE {
+            return None;
+        }
+        let access = match width {
+            1 => Width::Byte,
+            4 if offset.is_multiple_of(4) => Width::DoubleWord,
+            _ => return None,
+        };
+        Some((offset.into(), access))
+    }
+}
+
 pub(crate) struct OpenTitanI2cMapping {
     pub name: String,
     pub base: u32,
@@ -612,6 +638,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_spi_devices: Vec<OpenTitanSpiDeviceMapping>,
     pub(crate) opentitan_spi_hosts: Vec<crate::opentitan_spi_host::Host>,
     pub(crate) opentitan_i2cs: Vec<OpenTitanI2cMapping>,
     pub(crate) opentitan_uarts: Vec<crate::opentitan_uart::Uart>,
@@ -4061,6 +4088,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_spi_devices.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanSpiDeviceMapping::SIZE))
             || self.opentitan_spi_hosts.iter().any(|host| overlaps_range(start, end, host.base, crate::opentitan_spi_host::Host::SIZE))
             || self.opentitan_i2cs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_i2c::OpenTitanI2c::SIZE))
             || self.opentitan_uarts.iter().any(|uart| overlaps_range(start, end, uart.base, crate::opentitan_uart::Uart::SIZE))
@@ -4543,6 +4571,22 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_spi_device(&mut self, device: OpenTitanSpiDeviceMapping) -> Result<(), String> {
+        self.check_peripheral_range(device.base, OpenTitanSpiDeviceMapping::SIZE)?;
+        self.opentitan_spi_devices.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_spi_device_interrupts(&mut self, index: usize) {
+        let device = &self.opentitan_spi_devices[index];
+        for (bit, route) in device.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, device.model.interrupt(1 << bit));
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_spi_host(&mut self, host: crate::opentitan_spi_host::Host) -> Result<(), String> {
@@ -6193,6 +6237,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_spi_devices.iter().find(|device| device.name == bare) {
+            return (offset < OpenTitanSpiDeviceMapping::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_spi_hosts.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_spi_host::Host::SIZE).then(|| device.base + offset);
         }
@@ -11916,6 +11963,11 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((device, offset, width)) = self.opentitan_spi_devices.iter_mut().find_map(|device| {
+            device.offset(address, N).map(|(offset, width)| (device, offset, width))
+        }) {
+            return Ok(crate::bus_translation::NativePeripheral::read_width(&mut device.model, None, offset, width) as u32);
+        }
         if matches!(N, 1 | 2 | 4)
             && let Some((host, offset)) = self.opentitan_spi_hosts.iter_mut()
                 .find_map(|host| host.offset(address).map(|offset| (host, offset))) {
@@ -13829,6 +13881,13 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset, access)) = self.opentitan_spi_devices.iter().enumerate().find_map(|(index, device)| {
+            device.offset(address, width).map(|(offset, access)| (index, offset, access))
+        }) {
+            crate::bus_translation::NativePeripheral::write_width(&mut self.opentitan_spi_devices[index].model, None, offset, access, value.into());
+            self.sync_opentitan_spi_device_interrupts(index);
             return Ok(());
         }
         if matches!(width, 1 | 2 | 4)
