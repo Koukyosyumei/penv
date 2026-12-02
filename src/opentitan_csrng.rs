@@ -192,7 +192,9 @@ impl Csrng {
 
     fn execute(&mut self, header: u32, words: &[u32], entropy: impl FnOnce() -> Option<[u8; 48]>) {
         let operation = header & 15;
-        let needs_entropy = matches!(operation, 1 | 2) && header & 0x100 == 0;
+        // FLAG0 is a four-bit MuBi field. True disables the entropy source.
+        let disable_entropy = (header >> 8) & 15 == 6;
+        let needs_entropy = matches!(operation, 1 | 2) && !disable_entropy;
         let mut seed = if needs_entropy {
             self.pending |= 2;
             let Some(seed) = entropy() else {
