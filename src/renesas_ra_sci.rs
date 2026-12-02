@@ -23,6 +23,7 @@ pub(crate) struct Sci {
     iic_end_irq: bool,
     ra6: Option<[u8; 0x20]>,
     iic: Option<Box<crate::renesas_ra_iic::Iic>>,
+    spi_sensor: Option<(String, VecDeque<u8>)>,
 }
 
 impl Sci {
@@ -40,6 +41,7 @@ impl Sci {
             iic_end_irq: false,
             ra6: None,
             iic: None,
+            spi_sensor: None,
         }
     }
 
@@ -53,6 +55,25 @@ impl Sci {
 
     pub(crate) fn iic(&mut self) -> Option<&mut crate::renesas_ra_iic::Iic> {
         self.iic.as_deref_mut()
+    }
+
+    pub(crate) fn attach_spi_sensor(&mut self, name: String) -> Result<(), String> {
+        if self.ra6.is_none() || self.spi_sensor.is_some() {
+            return Err("SCI controller does not accept another SPI sensor".into());
+        }
+        self.spi_sensor = Some((name, VecDeque::new()));
+        Ok(())
+    }
+
+    pub(crate) fn feed_spi_sensor(&mut self, name: &str, byte: u8) -> Result<(), String> {
+        let (_, samples) = self.spi_sensor.as_mut().filter(|(sensor, _)| sensor == name)
+            .ok_or("unknown SCI SPI sensor")?;
+        samples.push_back(byte);
+        Ok(())
+    }
+
+    fn spi_mode(&self) -> bool {
+        self.spi_sensor.is_some() && self.ra6.as_ref().is_some_and(|regs| regs[0] & 0x80 != 0)
     }
 
     fn iic_mode(&self) -> bool {
@@ -97,7 +118,7 @@ impl Sci {
     }
 
     fn update_interrupts(&mut self) {
-        if self.uart_mode() {
+        if self.uart_mode() || self.spi_mode() {
             if let Some(registers) = &self.ra6 {
                 let control = registers[2];
                 self.pending |= u8::from(!self.input.is_empty() && control & RA6_RECEIVE_IRQ != 0)
@@ -213,6 +234,7 @@ impl Sci {
 
     fn write_ra6(&mut self, offset: u32, value: u8, step_hz: u32) -> Option<u8> {
         let uart = self.uart_mode();
+        let spi = self.spi_mode();
         if self.iic_mode() && self.write_ra6_iic(offset, value) {
             return None;
         }
@@ -230,6 +252,11 @@ impl Sci {
                         self.update_interrupts();
                     }
                 }
+            }
+            3 | 0xe if spi && registers[2] & RA6_TRANSMIT != 0 => {
+                let (_, samples) = self.spi_sensor.as_mut().unwrap();
+                self.input.push_back(samples.pop_front().unwrap_or(0));
+                self.update_interrupts();
             }
             3 | 0xe if uart && registers[2] & RA6_TRANSMIT != 0 => {
                 self.update_interrupts();
@@ -287,6 +314,23 @@ impl Sci {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ra6_spi_feeds_one_sample_per_transfer_then_returns_zero() {
+        let mut sci = Sci::new_ra6(0, "sci0".into(), [Some(10), None, None]);
+        sci.attach_spi_sensor("sensor".into()).unwrap();
+        sci.feed_spi_sensor("sensor", 0x42).unwrap();
+        sci.write(0, 0x80, 1000);
+        sci.write(2, u32::from(RA6_TRANSMIT | RA6_RECEIVE_IRQ), 1000);
+        sci.write(3, 0xff, 1000);
+        let mut events = Vec::new();
+        sci.tick(|event, level| events.push((event, level)));
+        assert_eq!(events, [(10, true), (10, false)]);
+        assert_eq!(sci.read(4, 0), 0xc4);
+        assert_eq!(sci.read(5, 0), 0x42);
+        sci.write(3, 0xff, 1000);
+        assert_eq!(sci.read(5, 0), 0);
+    }
 
     #[test]
     fn ra6_simple_iic_reads_a_sensor_and_signals_bus_conditions() {

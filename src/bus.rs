@@ -8040,6 +8040,19 @@ impl Bus {
         device.attach(address, eeprom)
     }
 
+    pub(crate) fn attach_renesas_spi_sensor(&mut self, target: &str, sensor: String) -> Result<(), String> {
+        let target = target.strip_prefix("sysbus.").unwrap_or(target);
+        self.renesas_ra_sci.iter_mut().find(|sci| sci.name == target)
+            .ok_or("unknown Renesas SCI controller")?.attach_spi_sensor(sensor)
+    }
+
+    pub(crate) fn feed_renesas_spi_sensor(&mut self, target: &str, byte: u8) -> Result<(), String> {
+        let target = target.strip_prefix("sysbus.").unwrap_or(target);
+        let (controller, sensor) = target.split_once('.').ok_or("expected SCI controller and sensor")?;
+        self.renesas_ra_sci.iter_mut().find(|sci| sci.name == controller)
+            .ok_or("unknown Renesas SCI controller")?.feed_spi_sensor(sensor, byte)
+    }
+
     fn renesas_sensor_bus(&mut self, target: &str) -> Option<&mut crate::renesas_ra_iic::Iic> {
         self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target).or_else(|| {
             self.renesas_ra_sci.iter_mut().find(|bus| bus.name == target)

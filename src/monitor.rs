@@ -1152,6 +1152,8 @@ enum Action {
     XadcSource(String, String, u16, u32),
     CosimulationOverlay(crate::cosimulation::Configuration),
     VirtioBlockOverlay(crate::virtio_block::Configuration),
+    RenesasSpiSensor(String, String),
+    FeedRenesasSpiSensor(String, u8),
     VirtioBlockDiskId(String),
     VirtioBlockImage(String, Asset, PathBuf, bool),
     OpenTitanLoadVmem(String, Asset, PathBuf),
@@ -2743,6 +2745,10 @@ fn run_commands<'a>(
             }
             Action::ArmStm32UartOverlay(settings) =>
                 machine.bus.map_arm_stm32_uart(settings).map(|()| None),
+            Action::RenesasSpiSensor(parent, name) =>
+                machine.bus.attach_renesas_spi_sensor(parent, name.clone()).map(|()| None),
+            Action::FeedRenesasSpiSensor(target, value) =>
+                machine.bus.feed_renesas_spi_sensor(target, *value).map(|()| None),
             Action::VirtioBlockOverlay(config) => machine.bus
                 .map_virtio_block(config, session.selected_machine().unwrap_or("machine-0")).map(|()| None),
             Action::VirtioBlockDiskId(target) => {
@@ -5527,7 +5533,7 @@ fn is_empty_machine_action(action: &Action) -> bool {
         | Action::RunToSyncPoint | Action::SetEmulationPaused(_)
         | Action::ClearMemory | Action::DescribeSnapshotPlatform | Action::InvalidPythonSource(..)
         | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..) | Action::SetCrashOnAbort(..)
-        | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..))
+        | Action::RenesasSpiSensor(..) | Action::FeedRenesasSpiSensor(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..))
 }
 
 pub fn run_console_script(boot: &Boot, output: &mut impl Write) -> Result<(), String> {
@@ -6398,6 +6404,11 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
         let (cpu, count) = device_properties(&entry.body)?;
         let address = entry.sized_sysbus_address(Device::SIZE)?;
         return Ok(Action::ExternalMmuOverlay(entry.name.clone(), cpu.to_owned(), address, count));
+    }
+    if let [sensor] = entries.as_slice() && sensor.model == "Sensors.GenericSPISensor" && sensor.body.is_empty() {
+        let parent = sensor.registration.as_deref().filter(|parent| !parent.contains(char::is_whitespace))
+            .ok_or("SPI sensor requires an SCI parent")?;
+        return Ok(Action::RenesasSpiSensor(parent.into(), sensor.name.clone()));
     }
     if let [slave] = entries.as_slice() && slave.model == "Mocks.DummySPISlave" && slave.body.is_empty() {
         let (parent, chip) = slave.registration.as_deref().and_then(|registration| registration.split_once(' '))
@@ -8623,6 +8634,11 @@ fn execute(
             }
             Some(Action::SetupSeggerRtt(resolve(console)?.to_owned(), enabled))
         }
+        [target, "FeedSample", value] if target.trim_start_matches("sysbus.").contains('.') => {
+            let value = u8::try_from(crate::parse_address(resolve(value)?)?)
+                .map_err(|_| "SPI sample must fit in a byte")?;
+            Some(Action::FeedRenesasSpiSensor(resolve(target)?.into(), value))
+        }
         [target, "FeedSample", x, y, z, repeat @ ..]
             if repeat.len() <= 1 && resolve(target)?.trim_start_matches("sysbus.").contains('.') =>
         {
@@ -8903,7 +8919,7 @@ fn execute(
                         | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
                         | Action::SetCrashOnAbort(..) | Action::InstallCustomInstruction(..)
                         | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels
-                        | Action::RamOverlay(..) | Action::ArmCpuOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
+                        | Action::RamOverlay(..) | Action::ArmCpuOverlay(..) | Action::Pl330Overlay(..) | Action::ArmStm32UartOverlay(..) | Action::XadcSource(..) | Action::XadcVoltage(..) | Action::CosimulationOverlay(..) | Action::CosimulationLibrary(..) | Action::CosimulationInactiveLibrary(..) | Action::RenesasSpiSensor(..) | Action::FeedRenesasSpiSensor(..) | Action::VirtioBlockOverlay(..) | Action::VirtioBlockDiskId(..) | Action::VirtioBlockImage(..) | Action::OpenTitanLoadVmem(..) | Action::OtbnLoadElf(..) | Action::OtbnPattern(..) | Action::OtbnCommand(..) | Action::OtbnRegister(..) | Action::SpiFlashOverlay(..) | Action::ArmGpioLedOverlay(..) | Action::PeripheralList | Action::ExportPeripherals(..) | Action::SubobjectTester(..) | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::LoadMonitorSymbols(..) | Action::ClearMonitorSymbols(..)
                         | Action::CpuSecurityState(..) | Action::CpuPreserveFp(..) | Action::CpuFpuEnabled(..) | Action::CpuSau(..) | Action::CpuIdau(..) | Action::CpuIdauRegion(..) | Action::CpuNonsecureVectorTable(..) | Action::NvicLockup(..)
                         | Action::CpuMpuBackground(..) | Action::CpuTranslateAddress(..) | Action::ExternalMmu(..)
                         | Action::AssembleBlock(..)
