@@ -284,6 +284,19 @@ pub(super) fn construct(
                 machine.bus.map_arm_smmu(&entry.name, entry.address()?, context)
                     .map_err(|error| entry.error(&error))?;
             }
+            "UART.TrivialUart" => {
+                keys_in(entry, &entry.body, &[])?;
+                let registration = entry.sysbus_address()?.ok_or_else(|| entry.error("missing UART address"))?;
+                let (base, length) = if registration.starts_with('<') {
+                    let (base, length) = crate::repl_parser::range_value(registration).map_err(|error| entry.error(error))?;
+                    let to_u32 = |value| u32::try_from(value).map_err(|_| entry.error("UART range exceeds 32 bits"));
+                    (to_u32(base)?, to_u32(length)?)
+                } else {
+                    (entry.address()?, 4)
+                };
+                machine.bus.map_trivial_uart_windows(vec![(base, length)], &entry.name)
+                    .map_err(|error| entry.error(&error))?;
+            }
             "UART.PL011" => {
                 let target = entry.body.iter().find_map(|(_, line)| {
                     let (_, destination) = line.split_once("->")?;
