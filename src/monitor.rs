@@ -8194,7 +8194,7 @@ fn execute(
                 resolve(target)?.trim_start_matches("sysbus.").into(), (*register).into(), value,
             ))
         }
-        [target, register @ ("MSTATUS" | "MEPC" | "MCAUSE" | "MTVAL" | "SEPC"), value @ ..]
+        [target, register @ ("MSTATUS" | "MEPC" | "MCAUSE" | "MTVAL" | "SEPC" | "MIP"), value @ ..]
             if value.is_empty() || ((matches!(*register, "MEPC" | "MTVAL" | "SEPC") || *register == "MSTATUS" && boot.started) && value.len() == 1) =>
         {
             let value = value.first().map(|value| crate::parse_address64(resolve(value)?)).transpose()?;

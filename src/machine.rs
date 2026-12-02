@@ -1251,7 +1251,7 @@ impl Machine {
                 return Ok(None);
             }
         }
-        if value.is_none() && matches!(register.as_str(), "mstatus" | "mepc" | "mcause" | "mtval") {
+        if value.is_none() && matches!(register.as_str(), "mstatus" | "mepc" | "mcause" | "mtval" | "mip") {
             let result = match &hart.rv64 {
                 Some(cpu) => cpu.monitor_register(&register),
                 None if hart.thumb.is_none() => hart.csr.monitor_trap_register(&register).map(u64::from),

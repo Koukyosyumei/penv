@@ -650,6 +650,7 @@ impl Csr {
     pub(crate) fn monitor_trap_register(&self, name: &str) -> Option<u32> {
         self.read(match name {
             "mepc" => 0x341,
+            "mip" => 0x344,
             "mstatus" => 0x300,
             "mcause" => 0x342,
             "mtval" => 0x343,
