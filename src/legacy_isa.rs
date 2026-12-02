@@ -284,6 +284,67 @@ impl Cpu {
                     self.power_record_result(self.registers[ra], mask);
                 }
             }
+            31 if matches!(word >> 1 & 1023, 40 | 266)
+                || wide && matches!(word >> 1 & 1023, 9 | 73 | 233) =>
+            {
+                let lhs = self.registers[ra];
+                let rhs = self.registers[rb];
+                self.registers[rd] = match word >> 1 & 1023 {
+                    9 => ((u128::from(lhs) * u128::from(rhs)) >> 64) as u64,
+                    40 => rhs.wrapping_sub(lhs),
+                    73 => (((lhs as i64 as i128) * (rhs as i64 as i128)) >> 64) as u64,
+                    233 => lhs.wrapping_mul(rhs),
+                    _ => lhs.wrapping_add(rhs),
+                } & mask;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[rd], mask);
+                }
+            }
+            31 if matches!(word >> 1 & 1023, 26 | 922 | 954)
+                || wide && matches!(word >> 1 & 1023, 58 | 986) =>
+            {
+                let source = self.registers[rd];
+                self.registers[ra] = match word >> 1 & 1023 {
+                    26 => u64::from((source as u32).leading_zeros()),
+                    58 => u64::from(source.leading_zeros()),
+                    922 => source as i16 as i64 as u64,
+                    954 => source as i8 as i64 as u64,
+                    _ => source as i32 as i64 as u64,
+                } & mask;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[ra], mask);
+                }
+            }
+            31 if matches!(word >> 1 & 1023, 24 | 536)
+                || wide && matches!(word >> 1 & 1023, 27 | 539) =>
+            {
+                let source = self.registers[rd];
+                let shift = self.registers[rb] as u32;
+                self.registers[ra] = match word >> 1 & 1023 {
+                    24 => u64::from((source as u32).checked_shl(shift & 63).unwrap_or(0)),
+                    536 => u64::from((source as u32).checked_shr(shift & 63).unwrap_or(0)),
+                    27 => source.checked_shl(shift & 127).unwrap_or(0),
+                    _ => source.checked_shr(shift & 127).unwrap_or(0),
+                };
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[ra], mask);
+                }
+            }
+            31 if matches!(word >> 1 & 1023, 459 | 491)
+                || wide && matches!(word >> 1 & 1023, 457 | 489) =>
+            {
+                let lhs = self.registers[ra];
+                let rhs = self.registers[rb];
+                self.registers[rd] = match word >> 1 & 1023 {
+                    457 => lhs.checked_div(rhs).unwrap_or(0),
+                    459 => u64::from((lhs as u32).checked_div(rhs as u32).unwrap_or(0)),
+                    489 => (lhs as i64).checked_div(rhs as i64).unwrap_or(0) as u64,
+                    _ => (lhs as i32).checked_div(rhs as i32).unwrap_or(0) as i64 as u64,
+                } & mask;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[rd], mask);
+                }
+            }
             31 if matches!(word >> 1 & 1023, 339 | 467) => {
                 let spr = (word >> 16 & 31) | (word >> 6 & 0x3e0);
                 let index = match spr {
@@ -298,30 +359,64 @@ impl Cpu {
                     self.registers[rd] = self.special[index] & mask;
                 }
             }
-            32 | 34 | 36 | 38 | 40 | 44 => {
-                let address = (base.wrapping_add(displacement) & mask)
+            31 if word >> 1 & 1023 == 19 && word & (1 << 20) == 0 => {
+                self.registers[rd] = self.special[2] & u64::from(u32::MAX);
+            }
+            31 if word >> 1 & 1023 == 144 => {
+                let mask = word >> 12 & 0xff;
+                let fields = (0..8).fold(0u64, |bits, index| {
+                    bits | if mask >> index & 1 != 0 { 15 << (index * 4) } else { 0 }
+                });
+                self.special[2] = self.special[2] & !fields | self.registers[rd] & fields;
+            }
+            32..=45 | 31 if opcode != 31 || matches!(word >> 1 & 1023,
+                23 | 55 | 87 | 119 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439) =>
+            {
+                let indexed = opcode == 31;
+                let form = if indexed {
+                    32 + ((word >> 1 & 1023) - 23) / 32
+                } else {
+                    opcode
+                };
+                let update = form & 1 != 0;
+                let load = matches!(form & !1, 32 | 34 | 40 | 42);
+                if update && (ra == 0 || load && ra == rd) {
+                    return Err(format!("invalid PowerPC memory update at {:#x}", self.pc));
+                }
+                let address: u32 = (base.wrapping_add(if indexed { self.registers[rb] } else { displacement }) & mask)
                     .try_into().map_err(|_| "PowerPC data address exceeds the mapped bus")?;
-                let width = match opcode { 34 | 38 => 1, 40 | 44 => 2, _ => 4 };
-                let load = matches!(opcode, 32 | 34 | 40);
+                let width = match form & !1 { 34 | 38 => 1, 40 | 42 | 44 => 2, _ => 4 };
                 if bus.stop_before_gdb_access(slot, self.pc, u64::from(address), width, !load) {
                     return Ok(false);
                 }
                 if load {
-                    self.registers[rd] = u64::from(self.read(bus, slot, address, width, big)?);
+                    let value = self.read(bus, slot, address, width, big)?;
+                    self.registers[rd] = if form & !1 == 42 { (value as i16 as i64 as u64) & mask } else { u64::from(value) };
                 } else {
                     self.write(bus, slot, address, width, self.registers[rd] as u32, big, output)?;
                 }
+                if update {
+                    self.registers[ra] = u64::from(address);
+                }
                 bus.gdb_watch_hit = None;
             }
-            58 | 62 if wide => {
-                let kind = word & 3;
-                let load = opcode == 58;
-                let update = kind == 1;
-                if kind == 3 || (!load && kind == 2) || (update && (ra == 0 || load && ra == rd)) {
+            58 | 62 | 31 if wide && (opcode != 31 || matches!(word >> 1 & 1023, 21 | 53 | 149 | 181 | 341 | 373)) => {
+                let (load, update, width, offset) = if opcode == 31 {
+                    let form = word >> 1 & 1023;
+                    (!matches!(form, 149 | 181), matches!(form, 53 | 181 | 373),
+                        if matches!(form, 341 | 373) { 4 } else { 8 }, self.registers[rb])
+                } else {
+                    let kind = word & 3;
+                    let load = opcode == 58;
+                    if kind == 3 || (!load && kind == 2) {
+                        return Err(format!("invalid PowerPC DS-form instruction {word:#010x} at {:#x}", self.pc));
+                    }
+                    (load, kind == 1, if kind == 2 { 4 } else { 8 }, (immediate & !3) as i16 as i64 as u64)
+                };
+                if update && (ra == 0 || load && ra == rd) {
                     return Err(format!("invalid PowerPC DS-form instruction {word:#010x} at {:#x}", self.pc));
                 }
-                let address = base.wrapping_add((immediate & !3) as i16 as i64 as u64);
-                let width = if kind == 2 { 4 } else { 8 };
+                let address = base.wrapping_add(offset);
                 if !address.is_multiple_of(width as u64) {
                     return Err(format!("unaligned PowerPC access at {address:#x}"));
                 }
