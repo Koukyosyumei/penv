@@ -1539,7 +1539,7 @@ fn unpack(bytes: &[u8]) -> u64 {
 fn read_memory(bus: &mut Bus, slot: usize, address: u64, width: usize) -> Result<u64, String> {
     let value = read_memory_inner(bus, slot, address, width)?;
     if !bus.bus_watchpoints.is_empty() {
-        bus.run_aarch64_bus_watchpoints(slot, address, width, value, false)?;
+        bus.run_bus_watchpoints(slot, bus.aarch64_hook_pc, address, width, value, false)?;
     }
     Ok(value)
 }
@@ -1580,7 +1580,7 @@ fn write_memory(
     write_memory_inner(bus, slot, address, width, value, output)?;
     if !bus.bus_watchpoints.is_empty() {
         let value = value & (u64::MAX >> (64 - width * 8));
-        bus.run_aarch64_bus_watchpoints(slot, address, width, value, true)?;
+        bus.run_bus_watchpoints(slot, bus.aarch64_hook_pc, address, width, value, true)?;
     }
     Ok(())
 }

@@ -72,7 +72,15 @@ impl Cpu {
         let previous_hit = bus.gdb_watch_hit;
         if self.architecture == Architecture::Sparc {
             let old_pc = self.pc;
-            self.execute_sparc(instruction, bus, output)?;
+            let format = instruction >> 30;
+            let illegal = (format == 0 && instruction >> 22 & 7 == 0)
+                || (format == 3 && instruction >> 19 & 63 == 63);
+            if illegal && self.special[1] & 0x20 == 0 {
+                let message = format!("CPU abort [PC={:#x}]: Trap 0x02 while interrupts disabled", self.pc);
+                crate::monitor_log::record(3, &message);
+                return if bus.suppress_cpu_abort { Ok(Step::Trap) } else { Err(message) };
+            }
+            self.execute_sparc(instruction, slot, bus, output)?;
             if previous_hit.is_none() && bus.gdb_watch_hit.is_some_and(|(_, kind)| kind == 2) {
                 self.stopped_store_pc = Some(old_pc);
             }
@@ -83,7 +91,7 @@ impl Cpu {
         Ok(if bus.gdb_watch_hit.is_some() { Step::Stop(Stop::Paused) } else { Step::Retired })
     }
 
-    fn execute_sparc(&mut self, word: u32, bus: &mut Bus, output: &mut impl Write) -> Result<(), String> {
+    fn execute_sparc(&mut self, word: u32, slot: usize, bus: &mut Bus, output: &mut impl Write) -> Result<(), String> {
         let pc = self.pc as u32;
         let mut following = self.npc.wrapping_add(4);
         let rd = ((word >> 25) & 31) as usize;
@@ -131,8 +139,8 @@ impl Cpu {
             _ => {
                 let address = rs1.wrapping_add(operand);
                 match op3 {
-                    0..=2 => self.registers[rd] = u64::from(read(bus, address, [4, 1, 2][op3 as usize], true)?),
-                    4..=6 => write(bus, address, [4, 1, 2][(op3 - 4) as usize], self.registers[rd] as u32, true, output)?,
+                    0..=2 => self.registers[rd] = u64::from(self.read(bus, slot, address, [4, 1, 2][op3 as usize], true)?),
+                    4..=6 => self.write(bus, slot, address, [4, 1, 2][(op3 - 4) as usize], self.registers[rd] as u32, true, output)?,
                     _ => return Err(unsupported()),
                 }
             }
@@ -188,9 +196,9 @@ impl Cpu {
                     return Ok(false);
                 }
                 if load {
-                    self.registers[rd] = u64::from(read(bus, address, width, big)?);
+                    self.registers[rd] = u64::from(self.read(bus, slot, address, width, big)?);
                 } else {
-                    write(bus, address, width, self.registers[rd] as u32, big, output)?;
+                    self.write(bus, slot, address, width, self.registers[rd] as u32, big, output)?;
                 }
                 bus.gdb_watch_hit = None;
             }
@@ -199,22 +207,33 @@ impl Cpu {
         self.pc = next & mask;
         Ok(true)
     }
-}
 
-fn read(bus: &mut Bus, address: u32, width: usize, big: bool) -> Result<u32, String> {
-    let value = match width {
-        1 => bus.read::<1>(address),
-        2 => bus.read::<2>(address),
-        _ => bus.read::<4>(address),
-    }.map_err(|error| error.to_string())?;
-    bus.observe_gdb_access(u64::from(address), width, false);
-    Ok(convert_endian(value, width, big))
-}
+    fn read(&self, bus: &mut Bus, slot: usize, address: u32, width: usize, big: bool) -> Result<u32, String> {
+        let value = match width {
+            1 => bus.read::<1>(address),
+            2 => bus.read::<2>(address),
+            _ => bus.read::<4>(address),
+        }.map_err(|error| error.to_string())?;
+        let value = convert_endian(value, width, big);
+        bus.observe_gdb_access(u64::from(address), width, false);
+        if !bus.bus_watchpoints.is_empty() {
+            bus.run_bus_watchpoints(slot, self.pc, u64::from(address), width, u64::from(value), false)?;
+        }
+        Ok(value)
+    }
 
-fn write(bus: &mut Bus, address: u32, width: usize, value: u32, big: bool, output: &mut impl Write) -> Result<(), String> {
-    bus.write(address, width, convert_endian(value, width, big), output).map_err(|error| error.to_string())?;
-    bus.observe_gdb_access(u64::from(address), width, true);
-    Ok(())
+    fn write(
+        &self, bus: &mut Bus, slot: usize, address: u32, width: usize, value: u32,
+        big: bool, output: &mut impl Write,
+    ) -> Result<(), String> {
+        bus.write(address, width, convert_endian(value, width, big), output).map_err(|error| error.to_string())?;
+        bus.observe_gdb_access(u64::from(address), width, true);
+        if !bus.bus_watchpoints.is_empty() {
+            let value = match width { 1 => value & 0xff, 2 => value & 0xffff, _ => value };
+            bus.run_bus_watchpoints(slot, self.pc, u64::from(address), width, u64::from(value), true)?;
+        }
+        Ok(())
+    }
 }
 
 fn convert_endian(value: u32, width: usize, big: bool) -> u32 {

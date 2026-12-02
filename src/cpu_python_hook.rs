@@ -245,7 +245,7 @@ for line in sys.stdin:
         scope['request'] = request
     elif fields[0] == 'bus-hook':
         cpu.path = bytes.fromhex(fields[5]).decode()
-        scope.update(pc=int(fields[1]), address=int(fields[2]), value=int(fields[3]), width=int(fields[4]), self=cpu.Bus)
+        scope.update(pc=int(fields[1]), address=int(fields[2]), value=UnsignedAddress(fields[3]), width=int(fields[4]), self=cpu.Bus)
     elif fields[0] == 'arm-hook':
         scope.update(pc=int(fields[1]), executed=int(fields[2]))
     elif fields[0] == 'thumb-block':

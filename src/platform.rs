@@ -614,6 +614,7 @@ fn load_legacy_cpu(entries: &[Entry], root: &Path) -> Result<Machine, String> {
                     return Err(entry.error("unsupported native CPU configuration"));
                 }
                 machine.primary.name = Some(entry.name.clone());
+                machine.bus.guest_cpu_names = vec![entry.name.clone()];
                 machine.primary.legacy_cpu = Some(Box::new(crate::legacy_isa::Cpu::new(architecture, little_endian)));
             }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {

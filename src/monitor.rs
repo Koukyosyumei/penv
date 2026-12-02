@@ -1315,14 +1315,24 @@ fn peripheral_word_access(offset: u32, width: u32) -> Result<(u32, u32, u32), St
     Ok((offset & !3, (offset & 3) * 8, u32::MAX >> (32 - width * 8)))
 }
 
+#[derive(Clone)]
 struct BusScalar {
     address: u64,
+    pc_source: Option<String>,
     width: usize,
     value: Option<u64>,
     number_mode: NumberMode,
 }
 
 impl BusScalar {
+    fn resolve(&self, machine: &mut Machine) -> Result<Self, String> {
+        let mut access = self.clone();
+        if let Some(cpu) = &self.pc_source {
+            access.address = machine.monitor_named_pc(cpu)?;
+        }
+        Ok(access)
+    }
+
     fn read_value(bus: &mut crate::bus::Bus, address: u64, width: usize) -> Result<u64, String> {
         if width == 8 && let Some(result) = bus.access_pydev(address, 8, None) {
             return result.map_err(|error| error.to_string());
@@ -1400,6 +1410,7 @@ impl BusScalar {
             width,
             value,
             number_mode,
+            ..
         } = *self;
         let address32 = u32::try_from(address)
             .ok()
@@ -1787,6 +1798,7 @@ fn run_commands<'a>(
                 crate::image::load_hex_in_context(machine, file, context).map(|()| None)
             }
             Action::ContextBusScalar(access, context) => {
+                let access = access.resolve(machine)?;
                 let (slot, cortex_m) = machine.monitor_bus_context(context)?;
                 let previous = machine.bus.select_scoped_nvic(slot);
                 let guest = machine.bus.guest_access.replace((slot, 0));
@@ -1879,8 +1891,8 @@ fn run_commands<'a>(
             Action::RzgSpiConnect(master, slave, chip_select) =>
                 machine.bus.connect_rzg_spi(master, slave, *chip_select).map(|()| None),
             Action::AddBusWatchpoint(address, width, access, source) => {
-                if !machine.has_aarch64_cpu() {
-                    return Err("bus Python watchpoints require an AArch64 CPU".into());
+                if !machine.has_aarch64_cpu() && machine.primary.legacy_cpu.is_none() {
+                    return Err("bus Python watchpoints are unavailable for this CPU".into());
                 }
                 let hook = crate::cpu_python_hook::Hook::new(source, None, None)?;
                 machine.bus.bus_watchpoints.push(crate::cpu_python_hook::BusWatchpoint {
@@ -1998,6 +2010,7 @@ fn run_commands<'a>(
                 machine.bus.add_redirect(*source, *target, *size).map(|()| None)
             }
             Action::BusScalar(access) => {
+                let access = access.resolve(machine)?;
                 if access.value.is_none() {
                     access.apply(&mut machine.bus, &mut output.reply())?;
                 } else {
@@ -2713,7 +2726,7 @@ fn run_commands<'a>(
             Action::TimerQuadWord(target, offset, value) => {
                 let address = machine.bus.machine_timer_register(target, *offset)
                     .ok_or_else(|| format!("unknown machine timer register {target} {offset:#x}"))?;
-                BusScalar { address: u64::from(address), width: 8, value: *value, number_mode: session.number_mode }
+                BusScalar { address: u64::from(address), pc_source: None, width: 8, value: *value, number_mode: session.number_mode }
                     .apply(&mut machine.bus, &mut output.reply()).map(|()| None)
             }
             Action::PeripheralRead(target, offset, width) => {
@@ -7025,7 +7038,16 @@ fn execute(
             } else {
                 2
             };
-            let address = crate::parse_address64(resolve(address)?)?;
+            let address = resolve(address)?;
+            let (address, pc_source) = if let Some(expression) = address.strip_prefix('`').and_then(|value| value.strip_suffix('`')) {
+                let words = command_words(expression)?;
+                let [cpu, "PC"] = words.as_slice() else {
+                    return Err("unsupported sysbus address expression".into());
+                };
+                (0, Some(cpu.trim_start_matches("sysbus.").to_owned()))
+            } else {
+                (crate::parse_address64(address)?, None)
+            };
             let (rest, context) = match rest.split_last() {
                 Some((last, before)) if last.starts_with("context=") => {
                     (before, Some(unquote(resolve(&last["context=".len()..])?).to_owned()))
@@ -7052,7 +7074,7 @@ fn execute(
                 (false, []) => None,
                 _ => return Err(format!("invalid sysbus {method} arguments")),
             };
-            let access = BusScalar { address, width, value, number_mode: boot.session.number_mode };
+            let access = BusScalar { address, pc_source, width, value, number_mode: boot.session.number_mode };
             Some(match context {
                 Some(context) => Action::ContextBusScalar(access, context),
                 None => Action::BusScalar(access),

@@ -9970,8 +9970,8 @@ impl Bus {
         }
     }
 
-    pub(crate) fn run_aarch64_bus_watchpoints(
-        &mut self, slot: usize, address: u64, width: usize, value: u64, write: bool,
+    pub(crate) fn run_bus_watchpoints(
+        &mut self, slot: usize, pc: u64, address: u64, width: usize, value: u64, write: bool,
     ) -> Result<(), String> {
         let access = if write { 2 } else { 1 };
         if !self.bus_watchpoints.iter().any(|watch| watch.address == address
@@ -9983,7 +9983,7 @@ impl Bus {
         let mut watchpoints = std::mem::take(&mut self.bus_watchpoints);
         let result = watchpoints.iter_mut()
             .filter(|watch| watch.address == address && watch.width & width != 0 && watch.access & access != 0)
-            .try_for_each(|watch| watch.hook.execute_bus_hook(self, self.aarch64_hook_pc, address, value, width, &cpu_name));
+            .try_for_each(|watch| watch.hook.execute_bus_hook(self, pc, address, value, width, &cpu_name));
         self.bus_watchpoints = watchpoints;
         result
     }

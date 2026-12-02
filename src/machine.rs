@@ -4994,7 +4994,11 @@ impl Hart {
         symbols: Option<&BTreeMap<u32, crate::image::CodeSymbol>>,
     ) -> Result<Step, String> {
         if let Some(cpu) = &mut self.legacy_cpu {
-            return cpu.step(bus, self.slot, output);
+            let result = cpu.step(bus, self.slot, output);
+            if matches!(result, Ok(Step::Trap)) {
+                self.monitor_halted = true;
+            }
+            return result;
         }
         if let Some(cpu) = &mut self.rv64 {
             return cpu.step(bus, self.csr.hart_id, elapsed_steps, output);
