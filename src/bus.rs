@@ -731,6 +731,7 @@ pub struct Bus {
     pub(crate) opentitan_sysrsts: Vec<crate::opentitan_sysrst::Device>,
     pub(crate) opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
     pub(crate) veer_pics: Vec<crate::veer_pic::Pic>,
+    pub(crate) veer_timers: [Option<crate::veer_timer::Timers>; crate::machine::MAX_HARTS],
     pub(crate) opentitan_otbn_integrity_nmi: [bool; crate::machine::MAX_HARTS],
     pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
     pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
@@ -4896,6 +4897,7 @@ impl Bus {
     pub(crate) fn save_veer_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
         use crate::snapshot::DeviceState;
         self.veer_pics[0].save_state(output)?;
+        self.veer_timers.save_state(output)?;
         self.clint.is_some().save_state(output)?;
         if let Some(clint) = &self.clint {
             clint.save_snapshot(output)?;
@@ -4904,9 +4906,10 @@ impl Bus {
         self.save_sparse_memory(output)
     }
 
-    pub(crate) fn load_veer_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+    pub(crate) fn load_veer_snapshot(&mut self, input: &mut impl Read, version: u8) -> io::Result<()> {
         use crate::snapshot::{DeviceState, invalid};
         let pic = crate::veer_pic::Pic::load_state(input)?;
+        let timers = (version >= 2).then(|| <[Option<crate::veer_timer::Timers>; crate::machine::MAX_HARTS]>::load_state(input)).transpose()?;
         if !pic.snapshot_layout_matches(&self.veer_pics[0]) || bool::load_state(input)? != self.clint.is_some() {
             return Err(invalid("VeeR snapshot interrupt controller layout differs"));
         }
@@ -4920,6 +4923,7 @@ impl Bus {
             region.bytes = bytes;
         }
         self.veer_pics[0] = pic;
+        if let Some(timers) = timers { self.veer_timers = timers; }
         self.clint = clint;
         self.restore_uart_testers_snapshot(testers);
         Ok(())

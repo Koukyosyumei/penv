@@ -2487,6 +2487,7 @@ impl Machine {
                 }
                 self.bus.clear_reservation(cpu.slot);
                 self.bus.take_reservation64(cpu.slot);
+                if let Some(timers) = &mut self.bus.veer_timers[cpu.slot] { timers.reset(); }
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
@@ -2804,8 +2805,9 @@ impl Machine {
         })().map_err(|error| error.to_string())
     }
 
-    fn read_rv32_snapshot(&mut self, input: &mut impl Read, ibex: bool) -> Result<(), String> {
+    fn read_rv32_snapshot(&mut self, input: &mut impl Read, veer_version: Option<u8>) -> Result<(), String> {
         use crate::snapshot::{DeviceState, invalid, read_text};
+        let ibex = veer_version.is_none();
         let platform = self.rv32_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         (|| -> std::io::Result<()> {
             let saved_path = read_text(input)?;
@@ -2836,7 +2838,7 @@ impl Machine {
                 hart.wfi_as_nop, hart.waiting_for_interrupt, hart.cpu_wait_asserted, hart.reset_held,
                 hart.reset_pc_written] = <[bool; 9]>::load_state(input)?;
             hart.translations = TranslationCache::default();
-            if ibex { self.bus.load_opentitan_snapshot(input)?; } else { self.bus.load_veer_snapshot(input)?; }
+            if ibex { self.bus.load_opentitan_snapshot(input)?; } else { self.bus.load_veer_snapshot(input, veer_version.unwrap())?; }
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_ns = nanos;
             self.bus.monitor_clock_step = steps;
@@ -3448,8 +3450,9 @@ impl Machine {
         if let Some(version) = crate::snapshot::arm32_version(&header) {
             return self.read_arm32_snapshot(input, version);
         }
-        if matches!(&header, crate::snapshot::IBEX_MAGIC | crate::snapshot::VEER_MAGIC) {
-            return self.read_rv32_snapshot(input, &header == crate::snapshot::IBEX_MAGIC);
+        let veer_version = crate::snapshot::veer_version(&header);
+        if &header == crate::snapshot::IBEX_MAGIC || veer_version.is_some() {
+            return self.read_rv32_snapshot(input, veer_version);
         }
         if &header == crate::snapshot::CORTEX_MAGIC {
             return self.read_cortex_live_snapshot(input);
@@ -5572,6 +5575,15 @@ impl Hart {
         if veer_pic.is_some_and(|index| bus.veer_pics[index].cpu_interrupt()) {
             pending |= EXTERNAL;
         }
+        if bus.veer_timers[self.slot].is_some() {
+            let now = bus.monitor_time_ns(elapsed_steps);
+            let halted = veer_pic.is_some_and(|index| bus.veer_pics[index].firmware_halt);
+            let timers = bus.veer_timers[self.slot].as_mut().unwrap();
+            pending |= timers.tick(now, halted);
+            if timers.leave_pause_if_due(now) {
+                self.waiting_for_interrupt = false;
+            }
+        }
         if (pending != 0
             || self.csr.has_local_irq_to_clear()
             || bus.clint.is_some()
@@ -5581,7 +5593,7 @@ impl Hart {
             || bus.timer.is_some()
             || bus.has_litex_irq()
             || bus.has_plic()
-            || veer_pic.is_some()
+            || veer_pic.is_some() || bus.veer_timers[self.slot].is_some()
             || !bus.ethernet.is_empty()
             || self.csr.has_injected_interrupts())
             && let Some(target) = self.csr.interrupt(self.pc, pending)
@@ -5596,6 +5608,10 @@ impl Hart {
                 }
             }
             self.waiting_for_interrupt = false;
+            if let Some(timers) = &mut bus.veer_timers[self.slot] {
+                timers.acknowledge();
+                timers.wake();
+            }
             if veer_pic.is_some() && self.csr.machine_cause() == 0x8000_000b {
                 return Ok(Step::AsynchronousException);
             }
@@ -5609,6 +5625,7 @@ impl Hart {
             if let Some(index) = veer_pic {
                 bus.veer_pics[index].firmware_halt = false;
             }
+            if let Some(timers) = &mut bus.veer_timers[self.slot] { timers.wake(); }
         }
         match self.step(bus, output, symbols) {
             Ok(Step::Retired) => {
@@ -6238,6 +6255,16 @@ impl Hart {
                         .ok_or_else(illegal)?
                 } else if matches!(insn >> 20, 0x351..=0x356) && let Some(clic) = bus.clic.as_mut() {
                     self.csr.clic_indirect_access(insn, a, clic).ok_or_else(illegal)?
+                } else if !self.csr.in_user_mode()
+                    && matches!(insn >> 20, 0x7c2 | 0x7d2..=0x7d7)
+                    && bus.veer_timers[self.slot].is_some()
+                {
+                    let now = bus.monitor_time_ns(bus.uart_clock_step);
+                    let halted = bus.veer_pics.iter().any(|pic| pic.hart == self.slot && pic.firmware_halt);
+                    let (value, pause) = bus.veer_timers[self.slot].as_mut().unwrap()
+                        .access(insn, a, now, halted).ok_or_else(illegal)?;
+                    self.waiting_for_interrupt |= pause;
+                    value
                 } else if !self.csr.in_user_mode() && let Some((pic, value)) = bus.veer_pics.iter_mut()
                     .find(|pic| pic.hart == self.slot)
                     .and_then(|pic| pic.csr(insn, a).map(|value| (pic, value))) {
@@ -6249,7 +6276,10 @@ impl Hart {
                     }
                     value
                 } else {
-                    self.csr.access(insn, a).map_err(|error| Fault::InvalidCsr(insn, error))?
+                    let result = if bus.veer_timers[self.slot].is_some() {
+                        self.csr.access_with_interrupt_mask(insn, a, crate::veer_timer::INTERRUPTS)
+                    } else { self.csr.access(insn, a) };
+                    result.map_err(|error| Fault::InvalidCsr(insn, error))?
                 };
                 if insn >> 20 == crate::andes_csr::MMISC_CTL
                     && (funct3 & 3 == 1 || (insn >> 15) & 31 != 0)

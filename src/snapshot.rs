@@ -3,9 +3,14 @@ use std::io::{self, Read, Write};
 pub(crate) const CORTEX_MAGIC: &[u8; 9] = b"PENVTHMB\x01";
 pub(crate) const ARM64_MAGIC: &[u8; 9] = b"PENVAA64\x0c";
 pub(crate) const ARM32_MAGIC: &[u8; 9] = b"PENVARM3\x1c";
-pub(crate) const VEER_MAGIC: &[u8; 9] = b"PENVVEER\x01";
+pub(crate) const VEER_MAGIC: &[u8; 9] = b"PENVVEER\x02";
 pub(crate) const IBEX_MAGIC: &[u8; 9] = b"PENVIBEX\x01";
 pub(crate) const RV64_MAGIC: &[u8; 9] = b"PENVRV64\x0a";
+
+pub(crate) fn veer_version(header: &[u8]) -> Option<u8> {
+    let &[version @ 1..=2, ..] = header.strip_prefix(b"PENVVEER")? else { return None };
+    Some(version)
+}
 
 pub(crate) fn rv64_version(header: &[u8]) -> Option<u8> {
     let &[version @ 1..=10, ..] = header.strip_prefix(b"PENVRV64")? else { return None };

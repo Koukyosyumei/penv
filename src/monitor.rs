@@ -335,7 +335,7 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
     }
     let rv64_version = crate::snapshot::rv64_version(header);
     let arm32_version = crate::snapshot::arm32_version(header);
-    let veer_snapshot = header.starts_with(crate::snapshot::VEER_MAGIC);
+    let veer_snapshot = crate::snapshot::veer_version(header).is_some();
     if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC) || veer_snapshot
         || arm32_version.is_some()
         || crate::snapshot::arm64_version(header).is_some()

@@ -136,6 +136,7 @@ mod nxp_os_timer;
 mod platform;
 mod plic;
 mod veer_pic;
+mod veer_timer;
 mod pl011;
 mod pmp;
 mod pydev;

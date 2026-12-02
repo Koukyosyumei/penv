@@ -3256,6 +3256,11 @@ fn load_platform(
     for (slot, config) in configs.iter().enumerate() {
         configure_rv32_cpu(machine.hart_mut(slot), config, default_vector_mapped,
             external_pmps.get(config.1.name.as_str()).copied())?;
+        if config.1.model == "CPU.VeeR_EL2" {
+            let frequency = config.1.body.iter().find_map(|(_, line)| line.strip_prefix("timerFrequency:"))
+                .map(|value| number(value.trim())).transpose()?.unwrap_or(600_000_000);
+            machine.bus.veer_timers[slot] = Some(crate::veer_timer::Timers::new(u64::from(frequency)));
+        }
         if config.1.model == "CPU.IbexRiscV32" {
             machine.set_riscv_wfi_as_nop(&config.1.name, false)
                 .map_err(|error| config.1.error(&error))?;

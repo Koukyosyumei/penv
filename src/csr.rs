@@ -569,6 +569,10 @@ impl Csr {
     }
 
     pub fn access(&mut self, instruction: u32, register_value: u32) -> Result<u32, String> {
+        self.access_with_interrupt_mask(instruction, register_value, 0)
+    }
+
+    pub(crate) fn access_with_interrupt_mask(&mut self, instruction: u32, register_value: u32, mask: u32) -> Result<u32, String> {
         let address = instruction >> 20;
         let operation = (instruction >> 12) & 7;
         let source = (instruction >> 15) & 31;
@@ -634,9 +638,13 @@ impl Csr {
             3 => writable_previous & !operand,
             _ => return Err(error()),
         };
-        self.write(address, value)
-            .then_some(previous)
-            .ok_or_else(error)
+        if !self.write(address, value) {
+            return Err(error());
+        }
+        if address == 0x304 {
+            self.interrupt_enable |= value & mask;
+        }
+        Ok(previous)
     }
 
     pub(crate) fn monitor_mepc(&mut self, value: u32) {
@@ -1187,7 +1195,7 @@ impl Csr {
             0
         };
         let candidates = if machine != 0 { machine } else { supervisor };
-        let bit = [EXTERNAL, SOFTWARE, TIMER, SEIP, SSIP, STIP]
+        let bit = [EXTERNAL, SOFTWARE, TIMER, crate::veer_timer::IRQ0, crate::veer_timer::IRQ1, SEIP, SSIP, STIP]
             .into_iter()
             .find(|bit| candidates & bit != 0)?;
         self.trap(pc, INTERRUPT | bit.trailing_zeros(), 0)
