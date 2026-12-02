@@ -2526,7 +2526,8 @@ fn run_commands<'a>(
                 machine.add_monitor_cpu_hook(cpu, *address, hook.clone()).map(|()| None)
             }
             Action::ClicGpio(name, id, asserted) if machine.is_cortex_m() => {
-                if let Some(result) = machine.bus.drive_apollo4_gpio(name, *id, *asserted) {
+                if let Some(result) = machine.bus.drive_apollo4_gpio(name, *id, *asserted)
+                    .or_else(|| machine.bus.drive_apollo4_stimer(name, *id, *asserted)) {
                     result.map(|()| None)
                 } else if machine.bus.drive_renesas_ra_event(name, *id as usize, *asserted)
                     || machine.bus.drive_renesas_gpio(name, *id as usize, *asserted)
@@ -3278,7 +3279,8 @@ fn run_commands<'a>(
                 let name = target.trim_start_matches("sysbus.");
                 if let Some(result) = machine.bus.drive_veer_pic(name, *line, *high) {
                     result.map(|()| None)
-                } else if let Some(result) = machine.bus.drive_apollo4_gpio(name, *line, *high) {
+                } else if let Some(result) = machine.bus.drive_apollo4_gpio(name, *line, *high)
+                    .or_else(|| machine.bus.drive_apollo4_stimer(name, *line, *high)) {
                     result.map(|()| None)
                 } else if *line >= 32 {
                     Err("expected NVIC IRQ line 0 through 31".into())

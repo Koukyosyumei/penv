@@ -1648,6 +1648,23 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "Timers.AmbiqApollo4_SystemTimer" if cortex_m => {
+                let mut routes = [None; 9];
+                for (_, wire) in &entry.body {
+                    let (source, target) = wire.split_once("->")
+                        .ok_or_else(|| entry.error("expected system timer interrupt route"))?;
+                    let output = source.trim().strip_prefix("IRQ").and_then(|letter| {
+                        let [letter @ b'A'..=b'I'] = letter.as_bytes() else { return None };
+                        Some(usize::from(letter - b'A'))
+                    }).ok_or_else(|| entry.error("unknown system timer interrupt output"))?;
+                    let line = apollo4_nvic_wire(entry, &format!("->{target}"), &entries)?;
+                    if routes[output].replace(line).is_some() {
+                        return Err(entry.error("duplicate system timer interrupt output"));
+                    }
+                }
+                let timer = crate::apollo4_stimer::SystemTimer::new(entry.address()?, entry.name.clone(), routes);
+                machine.bus.map_apollo4_stimer(timer).map_err(|error| entry.error(&error))?;
+            }
             "Timers.AmbiqApollo4_Timer" if cortex_m => {
                 let routes = apollo4_timer_routes(entry, &entries)?;
                 let timer = crate::apollo4_timer::Timer::new(entry.address()?, entry.name.clone(), routes);
