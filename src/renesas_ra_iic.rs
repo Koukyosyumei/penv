@@ -19,6 +19,12 @@ enum State {
 
 enum Target {
     Eeprom(Eeprom),
+    GasSensor {
+        name: String,
+        sensor: crate::zmod4xxx::Sensor,
+        irq: Option<usize>,
+        select_register: bool,
+    },
     HumiditySensor {
         name: String,
         sensor: Hs3001,
@@ -31,6 +37,7 @@ impl Target {
     fn start(&mut self, read: bool) {
         match self {
             Self::Eeprom(eeprom) if !read => eeprom.start_write(),
+            Self::GasSensor { select_register, .. } if !read => *select_register = true,
             Self::HumiditySensor { sensor, reading, offset, .. } if read => {
                 *reading = sensor.measurement();
                 *offset = 0;
@@ -42,6 +49,7 @@ impl Target {
     fn read(&mut self) -> u8 {
         match self {
             Self::Eeprom(eeprom) => eeprom.read(),
+            Self::GasSensor { sensor, .. } => sensor.read(),
             Self::HumiditySensor { reading, offset, .. } => {
                 let byte = reading.get(*offset).copied().unwrap_or(0);
                 *offset = offset.saturating_add(1);
@@ -50,10 +58,19 @@ impl Target {
         }
     }
 
-    fn write(&mut self, byte: u8) {
-        if let Self::Eeprom(eeprom) = self {
-            eeprom.write(byte);
+    fn write(&mut self, byte: u8) -> Option<usize> {
+        match self {
+            Self::Eeprom(eeprom) => eeprom.write(byte),
+            Self::GasSensor { sensor, select_register, irq, .. } => {
+                if std::mem::take(select_register) {
+                    sensor.select(byte);
+                } else if sensor.write(byte) {
+                    return *irq;
+                }
+            }
+            Self::HumiditySensor { .. } => {}
         }
+        None
     }
 }
 
@@ -67,6 +84,7 @@ pub(crate) struct Iic {
     requested_end: u8,
     finish_reading: bool,
     irq_levels: u8,
+    sensor_irq: Option<usize>,
     devices: BTreeMap<u8, Target>,
 }
 
@@ -84,6 +102,7 @@ impl Iic {
             requested_end: 0,
             finish_reading: false,
             irq_levels: 0,
+            sensor_irq: None,
             devices: BTreeMap::new(),
         };
         iic.reset();
@@ -110,6 +129,16 @@ impl Iic {
         self.requested_end = 0;
         self.finish_reading = false;
         self.irq_levels = 0;
+        self.sensor_irq = None;
+    }
+
+    pub(crate) fn reset_sensors(&mut self) {
+        for target in self.devices.values_mut() {
+            if let Target::GasSensor { sensor, select_register, .. } = target {
+                sensor.reset();
+                *select_register = false;
+            }
+        }
     }
 
     pub(crate) fn attach(&mut self, address: u8, eeprom: Eeprom) -> Result<(), String> {
@@ -122,12 +151,25 @@ impl Iic {
         })
     }
 
+    pub(crate) fn attach_zmod4xxx(
+        &mut self, address: u8, name: String, model: crate::zmod4xxx::Model, irq: Option<usize>,
+    ) -> Result<(), String> {
+        self.attach_target(address, Target::GasSensor {
+            name, sensor: crate::zmod4xxx::Sensor::new(model), irq, select_register: false,
+        })
+    }
+
     pub(crate) fn set_sensor_property(&mut self, name: &str, property: &str, value: &str) -> Result<(), String> {
-        let sensor = self.devices.values_mut().find_map(|target| match target {
-            Target::HumiditySensor { name: registered, sensor, .. } if registered == name => Some(sensor),
-            _ => None,
-        }).ok_or_else(|| format!("unknown Renesas I²C sensor {name:?}"))?;
-        sensor.set_property(property, value)
+        for target in self.devices.values_mut() {
+            match target {
+                Target::HumiditySensor { name: registered, sensor, .. } if registered == name =>
+                    return sensor.set_property(property, value),
+                Target::GasSensor { name: registered, sensor, .. } if registered == name =>
+                    return sensor.set_property(property, value),
+                _ => {}
+            }
+        }
+        Err(format!("unknown Renesas I²C sensor {name:?}"))
     }
 
     fn attach_target(&mut self, address: u8, target: Target) -> Result<(), String> {
@@ -182,6 +224,10 @@ impl Iic {
             } else {
                 self.pending_address = Some((remaining - 1, value));
             }
+        }
+        if let Some(event) = self.sensor_irq.take() {
+            drive(event, true);
+            drive(event, false);
         }
         let active = self.regs[7] & self.regs[9];
         let mut levels = 0;
@@ -292,7 +338,7 @@ impl Iic {
                     }
                     State::Write(address) => {
                         if let Some(device) = self.devices.get_mut(&address) {
-                            device.write(value);
+                            self.sensor_irq = device.write(value).or(self.sensor_irq);
                         }
                         self.regs[9] |= TRANSMIT | END;
                     }
@@ -323,6 +369,38 @@ mod tests {
         assert_eq!(iic.read(9) & NACK, 0);
         assert_eq!(iic.read(0x13), 0);
         assert_eq!(std::array::from_fn::<_, 4, _>(|_| iic.read(0x13)), [0x20, 0x11, 0x53, 0x04]);
+    }
+
+    #[test]
+    fn zmod4xxx_register_reads_and_measurement_irq_use_the_iic_bus() {
+        let mut iic = Iic::new(0, "iic0".into(), [None; 4]);
+        iic.attach_zmod4xxx(0x32, "iaq".into(), crate::zmod4xxx::Model::Zmod4410, Some(5))
+            .unwrap();
+        let clocks = 10_000;
+        let mut events = Vec::new();
+        iic.write(0, 0x80, clocks);
+        iic.write(1, 2, clocks);
+        iic.write(0x12, 0x64, clocks);
+        iic.tick(|_, _| {});
+        iic.write(0x12, 0x60, clocks);
+        iic.write(0x12, 0x00, clocks);
+        iic.write(1, 4, clocks);
+        iic.write(0x12, 0x64, clocks);
+        iic.tick(|_, _| {});
+        iic.write(0x12, 0x93, clocks);
+        iic.write(0x12, 0x80, clocks);
+        iic.tick(|event, level| events.push((event, level)));
+        assert_eq!(events, [(5, true), (5, false)]);
+        iic.write(1, 4, clocks);
+        iic.write(0x12, 0x64, clocks);
+        iic.tick(|_, _| {});
+        iic.write(0x12, 0x97, clocks);
+        iic.write(1, 4, clocks);
+        iic.write(0x12, 0x65, clocks);
+        iic.tick(|_, _| {});
+        assert_eq!(iic.read(0x13), 0);
+        assert_eq!(iic.read(0x13), 0x15);
+        assert_eq!(iic.read(0x13), 0x48);
     }
 
     #[test]

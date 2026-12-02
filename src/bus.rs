@@ -2456,6 +2456,7 @@ impl Bus {
         }
         for iic in &mut self.renesas_ra_iic {
             iic.reset();
+            iic.reset_sensors();
         }
         for uart in &mut self.samd5_uarts {
             uart.reset();
@@ -8030,6 +8031,13 @@ impl Bus {
     pub(crate) fn attach_renesas_hs3001(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
         self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
             .ok_or("unknown Renesas I²C controller")?.attach_hs3001(address, name)
+    }
+
+    pub(crate) fn attach_renesas_zmod4xxx(
+        &mut self, target: &str, address: u8, name: String, model: crate::zmod4xxx::Model, irq: Option<usize>,
+    ) -> Result<(), String> {
+        self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
+            .ok_or("unknown Renesas I²C controller")?.attach_zmod4xxx(address, name, model, irq)
     }
 
     pub(crate) fn map_samd5_uart(&mut self, uart: crate::samd5_uart::Uart) -> Result<(), String> {
