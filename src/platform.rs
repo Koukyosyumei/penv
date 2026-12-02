@@ -822,7 +822,11 @@ fn load_platform(
                 }
             }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
-                let (_, size) = keys(entry, &["size"])?
+                let init_start = entry.body.iter().position(|(_, text)| text == "init:");
+                let (properties, init) = init_start.map_or((entry.body.as_slice(), &[][..]), |index| {
+                    (&entry.body[..index], &entry.body[index + 1..])
+                });
+                let (_, size) = keys_in(entry, properties, &["size"])?
                     .into_iter()
                     .next()
                     .ok_or_else(|| entry.error("missing memory size"))?;
@@ -831,6 +835,9 @@ fn load_platform(
                         && flash.body.iter().any(|(_, line)| line.strip_prefix("underlyingMemory:")
                             .is_some_and(|name| name.trim() == entry.name)))
                 {
+                    if !init.is_empty() {
+                        return Err(entry.error("cannot initialize detached flash backing through a bus address"));
+                    }
                     continue;
                 }
                 if entry.registration_list().is_none()
@@ -838,6 +845,9 @@ fn load_platform(
                     && let Ok(base) = crate::parse_bus_address(address)
                     && base > u64::from(u32::MAX)
                 {
+                    if !init.is_empty() {
+                        return Err(entry.error("memory init writes require a 32-bit bus address"));
+                    }
                     machine
                         .bus
                         .map_global_ram(base, number(size).map_err(|e| entry.error(&e))? as usize)
@@ -852,6 +862,9 @@ fn load_platform(
                         .and_then(|value| value.trim().strip_prefix('{'))
                         .and_then(|value| value.strip_suffix('}'))
                 {
+                    if !init.is_empty() {
+                        return Err(entry.error("memory init writes require a global mapping"));
+                    }
                     let mut cpu = None;
                     let mut address = None;
                     for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
@@ -871,6 +884,9 @@ fn load_platform(
                 let (first_address, first_size, _) = registrations[0];
                 let addresses: Vec<_> = registrations.iter().map(|&(address, _, _)| address).collect();
                 if registrations.iter().any(|&(_, size, offset)| size != length || offset != 0) {
+                    if !init.is_empty() {
+                        return Err(entry.error("memory init writes require a complete mapping"));
+                    }
                     let backing = machine.bus.allocate_ram_backing(length as usize)
                         .map_err(|error| entry.error(&error))?;
                     for (address, size, offset) in registrations {
@@ -888,6 +904,26 @@ fn load_platform(
                         machine.bus.map_ram_views(&addresses, length as usize)
                     }.map_err(|error| entry.error(&error))?;
                     machine.bus.register_traceable_memory(&entry.name, &addresses, length);
+                }
+                for (_, command) in init {
+                    let words = command.split_ascii_whitespace().collect::<Vec<_>>();
+                    let [operation, offset, value] = words.as_slice() else {
+                        return Err(entry.error("invalid memory init write"));
+                    };
+                    let width = match *operation {
+                        "WriteByte" => 1,
+                        "WriteWord" => 2,
+                        "WriteDoubleWord" => 4,
+                        _ => return Err(entry.error("unsupported memory init operation")),
+                    };
+                    let offset = number(offset).map_err(|error| entry.error(&error))?;
+                    let value = number(value).map_err(|error| entry.error(&error))?;
+                    let address = first_address.checked_add(offset)
+                        .filter(|_| offset.checked_add(width).is_some_and(|end| end <= first_size))
+                        .ok_or_else(|| entry.error("memory init write is outside its mapping"))?;
+                    machine.bus.memory(address, width as usize)
+                        .map_err(|error| entry.error(&error.to_string()))?
+                        .copy_from_slice(&value.to_le_bytes()[..width as usize]);
                 }
                 if entry.model == "Memory.MappedMemory" {
                     memory_bases.insert(entry.name.as_str(), (first_address, first_size));
@@ -1610,6 +1646,15 @@ fn load_platform(
                 if clint.replace(entry).is_some() {
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
+            }
+            "Miscellaneous.AmbiqApollo4_BootromLogger" => {
+                let settings = keys(entry, &["bootromBaseAddress"])?;
+                let [(_, address)] = settings.as_slice() else {
+                    return Err(entry.error("expected bootromBaseAddress"));
+                };
+                let rom = number(address).map_err(|error| entry.error(&error))?;
+                machine.bus.map_apollo4_bootrom_logger(entry.address()?, rom, &entry.name)
+                    .map_err(|error| entry.error(&error))?;
             }
             "CPU.SemihostingHandler" | "UART.SemihostingUart" if cortex_m => {
                 keys(entry, &[])?;

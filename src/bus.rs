@@ -618,6 +618,7 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    apollo4_bootrom_loggers: Vec<(u32, u32, String)>,
     unimplemented_register_peripherals: Vec<(u32, String)>,
     subobject_testers: Vec<(u32, String, u32)>,
     pub monitor_user_state: String,
@@ -4514,6 +4515,7 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_bootrom_loggers.iter().any(|(base, _, _)| overlaps_range(start, end, *base, 4))
             || self.unimplemented_register_peripherals.iter()
                 .any(|(base, _)| overlaps_range(start, end, *base, 0x100))
             || self.subobject_testers.iter().any(|(base, _, _)| overlaps_range(start, end, *base, 4))
@@ -10424,6 +10426,55 @@ impl Bus {
         )
     }
 
+    pub(crate) fn map_apollo4_bootrom_logger(
+        &mut self, base: u32, rom: u32, name: &str,
+    ) -> Result<(), String> {
+        self.check_peripheral_range(base, 4)?;
+        self.apollo4_bootrom_loggers.push((base, rom, name.to_owned()));
+        Ok(())
+    }
+
+    fn log_apollo4_bootrom_access(&self, address: u32, value: Option<u32>) -> bool {
+        let Some((_, rom, name)) = self.apollo4_bootrom_loggers.iter().find(|(base, _, _)| *base == address)
+        else {
+            return false;
+        };
+        match value {
+            Some(lr) if lr & 0xffff_ff00 == *rom => {
+                let caller = i64::from(lr & !1) - 4;
+                let relative = caller - i64::from(*rom);
+                let name_for_offset = match relative {
+                    0x4c => "MassErase",
+                    0x50 => "PageErase",
+                    0x54 => "ProgramMain",
+                    0x58 => "ProgramInfoArea",
+                    0x6c => "ProgramMain2",
+                    0x74 => "ReadWord",
+                    0x78 => "WriteWord",
+                    0x80 => "InfoErase",
+                    0x98 => "Recovery",
+                    0x9c => "Delay",
+                    _ => "",
+                };
+                let offset;
+                let function = if name_for_offset.is_empty() {
+                    offset = relative.to_string();
+                    &offset
+                } else {
+                    name_for_offset
+                };
+                crate::monitor_log::record(3, &format!(
+                    "{name}: Unimplemented BOOTROM function called: {function} (0x{caller:08X})"
+                ));
+            }
+            Some(value) => crate::monitor_log::record(2, &format!(
+                "{name}: Unhandled write to offset 0x0, value 0x{value:X}."
+            )),
+            None => crate::monitor_log::record(2, &format!("{name}: Unhandled read from offset 0x0.")),
+        }
+        true
+    }
+
     pub fn map_unimplemented_register_peripheral(&mut self, base: u32, name: &str) -> Result<(), String> {
         let start = u64::from(base);
         if base & 3 != 0 || self.overlaps(start, start + 0x100) {
@@ -12112,7 +12163,7 @@ impl Bus {
         if N == 4 && let Some((_, _, value)) = self.subobject_testers.iter().find(|(base, _, _)| *base == address) {
             return Ok(*value);
         }
-        if N == 4 && self.log_unimplemented_register(address, None) {
+        if N == 4 && (self.log_apollo4_bootrom_access(address, None) || self.log_unimplemented_register(address, None)) {
             return Ok(0);
         }
         if let Some(gpio) = self.sifive_gpios.iter().find(|gpio| gpio.contains(address)) {
@@ -13627,7 +13678,7 @@ impl Bus {
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
             return Ok(());
         }
-        if width == 4 && self.log_unimplemented_register(address, Some(value)) {
+        if width == 4 && (self.log_apollo4_bootrom_access(address, Some(value)) || self.log_unimplemented_register(address, Some(value))) {
             return Ok(());
         }
         if let Some(gpio) = self.sifive_gpios.iter_mut().find(|gpio| gpio.contains(address)) {
