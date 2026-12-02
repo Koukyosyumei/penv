@@ -1168,6 +1168,8 @@ enum Action {
     BusEndianness,
     BusWhatIsAt(u64, Option<String>),
     ExecutePython(String),
+    IncludePython(PathBuf),
+    InvokePythonCommand(String, PathBuf),
     InvalidPythonSource(String),
     RegisterPyDev(String, u32, u32, bool),
     RegisterPyDevFile(Asset, PathBuf, u32, u32, bool),
@@ -1501,6 +1503,18 @@ impl BusScalar {
         } else {
             number_mode.print(Self::read_value(bus, address, width)?, width, output)
         }
+    }
+}
+
+pub(crate) fn python_quad_word(
+    bus: &mut crate::bus::Bus, address: u64, value: Option<u64>,
+) -> Result<u64, String> {
+    if value.is_some() {
+        BusScalar { address, pc_source: None, width: 8, value, number_mode: NumberMode::Hexadecimal }
+            .apply(bus, &mut io::sink())?;
+        Ok(0)
+    } else {
+        BusScalar::read_value(bus, address, 8)
     }
 }
 
@@ -1898,6 +1912,22 @@ fn run_commands<'a>(
             Action::ExecutePython(source) => {
                 let result = session.execute_python(machine, source)?;
                 output.reply().write_all(result.as_bytes()).map_err(|error| error.to_string())?;
+                Ok(None)
+            }
+            Action::IncludePython(path) => {
+                let source = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+                if source.len() > MAX_MONITOR_PAYLOAD {
+                    Err(format!("{}: Python include exceeds monitor size limit", path.display()))
+                } else {
+                    let result = session.execute_python(machine, &source)?;
+                    output.reply().write_all(result.as_bytes()).map_err(|error| error.to_string())?;
+                    Ok(None)
+                }
+            }
+            Action::InvokePythonCommand(text, root) => {
+                let reply = session.execute_named_python(machine, text, &command.source, root)?
+                    .ok_or_else(|| format!("unsupported monitor command {text:?}"))?;
+                output.reply().write_all(reply.as_bytes()).map_err(|error| error.to_string())?;
                 Ok(None)
             }
             Action::InvalidPythonSource(command) => Err(format!(
@@ -5837,7 +5867,12 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                             line: line + 1, source: path.to_owned(), action: Action::LoadSeggerRtt,
                         });
                     }
-                    Some("repl" | "cs" | "py") => {
+                    Some("py") => {
+                        state.boot.runtime.push(RuntimeCommand {
+                            line: line + 1, source: path.to_owned(), action: Action::IncludePython(included),
+                        });
+                    }
+                    Some("repl" | "cs") => {
                         return Err(error("unsupported command: include needs an available loader"));
                     }
                     _ => load_file(&included, root, state).map_err(|e| error(&e))?,
@@ -5911,6 +5946,13 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                         continue;
                     }
                     let Some(command) = monitor_alias(&state.aliases, state.boot.session.selected_machine(), verb) else {
+                        if state.boot.runtime.iter().any(|command| matches!(command.action, Action::IncludePython(_))) {
+                            state.boot.runtime.push(RuntimeCommand {
+                                line: line + 1, source: path.to_owned(),
+                                action: Action::InvokePythonCommand(text.to_owned(), root.to_owned()),
+                            });
+                            continue;
+                        }
                         return Err(error(&failure));
                     };
                     let expanded = format!("{command}{}", &text[verb.len()..]);

@@ -119,6 +119,8 @@ class Bus:
         ]
     def ReadQuadWord(self, address):
         return int(rpc(f'quad-word {int(address)}'))
+    def WriteQuadWord(self, address, value):
+        rpc(f'write-quad-word {int(address)} {int(value)}')
     def InfoLog(self, message):
         rpc('log 1 ' + str(message).encode().hex())
     def DebugLog(self, message):
@@ -572,8 +574,14 @@ impl Hook {
                 })(),
                 "quad-word" => (|| {
                     let address = argument.parse().map_err(|_| "invalid QuadWord address")?;
-                    let data = bus.ram64(address, 8).ok_or("QuadWord read requires mapped RAM")?;
-                    Ok(u64::from_le_bytes(data.try_into().unwrap()).to_string())
+                    crate::monitor::python_quad_word(bus, address, None).map(|value| value.to_string())
+                })(),
+                "write-quad-word" => (|| {
+                    let (address, value) = argument.split_once(' ').ok_or("invalid QuadWord write")?;
+                    let address = address.parse().map_err(|_| "invalid QuadWord address")?;
+                    let value = value.parse().map_err(|_| "invalid QuadWord value")?;
+                    crate::monitor::python_quad_word(bus, address, Some(value))?;
+                    Ok(String::new())
                 })(),
                 "elapsed-virtual-time" => Ok(crate::monitor::monitor_timestamp(
                     bus.monitor_time_ns(bus.uart_clock_step),
