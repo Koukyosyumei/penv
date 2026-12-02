@@ -12251,6 +12251,20 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn write_cortex_m_secure_call_frame(&mut self, stack: u32, frame: [u32; 2]) -> Result<(), BusError> {
+        // BLXNS saves the return information from the high word to the low word.
+        for (index, word) in frame.into_iter().enumerate().rev() {
+            let address = stack.wrapping_add(index as u32 * 4);
+            match self.write_cortex_m_exception_stack(address, &[word]) {
+                Err(BusError::Unmapped(..)) if self.unhandled_value(address, 4, true).is_ok() => {
+                    self.log_unmapped_access(address, 4, Some(word), false);
+                }
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
     pub fn write(
         &mut self,
         address: u32,

@@ -3606,8 +3606,11 @@ impl Machine {
         count: u64,
         output: &mut impl Write,
     ) -> Result<(), String> {
-        if !self.is_cortex_m() || count == 0 {
-            return Err("Step requires a Cortex-M CPU and a positive instruction count".into());
+        if !self.is_cortex_m() {
+            return Err("Step requires a Cortex-M CPU".into());
+        }
+        if count == 0 {
+            return Ok(());
         }
         self.resume_cpu();
         let result = (|| {

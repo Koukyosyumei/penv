@@ -1784,6 +1784,7 @@ impl Thumb {
             return Ok(());
         }
         if pop {
+            self.check_data_security(bus, sp, bytes as usize)?;
             bus.check_thumb_access(sp, bytes as usize, false, false)?;
             let mut restored = *r;
             let mut target = None;
@@ -1808,6 +1809,7 @@ impl Thumb {
             *r = restored;
         } else {
             let new_sp = sp.wrapping_sub(bytes);
+            self.check_data_security(bus, new_sp, bytes as usize)?;
             bus.check_thumb_access(new_sp, bytes as usize, true, false)?;
             let stack = bus
                 .cortex_m_stack_memory(new_sp, bytes as usize)
@@ -2308,7 +2310,7 @@ impl Thumb {
                         let stack = r[13].wrapping_sub(8);
                         let saved = u32::from(self.active_exception) | (u32::from(self.secure_fp_active) << 20);
                         let frame = [next | 1, saved];
-                        match bus.write_cortex_m_exception_stack(stack, &frame) {
+                        match bus.write_cortex_m_secure_call_frame(stack, frame) {
                             Ok(()) => {}
                             Err(BusError::SlaveFault(_) | BusError::Unmapped(..)) => {
                                 let nvic = bus.nvic.as_mut().unwrap();
@@ -2778,12 +2780,16 @@ impl Thumb {
     }
 
     fn check_data_security(&self, bus: &mut Bus, address: u32, width: usize) -> Result<(), String> {
-        if self.trustzone && !self.secure
-            && [address, address.wrapping_add(width as u32 - 1)].into_iter()
-                .any(|byte| self.access_attribution(bus, byte, false) != crate::nvic::Attribution::NonSecure)
-        {
-            bus.thumb_security_data_fault = Some(address);
-            return Err(format!("SecureFault on Non-secure data access at {address:#x}"));
+        if self.trustzone && !self.secure {
+            let mut offset = 0;
+            while offset < width {
+                let beat = address.wrapping_add(offset as u32);
+                if self.access_attribution(bus, beat, false) != crate::nvic::Attribution::NonSecure {
+                    bus.thumb_security_data_fault = Some(beat);
+                    return Err(format!("SecureFault on Non-secure data access at {beat:#x}"));
+                }
+                offset += 32 - (beat as usize & 31);
+            }
         }
         Ok(())
     }
