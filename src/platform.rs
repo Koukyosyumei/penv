@@ -958,6 +958,19 @@ fn load_platform(
                 }
                 machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
             }
+            "Miscellaneous.OpenTitan_BigNumberAccelerator" => {
+                let mut device = crate::opentitan_otbn::Device::new(entry.name.clone(), entry.address()?);
+                let signals = ["DoneIRQ", "FatalAlert", "RecoverableAlert"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected OTBN output route"))?;
+                    let index = signals.iter().position(|name| *name == signal.trim())
+                        .ok_or_else(|| entry.error("unknown OTBN output"))?;
+                    if device.routes[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate OTBN output route"));
+                    }
+                }
+                machine.bus.map_opentitan_otbn(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_AlertHandler" => {
                 let mut device = crate::opentitan_alert::Handler::new(entry.name.clone(), entry.address()?);
                 let signals = ["ClassAInterrupt", "ClassBInterrupt", "ClassCInterrupt", "ClassDInterrupt"];

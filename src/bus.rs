@@ -710,6 +710,7 @@ pub struct Bus {
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
+    pub(crate) opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
     pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
     pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
     pub(crate) opentitan_entropy: Vec<crate::opentitan_entropy::Source>,
@@ -4180,6 +4181,7 @@ impl Bus {
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
+            || self.opentitan_otbns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otbn::Device::SIZE))
             || self.opentitan_alerts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_alert::Handler::SIZE))
             || self.opentitan_edns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_edn::Device::SIZE))
             || self.opentitan_entropy.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_entropy::Source::SIZE))
@@ -4810,6 +4812,20 @@ impl Bus {
         if let Some((name, source)) = &device.irq
             && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
             plic.set_line(*source, device.interrupt());
+        }
+    }
+
+    pub(crate) fn map_opentitan_otbn(&mut self, device: crate::opentitan_otbn::Device) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_otbn::Device::SIZE)?;
+        self.opentitan_otbns.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_otbn_interrupt(&mut self, index: usize) {
+        let device = &self.opentitan_otbns[index];
+        if let Some((name, irq)) = &device.routes[0]
+            && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+            plic.set_line(*irq, device.interrupt());
         }
     }
 
@@ -6644,6 +6660,9 @@ impl Bus {
         }
         if let Some(device) = self.opentitan_hmacs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_hmac::Hmac::SIZE).then(|| device.base + offset);
+        }
+        if let Some(device) = self.opentitan_otbns.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_otbn::Device::SIZE).then(|| device.base + offset);
         }
         if let Some(device) = self.opentitan_alerts.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_alert::Handler::SIZE).then(|| device.base + offset);
@@ -12438,6 +12457,10 @@ impl Bus {
             .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_otbns.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
+            return Ok(value);
+        }
         if let Some(value) = self.opentitan_alerts.iter()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
@@ -14455,6 +14478,12 @@ impl Bus {
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset))) {
             self.opentitan_hmacs[index].write(offset, width, value);
             self.sync_opentitan_hmac_interrupt(index);
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_otbns.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
+            self.opentitan_otbns[index].write(offset, value);
+            self.sync_opentitan_otbn_interrupt(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_alerts.iter().enumerate()
