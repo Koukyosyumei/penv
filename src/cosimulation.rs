@@ -62,6 +62,9 @@ pub(crate) struct Configuration {
     pub(crate) frequency: u64,
     pub(crate) limit: u64,
     pub(crate) timeout_ms: i32,
+    pub(crate) max_width: u32,
+    pub(crate) absolute_address: bool,
+    pub(crate) request_index: i32,
 }
 
 pub(crate) struct Peripheral {
@@ -72,16 +75,23 @@ pub(crate) struct Peripheral {
     pub(crate) frequency: u64,
     pub(crate) limit: u64,
     pub(crate) timeout_ms: i32,
+    max_width: u32,
+    absolute_address: bool,
+    request_index: i32,
     next_tick: Option<u128>,
     worker: Option<Worker>,
 }
 
 impl Peripheral {
     pub(crate) fn new(
-        name: String, base: u32, size: u32, irq: Vec<(u64, usize, usize)>,
-        frequency: u64, limit: u64, timeout_ms: i32,
+        config: &Configuration, irq: Vec<(u64, usize, usize)>,
     ) -> Self {
-        Self { name, base, size, irq, frequency, limit, timeout_ms, next_tick: None, worker: None }
+        Self {
+            name: config.name.clone(), base: config.base, size: config.size, irq,
+            frequency: config.frequency, limit: config.limit, timeout_ms: config.timeout_ms,
+            max_width: config.max_width, absolute_address: config.absolute_address,
+            request_index: config.request_index, next_tick: None, worker: None,
+        }
     }
 
     pub(crate) fn offset(&self, address: u32, width: usize) -> Option<u64> {
@@ -121,6 +131,9 @@ impl Peripheral {
     pub(crate) fn access(
         &mut self, offset: u64, width: usize, value: Option<u64>, bus: &mut Bus,
     ) -> io::Result<u64> {
+        if width * 8 > self.max_width as usize {
+            return Ok(0);
+        }
         let Some(worker) = &mut self.worker else { return Ok(0); };
         let operation = match width {
             1 => 0,
@@ -130,7 +143,8 @@ impl Peripheral {
             _ => return Err(io::Error::other("unsupported co-simulation access width")),
         };
         let action = operation + if value.is_some() { 25 } else { 21 };
-        let request = Message::new(action, offset, value.unwrap_or_default(), 0);
+        let address = if self.absolute_address { u64::from(self.base) + offset } else { offset };
+        let request = Message::new(action, address, value.unwrap_or_default(), self.request_index);
         worker.exchange(b'C', request, bus, &self.irq)?
             .map(|response| response.data)
             .ok_or_else(|| io::Error::other("co-simulation library did not answer the bus request"))

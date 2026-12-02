@@ -4796,8 +4796,7 @@ impl Bus {
             }
             resolved.push((*signal, slot, *irq));
         }
-        self.cosimulation.push(crate::cosimulation::Peripheral::new(config.name.clone(), config.base,
-            config.size, resolved, config.frequency, config.limit, config.timeout_ms));
+        self.cosimulation.push(crate::cosimulation::Peripheral::new(config, resolved));
         Ok(())
     }
 
@@ -4827,7 +4826,7 @@ impl Bus {
         Ok(())
     }
 
-    fn cosimulation_access(&mut self, address: u32, width: usize, value: Option<u64>) -> Option<Result<u64, BusError>> {
+    pub(crate) fn cosimulation_access(&mut self, address: u32, width: usize, value: Option<u64>) -> Option<Result<u64, BusError>> {
         let (index, offset) = self.cosimulation.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset)))?;
         let mut device = self.cosimulation.remove(index);

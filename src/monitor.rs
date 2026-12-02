@@ -1328,6 +1328,9 @@ impl BusScalar {
         let address32 = u32::try_from(address)
             .ok()
             .filter(|&address| address.checked_add(width as u32 - 1).is_some());
+        if width == 8 && let Some(result) = address32.and_then(|address| bus.cosimulation_access(address, width, None)) {
+            return result.map_err(|error| error.to_string());
+        }
         if let Some(address) = address32
             && width == 8
             && let Some(value) = bus.arm_gic_quad_word(address, None).or_else(|| bus.riscv_machine_timer.as_mut().and_then(|timer| timer.read(address, width)))
@@ -1415,6 +1418,9 @@ impl BusScalar {
         }
         if let Some(value) = value {
             if width == 8 && let Some(result) = bus.access_pydev(address, 8, Some(value)) {
+                return result.map(|_| ()).map_err(|error| error.to_string());
+            }
+            if width == 8 && let Some(result) = address32.and_then(|address| bus.cosimulation_access(address, width, Some(value))) {
                 return result.map(|_| ()).map_err(|error| error.to_string());
             }
             if let Some(address) = address32 && width == 8

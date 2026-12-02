@@ -3731,7 +3731,8 @@ pub(crate) fn cosimulation_configuration<Source>(
     let (base, size) = parse_sysbus_range(registration, 0)?;
     let mut config = crate::cosimulation::Configuration {
         name: name.to_owned(), base, size, routes: Vec::new(),
-        frequency: 0, limit: 100_000, timeout_ms: 10_000,
+        frequency: 1_000_000_000, limit: 1_000_000, timeout_ms: 3000,
+        max_width: 64, absolute_address: false, request_index: 0,
     };
     let mut signal_range = None;
     for (_, line) in body {
@@ -3749,6 +3750,9 @@ pub(crate) fn cosimulation_configuration<Source>(
             "frequency" => config.frequency = crate::parse_address64(value)?,
             "limitBuffer" => config.limit = crate::parse_address64(value)?,
             "timeout" => config.timeout_ms = i32::try_from(number(value)?).map_err(|_| String::from("co-simulation timeout is out of range"))?,
+            "maxWidth" => config.max_width = number(value)?,
+            "useAbsoluteAddress" => config.absolute_address = value.parse().map_err(|_| "expected a boolean for useAbsoluteAddress")?,
+            "renodeToCosimIndex" => config.request_index = value.parse().map_err(|_| "expected an integer for renodeToCosimIndex")?,
             "cosimToRenodeSignalRange" => {
                 let range = value.strip_prefix('<').and_then(|value| value.strip_suffix('>'))
                     .and_then(|value| value.split_once(',')).ok_or_else(|| String::from("invalid co-simulation signal range"))?;
@@ -3762,8 +3766,10 @@ pub(crate) fn cosimulation_configuration<Source>(
     if config.size == 0 || config.limit == 0 || config.timeout_ms <= 0 {
         return Err(String::from("co-simulation requires a non-empty range and positive timeout and tick buffer"));
     }
-    if config.routes.iter().any(|(signal, _, _)| !signal_range.as_ref().is_some_and(|range| range.contains(signal))) {
-        return Err(String::from("co-simulation interrupt is outside the declared signal range"));
+    for (signal, _, _) in &mut config.routes {
+        *signal = signal_range.as_ref()
+            .and_then(|range| range.start.checked_add(*signal).filter(|index| range.contains(index)))
+            .ok_or("co-simulation interrupt is outside the declared signal range")?;
     }
     Ok(config)
 }
@@ -4952,6 +4958,27 @@ fn keys_in<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cosimulation_routes_local_outputs_from_the_declared_signal_base() {
+        let body = [
+            ((), "0 -> gic@31".into()),
+            ((), "1 -> gic@32".into()),
+            ((), "cosimToRenodeSignalRange: <8, +2>".into()),
+            ((), "useAbsoluteAddress: true".into()),
+            ((), "renodeToCosimIndex: -1".into()),
+        ];
+        let settings = cosimulation_configuration("external", Some("sysbus <0x1000, +0x100>"), &body)
+            .unwrap();
+        assert_eq!(settings.routes, [(8, "gic".into(), 31), (9, "gic".into(), 32)]);
+        assert!(settings.absolute_address);
+        assert_eq!(settings.request_index, -1);
+        assert_eq!(settings.frequency, 1_000_000_000);
+
+        let mut outside = body;
+        outside[1].1 = "2 -> gic@32".into();
+        assert!(cosimulation_configuration("external", Some("sysbus <0x1000, +0x100>"), &outside).is_err());
+    }
 
     #[test]
     fn samd5_platform_routes_uart_irq_and_preserves_dwt_gate_on_reset() {

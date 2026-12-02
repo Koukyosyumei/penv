@@ -1552,10 +1552,13 @@ fn read_memory_inner(bus: &mut Bus, slot: usize, address: u64, width: usize) -> 
         return bus.unhandled_high_bus_value(address, width)
             .ok_or_else(|| format!("unmapped AArch64 read at {address:#x}"));
     };
-    if width == 8
-        && let Some(value) = bus.arm_gic_quad_word(address32, None)
-    {
-        return Ok(value);
+    if width == 8 {
+        if let Some(result) = bus.cosimulation_access(address32, width, None) {
+            return result.map_err(|error| error.to_string());
+        }
+        if let Some(value) = bus.arm_gic_quad_word(address32, None) {
+            return Ok(value);
+        }
     }
     match width {
         1 => bus.read::<1>(address32),
@@ -1599,8 +1602,13 @@ fn write_memory_inner(
         return bus.unhandled_high_bus_value(address, width).map(|_| ())
             .ok_or_else(|| format!("unmapped AArch64 write at {address:#x}"));
     };
-    if width == 8 && bus.arm_gic_quad_word(address32, Some(value)).is_some() {
-        return Ok(());
+    if width == 8 {
+        if let Some(result) = bus.cosimulation_access(address32, width, Some(value)) {
+            return result.map(|_| ()).map_err(|error| error.to_string());
+        }
+        if bus.arm_gic_quad_word(address32, Some(value)).is_some() {
+            return Ok(());
+        }
     }
     if width > 4 {
         return Err(format!(
