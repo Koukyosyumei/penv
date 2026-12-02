@@ -2591,6 +2591,18 @@ impl Thumb {
                     *pc = next;
                     return Ok(true);
                 }
+                if self.armv81m && let Some(predicate @ mve::PredicateInstruction::Count { .. }) =
+                    mve::PredicateInstruction::decode(inst, low)
+                {
+                    if self.preserve_lazy_fp(bus)? {
+                        *pc = LOCKUP_PC;
+                        self.branch_exception = BranchException::Fault;
+                        return Ok(false);
+                    }
+                    self.execute_vector_predicate(predicate, r);
+                    *pc = architectural_pc;
+                    return Ok(true);
+                }
                 let link = low & 0xd000 == 0xd000;
                 let exchange = self.arm_interworking && low & 0xd001 == 0xc000;
                 if link || exchange || (self.thumb2 && low & 0xd000 == 0x9000) {

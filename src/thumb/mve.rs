@@ -224,6 +224,8 @@ enum BinaryOperation {
     Not,
     SaturatingAbsolute,
     SaturatingNegate,
+    MultiplyFloat,
+    FusedMultiplyAddFloat,
     RoundFloat {
         mode: u32,
         exact: bool,
@@ -267,6 +269,24 @@ impl VectorArithmetic {
     pub(super) fn decode(high: u32, low: u32) -> Option<Self> {
         use BinaryOperation::*;
         let instruction = high << 16 | low;
+        let float = match instruction & 0xfff1_1ff1 {
+            0xff00_0d50 => Some((MultiplyFloat, false)),
+            0xef00_0c50 => Some((FusedMultiplyAddFloat, false)),
+            _ if instruction & 0xfff1_1ff0 == 0xee31_0e60 && !matches!(low & 15, 13 | 15) =>
+                Some((MultiplyFloat, true)),
+            _ => None,
+        };
+        if let Some((operation, scalar)) = float {
+            return Some(Self {
+                operation,
+                destination: (low >> 13) as usize,
+                left: ((high >> 1) & 7) as usize,
+                right: if scalar { (low & 15) as usize } else { ((low >> 1) & 7) as usize },
+                scalar,
+                unsigned: true,
+                bits: 32,
+            });
+        }
         if instruction & 0xffa0_1ff0 == 0xeea0_0fc0 {
             let accumulator = (low & 15) as usize;
             if high & 0x40 != 0 || matches!(accumulator, 13 | 15) {
@@ -600,6 +620,11 @@ impl Thumb {
                 ExclusiveOr => a ^ b,
                 Not => !a,
                 NarrowShift { .. } => unreachable!(),
+                MultiplyFloat => i64::from((f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits()),
+                FusedMultiplyAddFloat => {
+                    let accumulator = f32::from_bits((self.vector(inst.destination) >> shift) as u32);
+                    i64::from(f32::from_bits(a as u32).mul_add(f32::from_bits(b as u32), accumulator).to_bits())
+                }
                 RoundFloat { mode, exact } => {
                     let input = f32::from_bits(a as u32);
                     let mode = if exact { (self.fpscr >> 22) & 3 } else { mode };
@@ -679,6 +704,7 @@ impl Thumb {
 }
 
 pub(super) enum PredicateInstruction {
+    Count { source: usize, size: u32 },
     Compare {
         left: usize,
         right: usize,
@@ -698,6 +724,9 @@ pub(super) enum PredicateInstruction {
 
 impl PredicateInstruction {
     pub(super) fn decode(high: u32, low: u32) -> Option<Self> {
+        if high & 0xffc0 == 0xf000 && low == 0xe801 && !matches!(high & 15, 13 | 15) {
+            return Some(Self::Count { source: (high & 15) as usize, size: (high >> 4) & 3 });
+        }
         let instruction = high << 16 | low;
         let block_mask = (low >> 13) | ((high & 0x40) >> 3);
         if instruction & 0xffb1_0f5f == 0xfe31_0f4d && block_mask != 0 {
@@ -818,6 +847,12 @@ impl Thumb {
     ) {
         let predicate = self.vector_predicate(registers[14]);
         match inst {
+            PredicateInstruction::Count { source, size } => {
+                let count = registers[source].min(16 >> size) << size;
+                let active = ((1u32 << count) - 1) as u16;
+                self.vpr = (self.vpr & !0xffff) | u32::from(active & predicate);
+                self.advance_vector_predicate();
+            }
             PredicateInstruction::Start(mask) => {
                 self.vpr = (self.vpr & !0x00ff_0000) | (mask << 16) | (mask << 20);
             }
@@ -1108,5 +1143,37 @@ impl Thumb {
         registers[lower] = result as u32;
         registers[upper] = (result >> 32) as u32;
         true
+    }
+}
+
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::*;
+
+    #[test]
+    fn floating_multiply_and_accumulate_respect_tail_predication() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        let mut registers = [0; 32];
+        registers[3] = 2.0f32.to_bits();
+        let splat = |value: f32| u128::from(value.to_bits()) * 0x00000001_00000001_00000001_00000001;
+        cpu.write_vector(3, splat(3.0), u16::MAX);
+        let multiply = VectorArithmetic::decode(0xee37, 0x6e63).unwrap();
+        cpu.execute_vector_arithmetic(multiply, &mut registers);
+        assert_eq!(cpu.vector(3), splat(6.0));
+
+        registers[3] = 2;
+        let count = PredicateInstruction::decode(0xf023, 0xe801).unwrap();
+        cpu.execute_vector_predicate(count, &registers);
+        assert_eq!(cpu.vpr as u16, 0x00ff);
+        cpu.execute_vector_predicate(PredicateInstruction::Start(8), &registers);
+        cpu.write_vector(2, splat(2.0), u16::MAX);
+        cpu.write_vector(1, splat(4.0), u16::MAX);
+        let fma = VectorArithmetic::decode(0xef04, 0x6c52).unwrap();
+        cpu.execute_vector_arithmetic(fma, &mut registers);
+        assert_eq!(
+            cpu.vector(3),
+            (splat(6.0) & (!0u128 << 64)) | (splat(14.0) & u128::from(u64::MAX))
+        );
     }
 }
