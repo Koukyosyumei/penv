@@ -7739,6 +7739,38 @@ mtvec: Memory.MappedMemory @ sysbus 0x1000
     }
 
     #[test]
+    fn rv32_compressed_control_transfers_preserve_stack_and_link_registers() {
+        let mut machine = Machine::new(0x400).unwrap();
+        machine.primary.set_integer_extensions(true, false, true);
+        machine.primary.set_bitmanip(BitManip { zcmp: true, zcmt: true, ..BitManip::default() });
+        machine.primary.csr.set_jump_vector_table(RAM_BASE + 0x13f);
+        let stack = RAM_BASE + 0x400;
+        let target = RAM_BASE + 8;
+        machine.primary.registers[1] = target | 1;
+        machine.primary.registers[2] = stack;
+        machine.primary.registers[8] = 42;
+        machine.primary.registers[10] = 17;
+        for (offset, instruction) in [(0, 0xb852u16), (2, 0xbc52), (8, 0xa082)] {
+            machine.bus.memory(RAM_BASE + offset, 2).unwrap().copy_from_slice(&instruction.to_le_bytes());
+        }
+        machine.bus.memory(RAM_BASE + 0x180, 4).unwrap().copy_from_slice(&(RAM_BASE + 3).to_le_bytes());
+
+        let mut output = std::io::sink();
+        assert_eq!(machine.run(1, &mut output).unwrap(), (Stop::Limit, 1));
+        assert_eq!(machine.primary.registers[2], stack - 16);
+        assert_eq!(machine.bus.read_ram::<4>(stack - 4).unwrap(), 42);
+        machine.primary.registers[8] = 0;
+        assert_eq!(machine.run(1, &mut output).unwrap(), (Stop::Limit, 1));
+        assert_eq!(machine.primary.pc, target);
+        assert_eq!(machine.primary.registers[2], stack);
+        assert_eq!(machine.primary.registers[8], 42);
+        assert_eq!(machine.primary.registers[10], 0);
+        assert_eq!(machine.run(1, &mut output).unwrap(), (Stop::Limit, 1));
+        assert_eq!(machine.primary.pc, RAM_BASE + 2);
+        assert_eq!(machine.primary.registers[1], target + 2);
+    }
+
+    #[test]
     fn upstream_rv32_andes_bfloat_flen32_raw_boxing() {
         for (instruction, source, expected) in [
             (0x0011_42dbu32, 0xffff_3f80, 0xffff_ffff_3f80_0000),
