@@ -699,6 +699,7 @@ pub struct Bus {
     pydevs: Vec<crate::pydev::Peripheral>,
     scoped_pydevs: Vec<(Vec<crate::arm32::rzg_timer::Window>, u32, crate::pydev::Peripheral)>,
     pub(crate) monitor_big_endian: bool,
+    pub(crate) monitor_memory_big_endian: Option<bool>,
     pub(crate) monitor_gdb_ci: bool,
     pub(crate) gdb_fatal_exception: Option<String>,
     pub(crate) gdb_watchpoints: Vec<crate::gdb_remote::Watchpoint>,

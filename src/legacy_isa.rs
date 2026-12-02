@@ -19,7 +19,7 @@ impl Cpu {
     pub(crate) fn new(architecture: Architecture, little_endian: bool) -> Self {
         let mut cpu = Self {
             architecture, pc: 0, npc: 4, registers: [0; 32], special: [0; 8],
-            stopped_store_pc: None, retired: 0, block_size: 1, instruction_little_endian: false,
+            stopped_store_pc: None, retired: 0, block_size: 1, instruction_little_endian: little_endian,
         };
         cpu.special[1] = u64::from(little_endian);
         cpu

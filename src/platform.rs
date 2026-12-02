@@ -620,6 +620,9 @@ fn load_legacy_cpu(entries: &[Entry], root: &Path) -> Result<Machine, String> {
                 }
                 machine.primary.name = Some(entry.name.clone());
                 machine.bus.guest_cpu_names = vec![entry.name.clone()];
+                // Renode applies the CPU/bus endian mismatch to native RAM
+                // scalar accesses while retaining the declared sysbus value.
+                machine.bus.monitor_memory_big_endian = Some(!little_endian);
                 machine.primary.legacy_cpu = Some(Box::new(crate::legacy_isa::Cpu::new(architecture, little_endian)));
             }
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {

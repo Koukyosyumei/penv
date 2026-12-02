@@ -1364,6 +1364,17 @@ impl Machine {
             return Ok((Some(index), "riscv64", cpu.isa().llvm_features()));
         }
         let hart = self.named_hart(name)?;
+        if let Some(cpu) = &hart.legacy_cpu {
+            use crate::gdb_remote::Architecture;
+            let triple = match cpu.architecture {
+                Architecture::PowerPc => "powerpc",
+                Architecture::PowerPc64 if cpu.little_endian() => "powerpc64le",
+                Architecture::PowerPc64 => "powerpc64",
+                Architecture::Sparc => "sparc",
+                _ => return Err("unsupported legacy assembler target".into()),
+            };
+            return Ok((Some(hart.slot), triple, String::new()));
+        }
         if hart.arm64.is_some() {
             return Ok((Some(hart.slot), "aarch64-none-eabi", "+lse".into()));
         }

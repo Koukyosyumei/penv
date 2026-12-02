@@ -1463,7 +1463,7 @@ impl BusScalar {
         let address32 = u32::try_from(address)
             .ok()
             .filter(|&address| address.checked_add(width as u32 - 1).is_some());
-        if bus.monitor_big_endian && bus.ram64(address, width).is_some() {
+        if bus.monitor_memory_big_endian.unwrap_or(bus.monitor_big_endian) && bus.ram64(address, width).is_some() {
             if let Some(value) = value {
                 let bytes = value.to_be_bytes();
                 let memory = bus.memory64(address, width)
@@ -1892,7 +1892,11 @@ fn run_commands<'a>(
                     .and_then(|text| output.reply().write_all(text.as_bytes()).map_err(|error| error.to_string()))
                     .map(|()| None)
             }
-            Action::BusEndianness => writeln!(output.reply(), "LittleEndian")
+            Action::BusEndianness => writeln!(output.reply(), "{}", if machine.bus.monitor_big_endian {
+                "BigEndian"
+            } else {
+                "LittleEndian"
+            })
                 .map(|()| None).map_err(|error| error.to_string()),
             Action::BusWhatIsAt(address, context) => {
                 let registration = if let Some(context) = context {

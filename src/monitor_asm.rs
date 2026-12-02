@@ -47,6 +47,15 @@ fn matches_triple(requested: &str, target: &str) -> bool {
         || requested == "thumb" && target.starts_with("thumb")
 }
 
+fn instruction_triple(requested: &str, target: &'static str) -> &'static str {
+    match (requested, target) {
+        ("thumb" | "thumbv8r" | "thumbv8r-none-eabi", "armv8r-none-eabi") => "thumbv8r-none-eabi",
+        ("thumb" | "thumbv7r" | "thumbv7r-none-eabi", "armv7r-none-eabi") => "thumbv7r-none-eabi",
+        ("thumb" | "thumbv7a" | "thumbv7a-none-eabi", "armv7a-none-eabi") => "thumbv7a-none-eabi",
+        _ => target,
+    }
+}
+
 pub(crate) fn assemble_source(
     machine: &mut Machine,
     cpu: &str,
@@ -58,6 +67,7 @@ pub(crate) fn assemble_source(
         return Err("oversized assembly source".into());
     }
     let (hart, triple, features) = machine.monitor_assembly_target(cpu)?;
+    let triple = instruction_triple(requested_triple, triple);
     let compressed = if triple == "riscv32" { Some(machine.named_hart(cpu)?.bitmanip) } else { None };
     let thumb = triple.starts_with("thumb");
     let arm = thumb || triple.starts_with("arm");
@@ -648,6 +658,7 @@ pub(crate) fn disassemble_source(
     machine: &mut Machine, cpu: &str, address: u64, length: usize, requested_triple: &str,
 ) -> Result<String, String> {
     let (hart, triple, features) = machine.monitor_assembly_target(cpu)?;
+    let triple = instruction_triple(requested_triple, triple);
     if !matches_triple(requested_triple, triple)
     {
         return Err(format!("disassembler triple {requested_triple} is unavailable for {triple}"));
@@ -690,9 +701,7 @@ pub(crate) fn disassemble_bus(
     let mut text = String::new();
     let mut offset = 0;
     for line in String::from_utf8_lossy(&result.stdout).lines() {
-        let Some((mnemonic, encoded)) = line.split_once("# encoding: [")
-            .or_else(|| line.split_once("@ encoding: ["))
-            .or_else(|| line.split_once("// encoding: ["))
+        let Some((mnemonic, encoded)) = split_encoding(line)
         else {
             continue;
         };
@@ -706,12 +715,20 @@ pub(crate) fn disassemble_bus(
         }
         write!(text, "0x{:08x}:   ", address.wrapping_add(offset as u64)).unwrap();
         let group = if triple.starts_with("thumb") { 2 } else { opcode.len() };
-        for chunk in opcode.chunks(group) {
-            for byte in chunk.iter().rev() {
+        if matches!(triple, "powerpc" | "powerpc64" | "powerpc64le" | "sparc") {
+            for byte in &opcode {
                 write!(text, "{byte:02x}").unwrap();
+            }
+        } else {
+            for chunk in opcode.chunks(group) {
+                for byte in chunk.iter().rev() {
+                    write!(text, "{byte:02x}").unwrap();
+                }
             }
         }
         let mnemonic = mnemonic.trim();
+        let sparc_branch = (triple == "sparc").then(|| sparc_branch_text(mnemonic, &opcode)).flatten();
+        let mnemonic = sparc_branch.as_deref().unwrap_or(mnemonic);
         let separator = if mnemonic.contains(char::is_whitespace) { "" } else { "\t" };
         writeln!(text, "\t{mnemonic}{separator}").unwrap();
         offset += opcode.len();
@@ -722,12 +739,25 @@ pub(crate) fn disassemble_bus(
     Ok(text)
 }
 
+fn sparc_branch_text(mnemonic: &str, opcode: &[u8]) -> Option<String> {
+    let instruction = u32::from_be_bytes(opcode.try_into().ok()?);
+    if instruction >> 30 != 0 || !matches!((instruction >> 22) & 7, 2 | 6) {
+        return None;
+    }
+    let (operation, _) = mnemonic.split_once(char::is_whitespace)?;
+    let displacement = ((instruction << 10) as i32 >> 10) * 4;
+    Some(format!("{operation}\t.{displacement:+}"))
+}
+
+fn split_encoding(line: &str) -> Option<(&str, &str)> {
+    ["# encoding: [", "@ encoding: [", "// encoding: [", "! encoding: ["]
+        .into_iter().find_map(|marker| line.split_once(marker))
+}
+
 fn inline_encoding(text: &str) -> Result<Option<Vec<u8>>, String> {
     let mut image = Vec::new();
     for line in text.lines() {
-        let Some((_, encoding)) = line.split_once("# encoding: [")
-            .or_else(|| line.split_once("@ encoding: ["))
-            .or_else(|| line.split_once("// encoding: ["))
+        let Some((_, encoding)) = split_encoding(line)
         else {
             continue;
         };
@@ -782,6 +812,9 @@ fn link_instructions(
         "armv7a-none-eabi" => Some((10, 65, ".arm")),
         "armv7r-none-eabi" => Some((10, 82, ".arm")),
         "armv8r-none-eabi" => Some((15, 82, ".arm")),
+        "thumbv7a-none-eabi" => Some((10, 65, ".thumb")),
+        "thumbv7r-none-eabi" => Some((10, 82, ".thumb")),
+        "thumbv8r-none-eabi" => Some((15, 82, ".thumb")),
         _ => None,
     }.map(|(arch, profile, mode)| format!(".eabi_attribute 6, {arch}\n.eabi_attribute 7, {profile}\n{mode}\n{source}"));
     let source = attributes.as_deref().unwrap_or(source);
@@ -795,6 +828,20 @@ fn link_instructions(
     let input = dir.0.join("instructions.o");
     let output = dir.0.join("instructions.bin");
     fs::write(&input, object.stdout).map_err(|e| e.to_string())?;
+    if triple == "sparc" {
+        let relocations = Command::new("llvm-readobj").arg("--relocations").arg(&input)
+            .output().map_err(|error| format!("could not start llvm-readobj: {error}"))?;
+        if !relocations.status.success() || String::from_utf8_lossy(&relocations.stdout).contains("R_SPARC_") {
+            return Err("SPARC monitor assembly requires locally resolvable instructions".into());
+        }
+        let extracted = Command::new("llvm-objcopy")
+            .args(["--only-section=.text", "--output-target=binary"]).arg(&input).arg(&output)
+            .output().map_err(|error| format!("could not start llvm-objcopy: {error}"))?;
+        if !extracted.status.success() {
+            return Err(format!("llvm-objcopy {triple}: {}", String::from_utf8_lossy(&extracted.stderr).trim()));
+        }
+        return fs::read(output).map_err(|error| error.to_string());
+    }
     let linked = Command::new("ld.lld")
         .args([
             "--oformat=binary",
