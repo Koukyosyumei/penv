@@ -5546,7 +5546,7 @@ fn load_text_at(path: &Path, canonical: PathBuf, root: &Path, state: &mut Script
                 });
             } else if state.boot.started || state.boot.runtime.iter().any(|command| {
                 !is_console_action(&command.action)
-                    && !matches!(command.action, Action::EmulationSeed(_))
+                    && !matches!(command.action, Action::EmulationSeed(_) | Action::SemihostingWorkingDirectory(..))
             }) {
                 let action = if state.boot.multiple_machines {
                     Action::PlatformFragment(source, origin.to_owned(), root.to_owned())
@@ -8536,6 +8536,7 @@ fn execute(
         let empty_machine_command = *machine && !boot.has_platform() && is_empty_machine_action(&action);
         if !empty_machine_command && !is_console_action(&action) && !is_monitor_snapshot_action(&action)
             && !matches!(action, Action::MonitorLog(_) | Action::EmulationIsStarted
+                | Action::SemihostingWorkingDirectory(..)
                 | Action::AllowPrivates(_) | Action::SetCrashOnAbort(_) | Action::SingleStepBlocking(_) | Action::EmulationSeed(_))
             && (!boot.has_platform() || (boot.image.is_none()
                 && boot.binaries.is_empty()
@@ -8562,7 +8563,7 @@ fn execute(
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                        | Action::CpuRegister(..) | Action::SemihostingWorkingDirectory(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                        | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
