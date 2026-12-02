@@ -504,6 +504,13 @@ pub(super) fn construct(
                 let (base, _) = super::sysbus_range(entry, crate::arm32::sp804::Sp804::SIZE)?;
                 machine.bus.map_sp804(crate::arm32::sp804::Sp804::new(base, u64::from(frequency), routes))?;
             }
+            "SD.SunxiMMC" => {
+                use crate::arm32::sunxi_mmc::SunxiMmc;
+                let (base, _) = super::sysbus_range(entry, SunxiMmc::SIZE)?;
+                let routes = arm_irq_routes(entry, &cpu_controllers)?;
+                machine.bus.map_sunxi_mmc(SunxiMmc::new(base, routes))
+                    .map_err(|error| entry.error(&error))?;
+            }
             "USBDeprecated.EHCIHostController" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
                 let (wires, properties): (Vec<_>, Vec<_>) =

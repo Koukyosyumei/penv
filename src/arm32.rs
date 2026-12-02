@@ -52,6 +52,7 @@ pub(crate) mod pl050;
 pub(crate) mod pl110;
 pub(crate) mod pl330;
 pub(crate) mod ehci;
+pub(crate) mod sunxi_mmc;
 pub(crate) mod emulator_controller;
 pub(crate) mod isp1761;
 pub(crate) mod icp101xx;

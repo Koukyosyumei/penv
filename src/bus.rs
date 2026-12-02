@@ -801,6 +801,7 @@ pub struct Bus {
     pub(crate) rzg_cpu_actions: std::collections::VecDeque<crate::arm32::rzg_cpg::CpuAction>,
     virtual_consoles: Vec<VirtualConsole>,
     rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
+    arm_sunxi_mmc: Vec<crate::arm32::sunxi_mmc::SunxiMmc>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
     pub(crate) arm_rtc_epoch: u32,
@@ -4175,6 +4176,9 @@ impl Bus {
             || self.xilinx_qspis.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_global_timers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::global_timer::GlobalTimer::SIZE))
             || self.arm_sp804.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::sp804::Sp804::SIZE))
+            || self.arm_sunxi_mmc.iter().any(|device| {
+                overlaps_range(start, end, device.base, crate::arm32::sunxi_mmc::SunxiMmc::SIZE)
+            })
             || self.arm_ehci.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_pl031.iter().any(|rtc| overlaps_range(start, end, rtc.base, crate::arm32::pl031::Pl031::SIZE))
             || self.zynq_qspis.iter().any(|qspi| {
@@ -6200,6 +6204,22 @@ impl Bus {
         let level = self.arm_sp804[index].irq();
         for route in 0..self.arm_sp804[index].routes.len() {
             let (slot, pin) = self.arm_sp804[index].routes[route];
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
+    pub(crate) fn map_sunxi_mmc(&mut self, device: crate::arm32::sunxi_mmc::SunxiMmc) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::arm32::sunxi_mmc::SunxiMmc::SIZE)?;
+        self.arm_sunxi_mmc.push(device);
+        Ok(())
+    }
+
+    fn refresh_sunxi_mmc_irq(&mut self, index: usize) {
+        let level = self.arm_sunxi_mmc[index].irq();
+        for route in 0..self.arm_sunxi_mmc[index].routes.len() {
+            let (slot, pin) = self.arm_sunxi_mmc[index].routes[route];
             if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
                 gic.set_shared(pin, level);
             }
@@ -12364,6 +12384,12 @@ impl Bus {
             return Ok(value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((device, offset)) = self.arm_sunxi_mmc.iter()
+                .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return Ok(device.read(offset));
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((index, offset)) = self.arm_ehci.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {
@@ -13938,6 +13964,14 @@ impl Bus {
             let now = self.monitor_time_ns(self.uart_clock_step);
             self.arm_sp804[index].write(offset, value, now);
             self.refresh_sp804_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_sunxi_mmc.iter().enumerate()
+                .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
+        {
+            self.arm_sunxi_mmc[index].write(offset, value);
+            self.refresh_sunxi_mmc_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)
