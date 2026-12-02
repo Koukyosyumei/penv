@@ -190,6 +190,10 @@ impl Controller {
         }
     }
 
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub fn offset(&self, address: u32, width: usize) -> Option<u32> {
         let offset = address.checked_sub(self.base)?;
         (width == 4 && offset % 4 == 0 && offset < Self::SIZE).then_some(offset)

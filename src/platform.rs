@@ -731,6 +731,7 @@ fn load_platform(
     let mut ram = false;
     let mut memory_bases = HashMap::new();
     let mut opentitan_roms = Vec::new();
+    let mut opentitan_key_managers = Vec::new();
     let mut opentitan_flashes = Vec::new();
     let mut stm32l0_flash = None;
     let mut stm32l0_rcc = None;
@@ -891,6 +892,7 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Miscellaneous.OpenTitan_KeyManager" => opentitan_key_managers.push(entry),
             "Miscellaneous.OpenTitan_AES" => {
                 let mut device = crate::bus::OpenTitanAesMapping {
                     name: entry.name.clone(), base: entry.address()?,
@@ -1712,6 +1714,9 @@ fn load_platform(
         let mut rom = crate::opentitan_rom::Controller::new(entry.name.clone(), entry.address()?, memory, size as usize, nonce, key);
         rom.fatal_alert = route;
         machine.bus.map_opentitan_rom(rom).map_err(|error| entry.error(&error))?;
+    }
+    for entry in opentitan_key_managers {
+        map_opentitan_key_manager(entry, &mut machine.bus)?;
     }
     if let Some(chip) = flash_chip {
         let controller = flash_controller
@@ -5174,6 +5179,65 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
         }
         _ => Err(entry.error(&format!("expected direct interrupt wiring {expected}"))),
     }
+}
+
+fn map_opentitan_key_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    use crate::opentitan_key_manager::{KeyManager, KeyMaterial};
+
+    let mut properties = HashMap::new();
+    let mut routes = HashSet::new();
+    for (_, line) in &entry.body {
+        if let Some((signal, target)) = line.split_once("->") {
+            let name = signal.trim();
+            if !matches!(name, "OperationDoneIRQ" | "RecoverableAlert" | "FatalAlert") || !routes.insert(name) {
+                return Err(entry.error("unknown or duplicate key manager output"));
+            }
+            opentitan_alert_route(entry, target.trim())?;
+        } else {
+            let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected key manager property"))?;
+            if properties.insert(name.trim(), value.trim()).is_some() {
+                return Err(entry.error("duplicate key manager property"));
+            }
+        }
+    }
+    fn bytes<const N: usize>(entry: &Entry, props: &mut HashMap<&str, &str>, name: &str) -> Result<[u8; N], String> {
+        let value = props.remove(name).and_then(|value| value.strip_prefix('"'))
+            .and_then(|value| value.strip_suffix('"'))
+            .ok_or_else(|| entry.error(&format!("expected quoted key manager property {name}")))?;
+        crate::hex_string::decode(value, false, false).ok().and_then(|value| value.try_into().ok())
+            .ok_or_else(|| entry.error(&format!("expected {N} hexadecimal bytes in {name}")))
+    }
+    let material = KeyMaterial {
+        device_id: bytes(entry, &mut properties, "deviceId")?,
+        life_cycle_diversification_constant: bytes(entry, &mut properties, "lifeCycleDiversificationConstant")?,
+        creator_key: bytes(entry, &mut properties, "creatorKey")?,
+        owner_key: bytes(entry, &mut properties, "ownerKey")?,
+        root_key: bytes(entry, &mut properties, "rootKey")?,
+        soft_output_seed: bytes(entry, &mut properties, "softOutputSeed")?,
+        hard_output_seed: bytes(entry, &mut properties, "hardOutputSeed")?,
+        destination_seeds: [
+            bytes(entry, &mut properties, "destinationNoneSeed")?,
+            bytes(entry, &mut properties, "destinationAesSeed")?,
+            bytes(entry, &mut properties, "destinationKmacSeed")?,
+            bytes(entry, &mut properties, "destinationOtbnSeed")?,
+        ],
+        revision_seed: bytes(entry, &mut properties, "revisionSeed")?,
+        identity_seeds: [
+            bytes(entry, &mut properties, "creatorIdentitySeed")?,
+            bytes(entry, &mut properties, "ownerIntermediateIdentitySeed")?,
+            bytes(entry, &mut properties, "ownerIdentitySeed")?,
+        ],
+    };
+    let rom = properties.remove("romController").ok_or_else(|| entry.error("missing ROM controller"))?;
+    let aes = properties.remove("aes").map(str::to_owned);
+    properties.remove("kmac");
+    properties.remove("otbn");
+    if let Some(name) = properties.keys().next() {
+        return Err(entry.error(&format!("unknown key manager property {name}")));
+    }
+    bus.map_opentitan_key_manager(crate::bus::OpenTitanKeyManagerMapping {
+        name: entry.name.clone(), base: entry.address()?, model: KeyManager::new(material, [0; 32]), rom: rom.into(), aes,
+    }).map_err(|error| entry.error(&error))
 }
 
 fn opentitan_alert_route(entry: &Entry, target: &str) -> Result<(String, u32), String> {

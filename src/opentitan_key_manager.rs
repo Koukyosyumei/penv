@@ -51,6 +51,7 @@ pub struct KeyManager {
     version: u32,
     max_versions: [u32; 3],
     output: [u8; 64],
+    sideload: Option<(usize, Vec<u8>)>,
 }
 
 impl KeyManager {
@@ -68,7 +69,18 @@ impl KeyManager {
             version: 0,
             max_versions: [0; 3],
             output: [0; 64],
+            sideload: None,
         }
+    }
+
+    pub const SIZE: u32 = 0x1000;
+
+    pub fn set_rom_digest(&mut self, digest: [u8; 32]) {
+        self.rom_digest = digest;
+    }
+
+    pub fn take_sideload(&mut self) -> Option<(usize, Vec<u8>)> {
+        self.sideload.take()
     }
 
     pub fn reset(&mut self) {
@@ -82,6 +94,7 @@ impl KeyManager {
         self.version = 0;
         self.max_versions.fill(0);
         self.output.fill(0);
+        self.sideload = None;
     }
 
     pub fn read_double_word(&mut self, offset: u32) -> u32 {
@@ -207,12 +220,12 @@ impl KeyManager {
             },
         ];
         if hardware {
-            // This fixture constructs the peripheral without a sideload destination.
-            if destination == 3 {
-                let _: [u8; 48] = self.derive(&input);
+            let key = if destination == 3 {
+                self.derive::<48>(&input).to_vec()
             } else {
-                let _: [u8; 32] = self.derive(&input);
-            }
+                self.derive::<32>(&input).to_vec()
+            };
+            self.sideload = Some((destination, key));
         } else {
             self.output = self.derive(&input);
         }

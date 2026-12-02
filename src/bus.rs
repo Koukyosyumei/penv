@@ -189,6 +189,22 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+pub(crate) struct OpenTitanKeyManagerMapping {
+    pub name: String,
+    pub base: u32,
+    pub model: crate::opentitan_key_manager::KeyManager,
+    pub rom: String,
+    pub aes: Option<String>,
+}
+
+impl OpenTitanKeyManagerMapping {
+    fn offset(&self, address: u32, width: usize) -> Option<u32> {
+        let offset = address.checked_sub(self.base)?;
+        (width == 4 && offset.is_multiple_of(4) && offset < crate::opentitan_key_manager::KeyManager::SIZE)
+            .then_some(offset)
+    }
+}
+
 pub(crate) struct OpenTitanAesMapping {
     pub name: String,
     pub base: u32,
@@ -654,6 +670,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_key_managers: Vec<OpenTitanKeyManagerMapping>,
     pub(crate) opentitan_aes: Vec<OpenTitanAesMapping>,
     pub(crate) opentitan_gpios: Vec<crate::opentitan_gpio::Gpio>,
     pub(crate) opentitan_spi_devices: Vec<OpenTitanSpiDeviceMapping>,
@@ -4106,6 +4123,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_key_managers.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_key_manager::KeyManager::SIZE))
             || self.opentitan_aes.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_aes::OpenTitanAes::SIZE))
             || self.opentitan_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::opentitan_gpio::Gpio::SIZE))
             || self.opentitan_spi_devices.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanSpiDeviceMapping::SIZE))
@@ -4590,6 +4608,19 @@ impl Bus {
             return Err("duplicate PL011 name".into());
         }
         self.pl011_uarts.push(uart);
+        Ok(())
+    }
+
+    pub(crate) fn map_opentitan_key_manager(&mut self, device: OpenTitanKeyManagerMapping) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_key_manager::KeyManager::SIZE)?;
+        if !self.opentitan_rom.iter().any(|rom| rom.name == device.rom) {
+            return Err(format!("unknown OpenTitan ROM controller {:?}", device.rom));
+        }
+        if let Some(name) = &device.aes
+            && !self.opentitan_aes.iter().any(|aes| &aes.name == name) {
+            return Err(format!("unknown OpenTitan AES destination {name:?}"));
+        }
+        self.opentitan_key_managers.push(device);
         Ok(())
     }
 
@@ -6293,6 +6324,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_key_managers.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_key_manager::KeyManager::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_aes.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_aes::OpenTitanAes::SIZE).then(|| device.base + offset);
         }
@@ -12025,6 +12059,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            return Ok(device.model.read_double_word(offset));
+        }
         if let Some((device, offset)) = self.opentitan_aes.iter_mut()
             .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
             return Ok(crate::bus_translation::NativePeripheral::read(&mut device.model, None, offset) as u32);
@@ -13950,6 +13988,19 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            if offset == crate::opentitan_key_manager::OPERATION_CONTROLS && value & 1 != 0
+                && let Some(rom) = self.opentitan_rom.iter().find(|rom| rom.name == device.rom) {
+                device.model.set_rom_digest(rom.digest());
+            }
+            device.model.write_double_word(offset, value);
+            if let Some((1, key)) = device.model.take_sideload()
+                && let Some(aes) = self.opentitan_aes.iter_mut().find(|aes| Some(&aes.name) == device.aes.as_ref()) {
+                aes.model.set_sideload_key(key);
+            }
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_aes.iter_mut()

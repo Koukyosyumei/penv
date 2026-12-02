@@ -2439,6 +2439,9 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for manager in &mut self.bus.opentitan_key_managers {
+                manager.model.reset();
+            }
             for aes in &mut self.bus.opentitan_aes {
                 aes.model.reset();
             }
