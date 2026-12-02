@@ -14,8 +14,9 @@ pub(crate) fn parse_rv32_cpu<'a>(
 ) -> Result<RiscvConfig<'a>, String> {
     let [clint, litex_cpu_timer, riscv_machine_timer] = timers;
     let ibex = entry.model == "CPU.IbexRiscV32";
+    let veer = entry.model == "CPU.VeeR_EL2";
     let mut isa = match entry.model.as_str() {
-        "CPU.IbexRiscV32" => Some((true, false, true, false)),
+        "CPU.IbexRiscV32" | "CPU.VeeR_EL2" => Some((true, false, true, false)),
         "CPU.Minerva" => Some((false, false, false, false)),
         "CPU.VexRiscv" => Some((true, false, false, false)),
         _ => None,
@@ -35,13 +36,15 @@ pub(crate) fn parse_rv32_cpu<'a>(
     let mut zalrsc = false;
     let mut smepmp = false;
     let mut sscofpmf = false;
-    let mut bitmanip = BitManip::default();
+    let mut bitmanip = BitManip { zba: veer, zbb: veer, zbc: veer, zbs: veer, ..BitManip::default() };
     let mut id = 0;
     let mut privilege_levels = (
         entry.model != "CPU.Minerva",
-        !matches!(entry.model.as_str(), "CPU.Minerva" | "CPU.IbexRiscV32"),
+        !matches!(entry.model.as_str(), "CPU.Minerva" | "CPU.IbexRiscV32" | "CPU.VeeR_EL2"),
     );
-    let mut pmp = if matches!(entry.model.as_str(), "CPU.RiscV32" | "CPU.IbexRiscV32") {
+    let mut pmp = if veer {
+        64
+    } else if matches!(entry.model.as_str(), "CPU.RiscV32" | "CPU.IbexRiscV32") {
         16
     } else {
         0
@@ -65,6 +68,7 @@ pub(crate) fn parse_rv32_cpu<'a>(
             "cpuType",
             "hartId",
             "timeProvider",
+            "timerFrequency",
             "privilegedArchitecture",
             "privilegeLevels",
             "pmpEntryCount",
@@ -208,6 +212,8 @@ pub(crate) fn parse_rv32_cpu<'a>(
             }
             ("hartId", value) => id = number(value).map_err(|e| entry.error(&e))? as usize,
             ("privilegedArchitecture", "PrivilegedArchitecture.Priv1_10") => {}
+            ("privilegedArchitecture", "PrivilegedArchitecture.Priv1_12") | ("timeProvider", "empty") if veer => {}
+            ("timerFrequency", value) if veer && number(value).is_ok_and(|frequency| frequency > 0) => {}
             ("privilegedArchitecture", "PrivilegedArchitecture.PrivUnratified")
             | ("timeProvider", "empty")
                 if clic.is_some() || entry.model == "CPU.CV32E40P" => {}
@@ -222,7 +228,7 @@ pub(crate) fn parse_rv32_cpu<'a>(
             ("builtInIrqController", "true" | "false" | "True" | "False")
                 if entry.model == "CPU.VexRiscv" => {}
             ("allowUnalignedAccesses", "true" | "false" | "True" | "False")
-                if matches!(entry.model.as_str(), "CPU.RiscV32" | "CPU.IbexRiscV32") => {}
+                if matches!(entry.model.as_str(), "CPU.RiscV32" | "CPU.IbexRiscV32" | "CPU.VeeR_EL2") => {}
             ("CyclesPerInstruction", value) if number(value).is_ok_and(|cycles| cycles != 0) => {}
             (
                 "interruptMode",
@@ -366,7 +372,7 @@ pub(crate) fn configure_rv32_cpu(
             (key.trim() == "allowUnalignedAccesses")
                 .then(|| value.trim().eq_ignore_ascii_case("true"))
         })
-        .unwrap_or(entry.model == "CPU.IbexRiscV32");
+        .unwrap_or(matches!(entry.model.as_str(), "CPU.IbexRiscV32" | "CPU.VeeR_EL2"));
     hart.set_unaligned_accesses(unaligned);
     hart.set_integer_extensions(multiply, atomic || (zaamo && zalrsc), compressed);
     hart.set_compressed_float(compressed_float.0, compressed_float.1);

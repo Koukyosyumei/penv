@@ -5533,6 +5533,10 @@ impl Hart {
             }
         }
         pending |= self.csr.sample_local_irq(lines);
+        let veer_pic = bus.veer_pics.iter().position(|pic| pic.hart == self.slot);
+        if veer_pic.is_some_and(|index| bus.veer_pics[index].cpu_interrupt()) {
+            pending |= EXTERNAL;
+        }
         if (pending != 0
             || self.csr.has_local_irq_to_clear()
             || bus.clint.is_some()
@@ -5542,11 +5546,20 @@ impl Hart {
             || bus.timer.is_some()
             || bus.has_litex_irq()
             || bus.has_plic()
+            || veer_pic.is_some()
             || !bus.ethernet.is_empty()
             || self.csr.has_injected_interrupts())
             && let Some(target) = self.csr.interrupt(self.pc, pending)
         {
             self.pc = target;
+            if let Some(index) = veer_pic {
+                let pic = &mut bus.veer_pics[index];
+                pic.firmware_halt = false;
+                if pic.fast && self.csr.machine_cause() == 0x8000_000b {
+                    let pointer = pic.capture();
+                    self.pc = bus.read::<4>(pointer).map_err(|error| error.to_string())?;
+                }
+            }
             self.waiting_for_interrupt = false;
             return Ok(Step::Trap);
         }
@@ -5555,6 +5568,9 @@ impl Hart {
                 return Ok(Step::Trap);
             }
             self.waiting_for_interrupt = false;
+            if let Some(index) = veer_pic {
+                bus.veer_pics[index].firmware_halt = false;
+            }
         }
         match self.step(bus, output, symbols) {
             Ok(Step::Retired) => {
@@ -6173,6 +6189,16 @@ impl Hart {
                         .ok_or_else(illegal)?
                 } else if matches!(insn >> 20, 0x351..=0x356) && let Some(clic) = bus.clic.as_mut() {
                     self.csr.clic_indirect_access(insn, a, clic).ok_or_else(illegal)?
+                } else if !self.csr.in_user_mode() && let Some((pic, value)) = bus.veer_pics.iter_mut()
+                    .find(|pic| pic.hart == self.slot)
+                    .and_then(|pic| pic.csr(insn, a).map(|value| (pic, value))) {
+                    if insn >> 20 == 0x7c6 && pic.firmware_halt {
+                        self.waiting_for_interrupt = true;
+                        if pic.halt_interrupt_enable {
+                            self.csr.enable_machine_interrupts();
+                        }
+                    }
+                    value
                 } else {
                     self.csr.access(insn, a).map_err(|error| Fault::InvalidCsr(insn, error))?
                 };

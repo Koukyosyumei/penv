@@ -730,6 +730,7 @@ pub struct Bus {
     opentitan_clocks: Vec<OpenTitanClock>,
     pub(crate) opentitan_sysrsts: Vec<crate::opentitan_sysrst::Device>,
     pub(crate) opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
+    pub(crate) veer_pics: Vec<crate::veer_pic::Pic>,
     pub(crate) opentitan_otbn_integrity_nmi: [bool; crate::machine::MAX_HARTS],
     pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
     pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
@@ -4204,6 +4205,7 @@ impl Bus {
             || self.opentitan_clocks.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanClock::SIZE))
             || self.opentitan_sysrsts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_sysrst::Device::SIZE))
             || self.opentitan_otbns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otbn::Device::SIZE))
+            || self.veer_pics.iter().any(|pic| overlaps_range(start, end, pic.base, crate::veer_pic::Pic::SIZE))
             || self.opentitan_alerts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_alert::Handler::SIZE))
             || self.opentitan_edns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_edn::Device::SIZE))
             || self.opentitan_entropy.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_entropy::Source::SIZE))
@@ -4882,6 +4884,24 @@ impl Bus {
                 None => {}
             }
         }
+    }
+
+    pub(crate) fn map_veer_pic(&mut self, pic: crate::veer_pic::Pic) -> Result<(), String> {
+        self.check_peripheral_range(pic.base, crate::veer_pic::Pic::SIZE)?;
+        if self.veer_pics.iter().any(|existing| existing.hart == pic.hart) {
+            return Err("VeeR CPU already owns an interrupt controller".into());
+        }
+        self.veer_pics.push(pic);
+        Ok(())
+    }
+
+    pub(crate) fn drive_veer_pic(&mut self, name: &str, id: u32, high: bool) -> Option<Result<(), String>> {
+        let pic = self.veer_pics.iter_mut().find(|pic| pic.name == name)?;
+        if !pic.valid_source(id) {
+            return Some(Err(format!("invalid VeeR interrupt source {id}")));
+        }
+        pic.signal(id, high);
+        Some(Ok(()))
     }
 
     pub(crate) fn otbn_mut(&mut self, target: &str) -> Result<&mut crate::opentitan_otbn::Device, String> {
@@ -6749,6 +6769,9 @@ impl Bus {
         }
         if let Some(device) = self.opentitan_sysrsts.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_sysrst::Device::SIZE).then(|| device.base + offset);
+        }
+        if let Some(pic) = self.veer_pics.iter().find(|pic| pic.name == bare) {
+            return (offset < crate::veer_pic::Pic::SIZE).then(|| pic.base + offset);
         }
         if let Some(device) = self.opentitan_otbns.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_otbn::Device::SIZE).then(|| device.base + offset);
@@ -11809,6 +11832,17 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if !self.veer_pics.is_empty()
+            && let Some((pic, offset)) = self.veer_pics.iter()
+                .filter(|pic| self.guest_access.is_none_or(|(hart, _)| pic.hart == hart))
+                .find_map(|pic| pic.offset(address).map(|offset| (pic, offset)))
+        {
+            return if N == 4 && offset.is_multiple_of(4) {
+                Ok(pic.read(offset))
+            } else {
+                Err(BusError::Unmapped(address, N))
+            };
+        }
         if N == 4 && let Some((device, offset)) = self.virtio_block.iter()
             .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
@@ -14678,6 +14712,16 @@ impl Bus {
                 self.drive_opentitan_alert(&name, pin, true);
             }
             self.advance_opentitan_sysrst();
+            return Ok(());
+        }
+        if let Some((pic, offset)) = self.veer_pics.iter_mut()
+            .filter(|pic| self.guest_access.is_none_or(|(hart, _)| pic.hart == hart))
+            .find_map(|pic| pic.offset(address).map(|offset| (pic, offset)))
+        {
+            if width != 4 || !offset.is_multiple_of(4) {
+                return Err(BusError::Unmapped(address, width));
+            }
+            pic.write(offset, value);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_otbns.iter().enumerate()

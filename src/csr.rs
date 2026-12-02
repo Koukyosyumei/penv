@@ -1158,6 +1158,14 @@ impl Csr {
         (pending | injected) & self.interrupt_enable != 0
     }
 
+    pub(crate) fn enable_machine_interrupts(&mut self) {
+        self.status |= MIE;
+    }
+
+    pub(crate) fn machine_cause(&self) -> u32 {
+        self.cause
+    }
+
     pub fn interrupt(&mut self, pc: u32, pending: u32) -> Option<u32> {
         self.pending = pending;
         let enabled = self.pending_interrupts() & self.interrupt_enable;

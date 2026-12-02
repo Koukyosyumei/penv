@@ -1282,7 +1282,8 @@ enum Action {
     ButtonPulse(String),
     ToggleButton(String),
     UnregisterGpio(String),
-    NvicGpio(String, u8, bool),
+    NvicGpio(String, u32, bool),
+    VeerMaxPriorityIrq(String),
     NvicPending(String, u32),
     NvicClocked(String, bool),
     Frequency(String, u32),
@@ -2817,8 +2818,10 @@ fn run_commands<'a>(
                 machine.bus.feed_stm32_adc_sample(target, *value, *channel, *repeat).map(|()| None)
             }
             Action::WatchdogIrq(target) => {
-                let value = machine.bus.andes_watchdog_irq(target)
-                    .ok_or_else(|| format!("unknown Andes watchdog {target:?}"))?;
+                let name = target.trim_start_matches("sysbus.");
+                let value = machine.bus.veer_pics.iter().find(|pic| pic.name == name).map(|pic| pic.interrupt())
+                    .or_else(|| machine.bus.andes_watchdog_irq(target))
+                    .ok_or_else(|| format!("unknown IRQ output {target:?}"))?;
                 writeln!(output.reply(), "{}", if value { "True" } else { "False" })
                     .map(|()| None).map_err(|error| error.to_string())
             }
@@ -3196,12 +3199,22 @@ fn run_commands<'a>(
                 .set_miv_button(name, crate::litex_panel::ButtonAction::Toggle)
                 .or_else(|_| machine.bus.set_litex_button(name, crate::litex_panel::ButtonAction::Toggle))
                 .map(|()| None),
+            Action::VeerMaxPriorityIrq(target) => {
+                let target = target.trim_start_matches("sysbus.");
+                let pic = machine.bus.veer_pics.iter().find(|pic| pic.name == target).ok_or("unknown VeeR PIC")?;
+                writeln!(output.reply(), "{}", if pic.max_priority_interrupt() { "True" } else { "False" })
+                    .map(|()| None).map_err(|error| error.to_string())
+            }
             Action::NvicGpio(target, line, high) => {
                 let name = target.trim_start_matches("sysbus.");
-                if let Some(result) = machine.bus.drive_versatile_irq(name, u32::from(*line), *high) {
+                if let Some(result) = machine.bus.drive_veer_pic(name, *line, *high) {
+                    result.map(|()| None)
+                } else if *line >= 32 {
+                    Err("expected NVIC IRQ line 0 through 31".into())
+                } else if let Some(result) = machine.bus.drive_versatile_irq(name, *line, *high) {
                     result.map(|()| None)
                 } else {
-                    machine.bus.drive_nvic_line(target, *line, *high).map(|()| None)
+                    machine.bus.drive_nvic_line(target, *line as u8, *high).map(|()| None)
                 }
             }
             Action::NvicPending(target, exception) => machine
@@ -8272,6 +8285,7 @@ fn execute(
                 resolve(target)?.into(), crate::parse_address(resolve(sample)?)?, crate::parse_address(resolve(channel)?)?, repeat,
             ))
         }
+        [target, "MaxPriorityIRQ", "IsSet"] => Some(Action::VeerMaxPriorityIrq(resolve(target)?.into())),
         [target, "IRQ", "IsSet"] => Some(Action::WatchdogIrq(resolve(target)?.into())),
         ["emulation", "SynchroniseQuantum"] => Some(Action::SynchroniseQuantum),
         [target, operation @ ("Pause" | "Resume" | "IsPaused")] => {
@@ -8441,13 +8455,10 @@ fn execute(
         )),
         [target, "OnGPIO", line, value] => {
             let line = crate::parse_address(resolve(line)?)?;
-            if line >= 32 {
-                return Err("expected NVIC IRQ line 0 through 31".into());
-            }
             let high = parse_tester_bool(resolve(value)?)?;
             Some(Action::NvicGpio(
                 resolve(target)?.to_owned(),
-                line as u8,
+                line,
                 high,
             ))
         }

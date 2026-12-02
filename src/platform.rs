@@ -714,6 +714,7 @@ fn load_platform(
     let mut scoped_memory = Vec::new();
     let mut external_pmps = HashMap::new();
     let mut clint = None;
+    let mut veer_pics = Vec::new();
     let mut riscv_machine_timer = None;
     let mut andes_pits = Vec::new();
     let mut andes_gpios = Vec::new();
@@ -798,7 +799,7 @@ fn load_platform(
             return Err(entry.error("duplicate declarations and overrides are unsupported"));
         }
         match entry.model.as_str() {
-            "CPU.RiscV32" | "CPU.VexRiscv" | "CPU.IbexRiscV32" | "CPU.Minerva" | "CPU.CortexM" | "CPU.CV32E40P" => {
+            "CPU.RiscV32" | "CPU.VexRiscv" | "CPU.IbexRiscV32" | "CPU.VeeR_EL2" | "CPU.Minerva" | "CPU.CortexM" | "CPU.CV32E40P" => {
                 if entry.sysbus()?.is_some() {
                     return Err(entry.error("expected CPU registered on sysbus without an address"));
                 }
@@ -893,6 +894,7 @@ fn load_platform(
                 }
                 ram = true;
             }
+            "IRQControllers.VeeR_EL2_PIC" => veer_pics.push(entry),
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
@@ -3258,6 +3260,46 @@ fn load_platform(
             machine.set_riscv_wfi_as_nop(&config.1.name, false)
                 .map_err(|error| config.1.error(&error))?;
         }
+    }
+    for entry in veer_pics {
+        let mut owner = None;
+        let mut count = 255;
+        let mut fast = false;
+        let mut all_gateways = true;
+        let mut irq = None;
+        for (_, line) in &entry.body {
+            if let Some((name, value)) = line.split_once(':') {
+                match name.trim() {
+                    "cpu" => owner = Some(value.trim()),
+                    "interruptSourcesCount" => count = number(value.trim())?,
+                    "fastInterruptRedirect" => fast = value.trim().eq_ignore_ascii_case("true"),
+                    "notAllGatewaysAreConfigurable" => all_gateways = !value.trim().eq_ignore_ascii_case("true"),
+                    _ => return Err(entry.error("unsupported VeeR PIC property")),
+                }
+            } else if let Some(wire) = line.strip_prefix("->") {
+                irq = wire.trim().split_once('@');
+            } else {
+                return Err(entry.error("unsupported VeeR PIC wiring"));
+            }
+        }
+        let slot = configs.iter().position(|config| config.1.model == "CPU.VeeR_EL2"
+            && Some(config.1.name.as_str()) == owner).ok_or_else(|| entry.error("expected a VeeR EL2 CPU"))?;
+        if !matches!(irq, Some((target, "11")) if Some(target) == owner) || !(1..=255).contains(&count) {
+            return Err(entry.error("invalid VeeR PIC sources or external interrupt route"));
+        }
+        let registration = entry.registration.as_deref().unwrap_or_default();
+        let base = if let Some((_, fields)) = registration.split_once("new Bus.BusPointRegistration") {
+            let fields = fields.trim().trim_start_matches('{').trim_end_matches('}');
+            let fields = fields.split(';').filter_map(|field| field.trim().split_once(':')).collect::<Vec<_>>();
+            if fields.iter().find(|(key, _)| key.trim() == "cpu").map(|(_, cpu)| cpu.trim()) != owner {
+                return Err(entry.error("PIC registration CPU differs from PIC owner"));
+            }
+            let address = fields.iter().find(|(key, _)| key.trim() == "address")
+                .ok_or_else(|| entry.error("missing PIC address"))?.1;
+            number(address.trim())?
+        } else { entry.address()? };
+        machine.bus.map_veer_pic(crate::veer_pic::Pic::new(entry.name.clone(), base, slot, count as usize, fast, all_gateways))
+            .map_err(|error| entry.error(&error))?;
     }
     for (entry, cpu, address, length) in scoped_memory {
         let slot = configs.iter().position(|config| config.1.name == cpu)

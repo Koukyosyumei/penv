@@ -104,7 +104,7 @@ pub(crate) fn assemble_source(
     let has_data = instructions.iter().any(|line| {
         let syntax = unquoted_assembly(line);
         let instruction = syntax.split_once(':').map_or(syntax.as_str(), |(_, text)| text.trim_start());
-        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".string" | ".align" | ".balign" | ".fill"))
+        matches!(instruction.split_ascii_whitespace().next(), Some(".word" | ".short" | ".byte" | ".asciz" | ".string" | ".align" | ".balign" | ".fill" | ".org"))
     });
     let labels: std::collections::HashSet<_> = instructions.iter()
         .filter_map(|line| {
@@ -238,6 +238,21 @@ fn unsupported_assembly_directive(instruction: &str, thumb: bool) -> bool {
             .is_some_and(|alignment| alignment <= 12 && words.next().is_none()),
         Some(".balign") => !words.next().and_then(|word| word.parse::<u32>().ok())
             .is_some_and(|alignment| alignment <= 4096 && alignment.is_power_of_two() && words.next().is_none()),
+        Some(".org") => {
+            let origin = instruction[".org".len()..].trim();
+            let offset = if let Some((lhs, rhs)) = origin.split_once(['+', '-', '*']) {
+                let operator = origin.as_bytes()[lhs.len()];
+                crate::parse_address64(lhs.trim()).ok().zip(crate::parse_address64(rhs.trim()).ok())
+                    .and_then(|(lhs, rhs)| match operator {
+                        b'+' => lhs.checked_add(rhs),
+                        b'-' => lhs.checked_sub(rhs),
+                        _ => lhs.checked_mul(rhs),
+                    })
+            } else {
+                crate::parse_address64(origin).ok()
+            };
+            !offset.is_some_and(|offset| offset <= 1024 * 1024)
+        }
         Some(".fill") => {
             let mut fields = instruction[".fill".len()..].split(',').map(str::trim);
             let number = |field: &str| {
