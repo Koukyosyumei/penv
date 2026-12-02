@@ -189,7 +189,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
         if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
             raise Unsupported("temporary directory requires a simple name")
         path = self.out / name
-        path.mkdir()
+        path.mkdir(exist_ok=True)
         return str(path)
 
     def hotspot(self, action):

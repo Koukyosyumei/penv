@@ -119,7 +119,7 @@ impl Semihosting {
             .or(self.generated_temporary_name.as_deref())
     }
 
-    fn ensure_temporary_directory(&mut self) -> io::Result<&str> {
+    fn ensure_temporary_directory(&mut self, handler_name: &str) -> io::Result<&str> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = self
             .working_directory
@@ -132,10 +132,10 @@ impl Semihosting {
                 Ok(_) => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&path)?;
-                    eprintln!(
-                        "cpu.semihosting: SYS_TMPNAM: Created temporary files directory at: {}",
-                        path.display()
-                    );
+                    crate::monitor_log::record(1, &format!(
+                        "{handler_name}: SYS_TMPNAM: Created temporary files directory at: {}",
+                        path.display(),
+                    ));
                     self.created_temporary_dir = Some(path);
                 }
                 Err(error) => return Err(error),
@@ -150,10 +150,10 @@ impl Semihosting {
                 let path = root.join(&name);
                 match fs::create_dir(&path) {
                     Ok(()) => {
-                        eprintln!(
-                            "cpu.semihosting: SYS_TMPNAM: Created temporary files directory at: {}",
-                            path.display()
-                        );
+                        crate::monitor_log::record(1, &format!(
+                        "{handler_name}: SYS_TMPNAM: Created temporary files directory at: {}",
+                        path.display(),
+                    ));
                         self.created_temporary_dir = Some(path);
                         self.generated_temporary_name = Some(name);
                         break;
@@ -396,7 +396,7 @@ impl Semihosting {
                     self.errno = 22;
                     return Ok((unsuccessful, None));
                 }
-                let path = match self.ensure_temporary_directory() {
+                let path = match self.ensure_temporary_directory(bus.semihosting_name.as_deref().unwrap_or("cpu.semihosting")) {
                     Ok(directory) => format!("{directory}/{id}"),
                     Err(error) => {
                         self.errno = if error.kind() == io::ErrorKind::PermissionDenied {
