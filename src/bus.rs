@@ -4886,6 +4886,45 @@ impl Bus {
         }
     }
 
+    pub(crate) fn supports_veer_snapshot(&self) -> bool {
+        self.veer_pics.len() == 1 && self.aliases.is_empty() && self.pydevs.is_empty()
+            && self.scoped_pydevs.is_empty() && self.virtual_consoles.is_empty()
+            && self.bus_watchpoints.is_empty() && self.instruction_hooks.is_empty()
+            && !self.has_redirects()
+    }
+
+    pub(crate) fn save_veer_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+        use crate::snapshot::DeviceState;
+        self.veer_pics[0].save_state(output)?;
+        self.clint.is_some().save_state(output)?;
+        if let Some(clint) = &self.clint {
+            clint.save_snapshot(output)?;
+        }
+        self.save_uart_testers(output)?;
+        self.save_sparse_memory(output)
+    }
+
+    pub(crate) fn load_veer_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+        use crate::snapshot::{DeviceState, invalid};
+        let pic = crate::veer_pic::Pic::load_state(input)?;
+        if !pic.snapshot_layout_matches(&self.veer_pics[0]) || bool::load_state(input)? != self.clint.is_some() {
+            return Err(invalid("VeeR snapshot interrupt controller layout differs"));
+        }
+        let mut clint = self.clint.clone();
+        if let Some(clint) = &mut clint {
+            clint.load_snapshot(input)?;
+        }
+        let testers = self.read_uart_testers_snapshot(input, 256)?;
+        let contents = self.read_sparse_memory(input)?;
+        for (region, bytes) in self.regions.iter_mut().zip(contents) {
+            region.bytes = bytes;
+        }
+        self.veer_pics[0] = pic;
+        self.clint = clint;
+        self.restore_uart_testers_snapshot(testers);
+        Ok(())
+    }
+
     pub(crate) fn map_veer_pic(&mut self, pic: crate::veer_pic::Pic) -> Result<(), String> {
         self.check_peripheral_range(pic.base, crate::veer_pic::Pic::SIZE)?;
         if self.veer_pics.iter().any(|existing| existing.hart == pic.hart) {

@@ -1068,8 +1068,20 @@ impl Machine {
             "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
             "s10", "s11", "t3", "t4", "t5", "t6",
         ];
-        let hart = self.named_hart(name)?;
         let register = register.to_ascii_lowercase();
+        if let Ok(address) = crate::parse_address(&register)
+            && matches!(address, 0xbc8..=0xbcc | 0xfc8 | 0x7c6)
+        {
+            let slot = self.named_hart(name)?.slot;
+            if let Some(pic) = self.bus.veer_pics.iter_mut().find(|pic| pic.hart == slot) {
+                let value = value.map(u32::try_from).transpose().map_err(|_| "CSR value exceeds RV32 width")?;
+                let operation = if value.is_some() { 0x1000 } else { 0x2000 };
+                let old = pic.csr(address << 20 | operation | 0x73, value.unwrap_or(0))
+                    .ok_or("unsupported VeeR PIC CSR")?;
+                return Ok(value.is_none().then_some(u64::from(old)));
+            }
+        }
+        let hart = self.named_hart(name)?;
         if let Some(cpu) = &mut hart.arm64 {
             return cpu.monitor_register(&register, value);
         }
@@ -2741,12 +2753,17 @@ impl Machine {
         self.bus.uart_clock_step = steps;
     }
 
-    pub(crate) fn is_ibex(&self) -> bool {
-        self.primary.csr.ibex
+    pub(crate) fn has_rv32_snapshot_cpu(&self) -> bool {
+        self.primary.csr.ibex || !self.bus.veer_pics.is_empty()
     }
 
-    pub(crate) fn ibex_snapshot_platform(&self) -> Result<&std::path::Path, String> {
-        if !self.is_ibex() || !self.bus.supports_opentitan_snapshot() || !self.secondary.is_empty()
+    pub(crate) fn rv32_snapshot_platform(&self) -> Result<&std::path::Path, String> {
+        let supported_bus = if self.primary.csr.ibex {
+            self.bus.supports_opentitan_snapshot()
+        } else {
+            self.bus.supports_veer_snapshot()
+        };
+        if !supported_bus || !self.secondary.is_empty()
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !self.python_hooks.is_empty() || !self.rtt_hooks.is_empty() || !self.halt_hooks.is_empty()
             || !self.primary.monitor_hooks.is_empty() || self.pc_trace.is_some() || self.profile.is_some()
@@ -2754,17 +2771,21 @@ impl Machine {
             || !self.external_cpus.is_empty() || !self.uart_device_events.is_empty()
             || !self.queued_frame_waits.is_empty() || self.monitor_wall_clock.is_some()
         {
-            return Err("unsupported snapshot platform or pending Ibex operations".into());
+            return Err("unsupported snapshot platform or pending RV32 operations".into());
         }
         self.monitor_platform.as_deref().ok_or_else(|| "unsupported snapshot platform without a REPL file".into())
     }
 
-    pub(crate) fn write_ibex_snapshot(&mut self, output: &mut impl Write) -> Result<(), String> {
-        use crate::snapshot::{DeviceState, IBEX_MAGIC, write_text};
-        let platform = self.ibex_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
+    pub(crate) fn write_rv32_snapshot(&mut self, output: &mut impl Write) -> Result<(), String> {
+        use crate::snapshot::{DeviceState, IBEX_MAGIC, VEER_MAGIC, write_text};
+        let platform = self.rv32_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         (|| -> std::io::Result<()> {
-            output.write_all(IBEX_MAGIC)?;
+            let ibex = self.primary.csr.ibex;
+            output.write_all(if ibex { IBEX_MAGIC } else { VEER_MAGIC })?;
             write_text(output, &platform.to_string_lossy())?;
+            if !ibex {
+                write_text(output, &std::fs::read_to_string(&platform)?)?;
+            }
             self.elapsed_steps().save_state(output)?;
             self.monitor_elapsed_ns().save_state(output)?;
             self.halted.save_state(output)?;
@@ -2779,16 +2800,22 @@ impl Machine {
             [hart.pc_written, hart.monitor_halted, hart.monitor_paused, hart.monitor_single_step,
                 hart.wfi_as_nop, hart.waiting_for_interrupt, hart.cpu_wait_asserted, hart.reset_held,
                 hart.reset_pc_written].save_state(output)?;
-            self.bus.save_opentitan_snapshot(output)
+            if ibex { self.bus.save_opentitan_snapshot(output) } else { self.bus.save_veer_snapshot(output) }
         })().map_err(|error| error.to_string())
     }
 
-    fn read_ibex_snapshot(&mut self, input: &mut impl Read) -> Result<(), String> {
+    fn read_rv32_snapshot(&mut self, input: &mut impl Read, ibex: bool) -> Result<(), String> {
         use crate::snapshot::{DeviceState, invalid, read_text};
-        let platform = self.ibex_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
+        let platform = self.rv32_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         (|| -> std::io::Result<()> {
-            if platform.to_string_lossy() != read_text(input)? {
-                return Err(invalid("Ibex snapshot platform is different"));
+            let saved_path = read_text(input)?;
+            let platform_matches = if ibex {
+                platform.to_string_lossy() == saved_path
+            } else {
+                std::fs::read_to_string(&platform)? == read_text(input)?
+            };
+            if !platform_matches || self.primary.csr.ibex != ibex {
+                return Err(invalid("RV32 snapshot platform is different"));
             }
             let steps = u64::load_state(input)?;
             let nanos = u128::load_state(input)?;
@@ -2796,11 +2823,11 @@ impl Machine {
             let machine_flags = <[bool; 6]>::load_state(input)?;
             let mut hart = self.primary.clone();
             if hart.name != Option::<String>::load_state(input)? {
-                return Err(invalid("Ibex snapshot CPU name is different"));
+                return Err(invalid("RV32 snapshot CPU name is different"));
             }
             hart.csr = Csr::load_state(input)?;
-            if !hart.csr.ibex {
-                return Err(invalid("Ibex snapshot contains a different CPU"));
+            if hart.csr.ibex != ibex {
+                return Err(invalid("RV32 snapshot contains a different CPU"));
             }
             hart.registers = DeviceState::load_state(input)?;
             hart.floating = DeviceState::load_state(input)?;
@@ -2809,7 +2836,7 @@ impl Machine {
                 hart.wfi_as_nop, hart.waiting_for_interrupt, hart.cpu_wait_asserted, hart.reset_held,
                 hart.reset_pc_written] = <[bool; 9]>::load_state(input)?;
             hart.translations = TranslationCache::default();
-            self.bus.load_opentitan_snapshot(input)?;
+            if ibex { self.bus.load_opentitan_snapshot(input)?; } else { self.bus.load_veer_snapshot(input)?; }
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_ns = nanos;
             self.bus.monitor_clock_step = steps;
@@ -3421,8 +3448,8 @@ impl Machine {
         if let Some(version) = crate::snapshot::arm32_version(&header) {
             return self.read_arm32_snapshot(input, version);
         }
-        if &header == crate::snapshot::IBEX_MAGIC {
-            return self.read_ibex_snapshot(input);
+        if matches!(&header, crate::snapshot::IBEX_MAGIC | crate::snapshot::VEER_MAGIC) {
+            return self.read_rv32_snapshot(input, &header == crate::snapshot::IBEX_MAGIC);
         }
         if &header == crate::snapshot::CORTEX_MAGIC {
             return self.read_cortex_live_snapshot(input);
@@ -5569,6 +5596,9 @@ impl Hart {
                 }
             }
             self.waiting_for_interrupt = false;
+            if veer_pic.is_some() && self.csr.machine_cause() == 0x8000_000b {
+                return Ok(Step::AsynchronousException);
+            }
             return Ok(Step::Trap);
         }
         if self.waiting_for_interrupt {

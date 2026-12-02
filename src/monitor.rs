@@ -335,7 +335,8 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
     }
     let rv64_version = crate::snapshot::rv64_version(header);
     let arm32_version = crate::snapshot::arm32_version(header);
-    if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC)
+    let veer_snapshot = header.starts_with(crate::snapshot::VEER_MAGIC);
+    if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC) || veer_snapshot
         || arm32_version.is_some()
         || crate::snapshot::arm64_version(header).is_some()
     {
@@ -350,7 +351,7 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         }
         let platform = if repl.is_file() {
             SnapshotPlatform::File(repl)
-        } else if rv64_version.is_some_and(|version| version >= 7) || arm32_version.is_some_and(|version| version >= 28) {
+        } else if veer_snapshot || rv64_version.is_some_and(|version| version >= 7) || arm32_version.is_some_and(|version| version >= 28) {
             SnapshotPlatform::Embedded(crate::snapshot::read_text(&mut input).map_err(|error| error.to_string())?)
         } else {
             return Err("unsupported snapshot platform path".into());
@@ -734,8 +735,8 @@ impl Session {
             file.write_all(&data).map_err(|e| e.to_string())?;
             if self.named_machines.order.len() > 1 {
                 self.save_named_machines(machine, file)
-            } else if machine.is_ibex() && self.rv64_switches.is_empty() {
-                machine.write_ibex_snapshot(file)
+            } else if machine.has_rv32_snapshot_cpu() && self.rv64_switches.is_empty() {
+                machine.write_rv32_snapshot(file)
             } else if self.rv64_switches.is_empty() {
                 machine.write_boot_snapshot(file)
             } else {
@@ -932,7 +933,7 @@ impl Session {
             let cpu_mips = match cpu_mips {
                 None => None,
                 Some(0) if machine.cpu_less => None,
-                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some() || machine.primary.arm64.is_some() || machine.is_ibex())
+                Some(mips) if (machine.is_cortex_m() || machine.primary.rv64.is_some() || machine.primary.arm32.is_some() || machine.primary.arm64.is_some() || machine.has_rv32_snapshot_cpu())
                     && mips != 0 && mips.checked_mul(1_000_000)
                         .and_then(|rate| rate.checked_mul(machine.monitor_cpu_rate_divisor())).is_some() => Some(mips),
                 _ => return Err("invalid snapshot CPU speed".into()),
@@ -4389,8 +4390,8 @@ fn snapshot_platform(machine: &Machine) -> Result<Option<SnapshotPlatform>, Stri
     if machine.primary.arm32.is_some() {
         return machine.arm32_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
     }
-    if machine.is_ibex() {
-        return machine.ibex_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
+    if machine.has_rv32_snapshot_cpu() {
+        return machine.rv32_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));
     }
     if !machine.cpu_less {
         return machine.rv64_snapshot_platform().map(|path| Some(SnapshotPlatform::File(path.to_owned())));

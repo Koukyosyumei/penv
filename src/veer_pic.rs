@@ -221,3 +221,49 @@ impl Pic {
         Some(old)
     }
 }
+
+crate::snapshot::device_state!(Source {
+    priority,
+    enabled,
+    gateway,
+    configured,
+    high,
+    pending
+});
+crate::snapshot::device_state!(Pic {
+    name,
+    base,
+    hart,
+    fast,
+    firmware_halt,
+    halt_interrupt_enable,
+    reversed,
+    threshold,
+    vector,
+    claim,
+    captured_priority,
+    current_priority,
+    sources,
+});
+
+impl Pic {
+    pub fn snapshot_layout_matches(&self, other: &Self) -> bool {
+        (
+            self.name.as_str(),
+            self.base,
+            self.hart,
+            self.fast,
+            self.sources.len(),
+        ) == (
+            other.name.as_str(),
+            other.base,
+            other.hart,
+            other.fast,
+            other.sources.len(),
+        ) && self
+            .sources
+            .iter()
+            .all(|source| source.priority <= 15 && source.gateway <= 3)
+            && self.threshold <= 15
+    }
+}
