@@ -692,6 +692,11 @@ impl Nvic {
             || self.enabled.iter().zip(self.pending_exceptions()).any(|(&enabled, pending)| enabled & pending != 0)
     }
 
+    pub(crate) fn has_wake_event_outside_active(&self) -> bool {
+        self.pending_event || self.hardfault_pending || self.reset_requested
+            || self.next_irq(&self.active).is_some()
+    }
+
     pub fn signal_pending_event(&mut self) {
         self.pending_event |= self.send_event_on_pending();
     }

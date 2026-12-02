@@ -3356,7 +3356,9 @@ impl Bus {
     pub(crate) fn advance_apollo4_quiet(&mut self, limit: u64, stride: u64) -> u64 {
         if !self.apollo4_sleep_batching || self.apollo4_watchdog_reset
             || !self.scheduled_ns16550_input.is_empty() || !self.scheduled_scifa_input.is_empty()
-            || self.nvic.as_ref().is_some_and(Nvic::has_wake_event)
+            || self.nvic.as_ref().is_some_and(|nvic| {
+                if stride == 1 { nvic.has_wake_event() } else { nvic.has_wake_event_outside_active() }
+            })
             || self.pl011_uarts.iter().any(|uart| uart.interrupt())
         {
             return 0;
