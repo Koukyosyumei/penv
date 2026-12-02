@@ -130,9 +130,7 @@ impl Thumb {
         } else {
             clamp(if arithmetic { (value as i32) >> shift } else { (value << shift) as i32 })
         };
-        if saturated {
-            self.set_apsr(self.apsr() | (1 << 27));
-        }
+        self.saturation |= saturated;
         true
     }
 
