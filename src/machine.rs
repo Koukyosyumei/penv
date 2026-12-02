@@ -1437,6 +1437,8 @@ impl Machine {
             else if thumb.cortex_m3 { "cortex-m3" } else if thumb.thumb2 { "cortex-m4" } else { "cortex-m0" }.to_owned()
         } else if let Some(arm) = &hart.arm32 {
             arm.model.clone()
+        } else if let Some(cpu) = &hart.arm64 {
+            cpu.model().to_owned()
         } else {
             return Err("execution tracing is unavailable for this CPU".into());
         };
