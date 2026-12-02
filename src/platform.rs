@@ -891,6 +891,27 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "UART.OpenTitan_UART" => {
+                let mut uart = crate::opentitan_uart::Uart::new(entry.name.clone(), entry.address()?);
+                let signals = ["TxWatermarkIRQ", "RxWatermarkIRQ", "TxEmptyIRQ", "RxOverflowIRQ",
+                    "RxFrameErrorIRQ", "RxBreakErrorIRQ", "RxTimeoutIRQ", "RxParityErrorIRQ"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected UART output route"))?;
+                    let signal = signal.trim();
+                    let route = opentitan_alert_route(entry, target.trim())?;
+                    let slot = if signal == "FatalAlert" {
+                        &mut uart.fatal_alert
+                    } else if let Some(index) = signals.iter().position(|&name| name == signal) {
+                        &mut uart.interrupts[index]
+                    } else {
+                        return Err(entry.error("unknown UART output"));
+                    };
+                    if slot.replace(route).is_some() {
+                        return Err(entry.error("duplicate UART output route"));
+                    }
+                }
+                machine.bus.map_opentitan_uart(uart).map_err(|error| entry.error(&error))?;
+            }
             "MTD.OpenTitan_FlashController" => opentitan_flashes.push(entry),
             "MemoryControllers.OpenTitan_SRAMController" => {
                 let mut fatal_error = None;

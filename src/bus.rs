@@ -225,6 +225,7 @@ enum TesterPort {
     MiV,
     Pl011(usize),
     Cadence(usize),
+    OpenTitan(usize),
     RenesasSci(usize),
     Samd5(usize),
     NxpFlexcomm(usize),
@@ -596,6 +597,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_uarts: Vec<crate::opentitan_uart::Uart>,
     cadence_uarts: Vec<crate::cadence_uart::MappedCadenceUart>,
     pub(crate) arm_gic: Option<crate::arm_gic::Gic>,
     pub(crate) arm_events: u64,
@@ -1462,6 +1464,7 @@ impl Bus {
             .chain(self.traceable_memory.iter().map(|(name, ..)| name.as_str()))
             .chain(self.rv64_devices.uarts.iter().map(|uart| uart.name()))
             .chain(self.cadence_uarts.iter().map(|uart| uart.name.as_str()))
+            .chain(self.opentitan_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.rzg_scifas.iter().map(|uart| uart.name.as_str()))
             .chain(self.virtual_consoles.iter().map(|console| console.name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
@@ -4041,6 +4044,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_uarts.iter().any(|uart| overlaps_range(start, end, uart.base, crate::opentitan_uart::Uart::SIZE))
             || self.cadence_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::cadence_uart::MappedCadenceUart::SIZE)
             })
@@ -4520,6 +4524,32 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_uart(&mut self, uart: crate::opentitan_uart::Uart) -> Result<(), String> {
+        self.check_peripheral_range(uart.base, crate::opentitan_uart::Uart::SIZE)?;
+        self.opentitan_uarts.push(uart);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_uart_interrupts(&mut self, index: usize) {
+        let uart = &self.opentitan_uarts[index];
+        let active = uart.active_interrupts();
+        for (bit, route) in uart.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, active & (1 << bit) != 0);
+            }
+        }
+    }
+
+    fn input_opentitan_uart(&mut self, index: usize, bytes: impl IntoIterator<Item = u8>) {
+        let mut echoed = Vec::new();
+        self.opentitan_uarts[index].input(bytes, |byte| echoed.push(byte));
+        self.sync_opentitan_uart_interrupts(index);
+        if !echoed.is_empty() {
+            self.observe_uart_output(TesterPort::OpenTitan(index), &echoed, self.monitor_log_enabled(1));
+        }
     }
 
     pub(crate) fn map_cadence_uart(&mut self, uart: crate::cadence_uart::MappedCadenceUart) -> Result<(), String> {
@@ -6101,6 +6131,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_uarts.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_uart::Uart::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_flash.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_flash::Controller::SIZE).then(|| device.base + offset);
         }
@@ -8864,6 +8897,10 @@ impl Bus {
             self.renesas_ra_sci[index].queue_input(bytes);
             return Ok(());
         }
+        if let TesterPort::OpenTitan(index) = port {
+            self.input_opentitan_uart(index, bytes);
+            return Ok(());
+        }
         if let TesterPort::Cadence(index) = port {
             for byte in bytes {
                 self.cadence_uarts[index].registers.write_char(byte);
@@ -8938,6 +8975,7 @@ impl Bus {
             || self.miv_uart.is_some()
             || !self.pl011_uarts.is_empty()
             || !self.cadence_uarts.is_empty()
+            || !self.opentitan_uarts.is_empty()
             || !self.renesas_ra_sci.is_empty()
             || !self.samd5_uarts.is_empty()
             || self.ns16550.is_some()
@@ -8960,6 +8998,8 @@ impl Bus {
             uart.queue_input(bytes.into_iter());
         } else if let Some(uart) = self.renesas_ra_sci.get_mut(self.renesas_sci_input) {
             uart.queue_input(bytes.into_iter());
+        } else if !self.opentitan_uarts.is_empty() {
+            self.input_opentitan_uart(0, bytes);
         } else if let Some(uart) = self.cadence_uarts.first_mut() {
             for byte in bytes {
                 uart.registers.write_char(byte);
@@ -9045,6 +9085,8 @@ impl Bus {
             Ok(TesterPort::Samd5(index))
         } else if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::RenesasSci(index))
+        } else if let Some(index) = self.opentitan_uarts.iter().position(|uart| uart.name == name) {
+            Ok(TesterPort::OpenTitan(index))
         } else if let Some(index) = self.cadence_uarts.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::Cadence(index))
         } else if let Some(index) = self.pl011_uarts.iter().position(|uart| uart.name == name) {
@@ -11806,6 +11848,9 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_uarts.iter_mut().find_map(|uart| uart.offset(address, N).map(|offset| uart.read(offset))) {
+            return Ok(value);
+        }
         if let Some((index, offset)) = self.opentitan_flash.iter().enumerate()
             .find_map(|(index, flash)| flash.offset(address, N).map(|offset| (index, offset))) {
             let result = self.opentitan_flash[index].read(offset);
@@ -13707,6 +13752,17 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_uarts.iter().enumerate()
+            .find_map(|(index, uart)| uart.offset(address, width).map(|offset| (index, offset))) {
+            let mut output = Vec::new();
+            self.opentitan_uarts[index].write(offset, value, |byte| output.push(byte));
+            self.sync_opentitan_uart_interrupts(index);
+            if !output.is_empty() {
+                uart.write_all(&output).map_err(BusError::Output)?;
+                self.observe_uart_output(TesterPort::OpenTitan(index), &output, self.monitor_log_enabled(1));
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_flash.iter().enumerate()

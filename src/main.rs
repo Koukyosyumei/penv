@@ -26,6 +26,7 @@ pub mod opentitan_i2c;
 pub mod opentitan_key_manager;
 pub mod opentitan_rom;
 pub mod opentitan_sram;
+pub mod opentitan_uart;
 pub mod opentitan_spi_device;
 pub mod vmem;
 pub mod cast_canctrl;
