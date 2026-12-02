@@ -8027,6 +8027,11 @@ impl Bus {
         device.attach(address, eeprom)
     }
 
+    pub(crate) fn attach_renesas_hs3001(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
+        self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
+            .ok_or("unknown Renesas I²C controller")?.attach_hs3001(address, name)
+    }
+
     pub(crate) fn map_samd5_uart(&mut self, uart: crate::samd5_uart::Uart) -> Result<(), String> {
         self.check_peripheral_range(uart.base, crate::samd5_uart::Uart::SIZE)?;
         self.samd5_uarts.push(uart);
@@ -9241,6 +9246,9 @@ impl Bus {
         }
         let path = target.strip_prefix("sysbus.").unwrap_or(target);
         let (bus_name, name) = path.split_once('.').ok_or("expected I²C controller and sensor name")?;
+        if let Some(bus) = self.renesas_ra_iic.iter_mut().find(|bus| bus.name == bus_name) {
+            return bus.set_sensor_property(name, property, value);
+        }
         if let Some(bus) = self.nrf_peripherals.iter_mut().find(|bus| bus.name == bus_name) {
             return bus.set_twi_sensor_property(name, property, value)
                 .ok_or_else(|| format!("unknown TWI sensor {target:?}"))?;

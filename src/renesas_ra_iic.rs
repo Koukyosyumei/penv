@@ -1,4 +1,5 @@
 use crate::stm32_i2c::Eeprom;
+use crate::stm32f1_i2c::Hs3001;
 use std::collections::BTreeMap;
 
 const START: u8 = 4;
@@ -16,6 +17,46 @@ enum State {
     Read(u8, bool),
 }
 
+enum Target {
+    Eeprom(Eeprom),
+    HumiditySensor {
+        name: String,
+        sensor: Hs3001,
+        reading: [u8; 4],
+        offset: usize,
+    },
+}
+
+impl Target {
+    fn start(&mut self, read: bool) {
+        match self {
+            Self::Eeprom(eeprom) if !read => eeprom.start_write(),
+            Self::HumiditySensor { sensor, reading, offset, .. } if read => {
+                *reading = sensor.measurement();
+                *offset = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn read(&mut self) -> u8 {
+        match self {
+            Self::Eeprom(eeprom) => eeprom.read(),
+            Self::HumiditySensor { reading, offset, .. } => {
+                let byte = reading.get(*offset).copied().unwrap_or(0);
+                *offset = offset.saturating_add(1);
+                byte
+            }
+        }
+    }
+
+    fn write(&mut self, byte: u8) {
+        if let Self::Eeprom(eeprom) = self {
+            eeprom.write(byte);
+        }
+    }
+}
+
 pub(crate) struct Iic {
     pub(crate) base: u32,
     pub(crate) name: String,
@@ -26,7 +67,7 @@ pub(crate) struct Iic {
     requested_end: u8,
     finish_reading: bool,
     irq_levels: u8,
-    devices: BTreeMap<u8, Eeprom>,
+    devices: BTreeMap<u8, Target>,
 }
 
 impl Iic {
@@ -72,10 +113,28 @@ impl Iic {
     }
 
     pub(crate) fn attach(&mut self, address: u8, eeprom: Eeprom) -> Result<(), String> {
+        self.attach_target(address, Target::Eeprom(eeprom))
+    }
+
+    pub(crate) fn attach_hs3001(&mut self, address: u8, name: String) -> Result<(), String> {
+        self.attach_target(address, Target::HumiditySensor {
+            name, sensor: Hs3001::default(), reading: [0; 4], offset: 0,
+        })
+    }
+
+    pub(crate) fn set_sensor_property(&mut self, name: &str, property: &str, value: &str) -> Result<(), String> {
+        let sensor = self.devices.values_mut().find_map(|target| match target {
+            Target::HumiditySensor { name: registered, sensor, .. } if registered == name => Some(sensor),
+            _ => None,
+        }).ok_or_else(|| format!("unknown Renesas I²C sensor {name:?}"))?;
+        sensor.set_property(property, value)
+    }
+
+    fn attach_target(&mut self, address: u8, target: Target) -> Result<(), String> {
         if address > 0x7f || self.devices.contains_key(&address) {
             return Err("invalid or duplicate I²C slave address".into());
         }
-        self.devices.insert(address, eeprom);
+        self.devices.insert(address, target);
         Ok(())
     }
 
@@ -102,11 +161,11 @@ impl Iic {
         let address = value >> 1;
         if let Some(device) = self.devices.get_mut(&address) {
             self.regs[9] &= !NACK;
+            device.start(value & 1 != 0);
             if value & 1 != 0 {
                 self.state = State::Read(address, true);
                 self.regs[9] |= RECEIVE;
             } else {
-                device.start_write();
                 self.state = State::Write(address);
                 self.regs[9] |= TRANSMIT | END;
             }
@@ -169,7 +228,7 @@ impl Iic {
                 let value = if dummy {
                     0
                 } else {
-                    self.devices.get_mut(&address).map_or(0, Eeprom::read)
+                    self.devices.get_mut(&address).map_or(0, Target::read)
                 };
                 self.state = State::Read(address, false);
                 let end = std::mem::take(&mut self.requested_end);
@@ -249,6 +308,22 @@ impl Iic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hs3001_returns_humidity_and_temperature_over_iic() {
+        let mut iic = Iic::new(0, "iic0".into(), [None; 4]);
+        iic.attach_hs3001(0x44, "sensor".into()).unwrap();
+        iic.set_sensor_property("sensor", "Humidity", "50").unwrap();
+        iic.set_sensor_property("sensor", "Temperature", "13.5").unwrap();
+        let clocks = 10_000;
+        iic.write(0, 0x80, clocks);
+        iic.write(1, 2, clocks);
+        iic.write(0x12, 0x89, clocks);
+        iic.tick(|_, _| {});
+        assert_eq!(iic.read(9) & NACK, 0);
+        assert_eq!(iic.read(0x13), 0);
+        assert_eq!(std::array::from_fn::<_, 4, _>(|_| iic.read(0x13)), [0x20, 0x11, 0x53, 0x04]);
+    }
 
     #[test]
     fn repeated_start_reads_eeprom_and_missing_address_nacks() {

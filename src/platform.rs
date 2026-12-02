@@ -785,6 +785,7 @@ fn load_platform(
     let mut stm32_i2cs = Vec::new();
     let mut stm32_cans = Vec::new();
     let mut i2c_eeproms = Vec::new();
+    let mut renesas_humidity_sensors = Vec::new();
     let mut i2c_frams = HashMap::new();
     let mut i2c_fram_relays = Vec::new();
     let mut i2c_sensors = Vec::new();
@@ -1512,6 +1513,10 @@ fn load_platform(
             }
             "I2C.MB85RC1MTLo" | "I2C.MB85RC1MTHi" => i2c_fram_relays.push(entry),
             "Memory.GenericI2cEeprom" => i2c_eeproms.push(entry),
+            "Sensors.HS3001" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
+                .is_some_and(|parent| entries.iter().any(|device| device.name == parent
+                    && device.model == "I2C.RenesasRA_IIC")) =>
+            renesas_humidity_sensors.push(entry),
             "I2C.SHT45" | "I2C.BME280" | "Sensors.LIS2DW12" => i2c_sensors.push(entry),
             "Timers.STM32F4_RTC" => {
                 if stm32_rtc.replace(entry).is_some() {
@@ -3000,6 +3005,16 @@ fn load_platform(
                 .map_err(|e| can.error(&e))?;
         }
         let mut eeproms = HashMap::<_, Vec<_>>::new();
+        for sensor in renesas_humidity_sensors {
+            keys(sensor, &[])?;
+            let (target, address) = sensor.registration.as_deref()
+                .and_then(|value| value.split_once(char::is_whitespace))
+                .ok_or_else(|| sensor.error("expected HS3001 I²C controller and address"))?;
+            let address = number(address.trim()).map_err(|error| sensor.error(&error))?;
+            let address = u8::try_from(address).map_err(|_| sensor.error("invalid HS3001 address"))?;
+            machine.bus.attach_renesas_hs3001(target, address, sensor.name.clone())
+                .map_err(|error| sensor.error(&error))?;
+        }
         for eeprom in i2c_eeproms {
             let (target, address) = eeprom
                 .registration

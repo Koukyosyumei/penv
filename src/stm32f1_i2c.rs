@@ -41,13 +41,24 @@ enum Target {
 }
 
 #[derive(Default)]
-struct Hs3001 {
+pub(crate) struct Hs3001 {
     temperature: f64,
     humidity: f64,
 }
 
 impl Hs3001 {
-    fn measurement(&self) -> [u8; 4] {
+    pub(crate) fn set_property(&mut self, property: &str, value: &str) -> Result<(), String> {
+        let value = value.parse::<f64>().ok().filter(|value| value.is_finite())
+            .ok_or_else(|| format!("invalid HS3001 {property} value"))?;
+        match property {
+            "Temperature" => self.temperature = value,
+            "Humidity" => self.humidity = value,
+            _ => return Err(format!("unsupported HS3001 property {property:?}")),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn measurement(&self) -> [u8; 4] {
         // The pinned Renode HS3001 model quantizes the physical value before
         // applying the 14-bit transfer function, including for negative values.
         fn quantize(value: f64) -> f64 {
