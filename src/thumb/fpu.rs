@@ -640,7 +640,13 @@ impl Thumb {
                 .map(|words| f64::from_bits(u64::from(words[0]) | u64::from(words[1]) << 32));
             let Some(accumulator) = get(destination) else { return Ok(false) };
             let subtract = low & 0x40 != 0;
-            let value = if high & 0xffb0 == 0xeeb0 {
+            let value = if high & 0xffbf == 0xeeb8 && subtract {
+                if low & 0x80 == 0 {
+                    f64::from(self.fp[sm])
+                } else {
+                    f64::from(self.fp[sm] as i32)
+                }
+            } else if high & 0xffb0 == 0xeeb0 {
                 let Some(b) = get(right) else { return Ok(false) };
                 match (high & 15, subtract, low & 0x80 != 0) {
                     (0, true, false) => b,
@@ -666,8 +672,6 @@ impl Thumb {
                         self.fp[sd] = if high & 15 == 12 { b as u32 } else { b as i32 as u32 };
                         return Ok(true);
                     }
-                    (8, true, false) => f64::from(self.fp[sm]),
-                    (8, true, true) => f64::from(self.fp[sm] as i32),
                     _ => return Ok(false),
                 }
             } else {
