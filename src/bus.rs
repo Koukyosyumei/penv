@@ -8033,6 +8033,16 @@ impl Bus {
             .ok_or("unknown Renesas I²C controller")?.attach_hs3001(address, name)
     }
 
+    pub(crate) fn attach_renesas_icm20948(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
+        self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
+            .ok_or("unknown Renesas I²C controller")?.attach_icm20948(address, name)
+    }
+
+    pub(crate) fn attach_renesas_ak09916(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
+        self.renesas_ra_iic.iter_mut().find_map(|bus| bus.motion_sensor(target))
+            .ok_or("unknown ICM20948 parent")?.attach_magnetometer(name, address)
+    }
+
     pub(crate) fn attach_renesas_icp101xx(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
         self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
             .ok_or("unknown Renesas I²C controller")?.attach_icp101xx(address, name)

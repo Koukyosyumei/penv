@@ -786,6 +786,7 @@ fn load_platform(
     let mut stm32_cans = Vec::new();
     let mut i2c_eeproms = Vec::new();
     let mut renesas_iic_sensors = Vec::new();
+    let mut renesas_iic_aux_sensors = Vec::new();
     let mut i2c_frams = HashMap::new();
     let mut i2c_fram_relays = Vec::new();
     let mut i2c_sensors = Vec::new();
@@ -1513,10 +1514,17 @@ fn load_platform(
             }
             "I2C.MB85RC1MTLo" | "I2C.MB85RC1MTHi" => i2c_fram_relays.push(entry),
             "Memory.GenericI2cEeprom" => i2c_eeproms.push(entry),
-            "Sensors.HS3001" | "Sensors.ZMOD4xxx" | "Sensors.ICP_101xx" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
+            "Sensors.HS3001" | "Sensors.ZMOD4xxx" | "Sensors.ICP_101xx" | "Sensors.ICM20948" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
                 .is_some_and(|parent| entries.iter().any(|device| device.name == parent
                     && device.model == "I2C.RenesasRA_IIC")) =>
             renesas_iic_sensors.push(entry),
+            "Sensors.AK09916" if entries.iter().any(|sensor|
+                sensor.model == "Sensors.ICM20948" && entry.registration.as_deref()
+                    .and_then(|value| value.split_whitespace().next()) == Some(sensor.name.as_str())
+                    && sensor.registration.as_deref().and_then(|value| value.split_whitespace().next())
+                        .is_some_and(|parent| entries.iter().any(|device| device.name == parent
+                            && device.model == "I2C.RenesasRA_IIC"))) =>
+                renesas_iic_aux_sensors.push(entry),
             "I2C.SHT45" | "I2C.BME280" | "Sensors.LIS2DW12" => i2c_sensors.push(entry),
             "Timers.STM32F4_RTC" => {
                 if stm32_rtc.replace(entry).is_some() {
@@ -3017,6 +3025,11 @@ fn load_platform(
             } else if sensor.model == "Sensors.ICP_101xx" {
                 keys(sensor, &[])?;
                 machine.bus.attach_renesas_icp101xx(target, address, sensor.name.clone())
+            } else if sensor.model == "Sensors.ICM20948" {
+                if sensor.body.iter().any(|(_, line)| !line.starts_with("IRQ -> ")) {
+                    return Err(sensor.error("unsupported ICM20948 property"));
+                }
+                machine.bus.attach_renesas_icm20948(target, address, sensor.name.clone())
             } else {
                 let ([irq], properties) = renesas_icu_routes(sensor, &entries, ["IRQ"])?;
                 let properties = keys_in(sensor, &properties, &["model"])?;
@@ -3028,6 +3041,16 @@ fn load_platform(
                 machine.bus.attach_renesas_zmod4xxx(target, address, sensor.name.clone(), model, irq)
             };
             result.map_err(|error| sensor.error(&error))?;
+        }
+        for sensor in renesas_iic_aux_sensors {
+            keys(sensor, &[])?;
+            let (target, address) = sensor.registration.as_deref()
+                .and_then(|value| value.split_once(char::is_whitespace))
+                .ok_or_else(|| sensor.error("expected AK09916 parent and address"))?;
+            let address = number(address.trim()).map_err(|error| sensor.error(&error))?;
+            let address = u8::try_from(address).map_err(|_| sensor.error("invalid AK09916 address"))?;
+            machine.bus.attach_renesas_ak09916(target, address, sensor.name.clone())
+                .map_err(|error| sensor.error(&error))?;
         }
         for eeprom in i2c_eeproms {
             let (target, address) = eeprom

@@ -8017,7 +8017,9 @@ fn execute(
         [target, property @ ("Temperature" | "DefaultTemperature" | "Humidity" | "Pressure" | "SerialNumber"
             | "UncompensatedPressure" | "DefaultPressure" | "AngularRateX" | "AngularRateY" | "AngularRateZ"
             | "DefaultAngularRateX" | "DefaultAngularRateY" | "DefaultAngularRateZ"
-            | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"), value]
+            | "MagneticFieldX" | "MagneticFieldY" | "MagneticFieldZ"
+            | "DefaultMagneticFluxDensityX" | "DefaultMagneticFluxDensityY" | "DefaultMagneticFluxDensityZ"
+            | "RValue" | "InitConfigurationRValue" | "Configuration" | "ProductionData"), value]
             if target.trim_start_matches("sysbus.").contains('.') =>
         {
             Some(Action::I2cSensorProperty(resolve(target)?.into(), (*property).into(), resolve(value)?.into()))

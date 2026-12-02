@@ -19,6 +19,11 @@ enum State {
 
 enum Target {
     Eeprom(Eeprom),
+    MotionSensor {
+        name: String,
+        sensor: Box<crate::icm20948::Sensor>,
+        select_register: bool,
+    },
     PressureSensor {
         name: String,
         sensor: crate::icp101xx::Sensor,
@@ -48,7 +53,8 @@ impl Target {
                 *reading = sensor.response();
                 *offset = 0;
             }
-            Self::GasSensor { select_register, .. } if !read => *select_register = true,
+            Self::GasSensor { select_register, .. } | Self::MotionSensor { select_register, .. }
+                if !read => *select_register = true,
             Self::HumiditySensor { sensor, reading, offset, .. } if read => {
                 *reading = sensor.measurement();
                 *offset = 0;
@@ -61,6 +67,7 @@ impl Target {
         match self {
             Self::Eeprom(eeprom) => eeprom.read(),
             Self::GasSensor { sensor, .. } => sensor.read(),
+            Self::MotionSensor { sensor, .. } => sensor.read(),
             Self::PressureSensor { reading, offset, .. } => {
                 let byte = reading.get(*offset).copied().unwrap_or(0);
                 *offset = offset.saturating_add(1);
@@ -89,6 +96,13 @@ impl Target {
                     sensor.select(byte);
                 } else if sensor.write(byte) {
                     return *irq;
+                }
+            }
+            Self::MotionSensor { sensor, select_register, .. } => {
+                if std::mem::take(select_register) {
+                    sensor.select(byte);
+                } else {
+                    sensor.write(byte);
                 }
             }
             Self::PressureSensor { command, .. } => {
@@ -166,6 +180,10 @@ impl Iic {
                 sensor.reset();
                 *select_register = false;
             }
+            if let Target::MotionSensor { sensor, select_register, .. } = target {
+                sensor.reset();
+                *select_register = false;
+            }
             if let Target::PressureSensor { sensor, command, .. } = target {
                 sensor.reset();
                 command.clear();
@@ -180,6 +198,20 @@ impl Iic {
     pub(crate) fn attach_hs3001(&mut self, address: u8, name: String) -> Result<(), String> {
         self.attach_target(address, Target::HumiditySensor {
             name, sensor: Hs3001::default(), reading: [0; 4], offset: 0,
+        })
+    }
+
+    pub(crate) fn attach_icm20948(&mut self, address: u8, name: String) -> Result<(), String> {
+        self.attach_target(address, Target::MotionSensor {
+            name, sensor: Box::default(), select_register: false,
+        })
+    }
+
+    pub(crate) fn motion_sensor(&mut self, name: &str) -> Option<&mut crate::icm20948::Sensor> {
+        self.devices.values_mut().find_map(|target| match target {
+            Target::MotionSensor { name: registered, sensor, .. } if registered == name =>
+                Some(sensor.as_mut()),
+            _ => None,
         })
     }
 
@@ -198,6 +230,10 @@ impl Iic {
     }
 
     pub(crate) fn set_sensor_property(&mut self, name: &str, property: &str, value: &str) -> Result<(), String> {
+        let (parent, child) = name.split_once('.').map_or((name, None), |(parent, child)| (parent, Some(child)));
+        if let Some(sensor) = self.motion_sensor(parent) {
+            return sensor.set_property(child, property, value);
+        }
         for target in self.devices.values_mut() {
             match target {
                 Target::HumiditySensor { name: registered, sensor, .. } if registered == name =>
