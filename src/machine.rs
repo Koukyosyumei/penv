@@ -1412,7 +1412,7 @@ impl Machine {
     }
 
     fn open_execution_trace(
-        &mut self, cpu: &str, name: &str, path: &std::path::Path, format: &str, binary: bool,
+        &mut self, cpu: &str, name: &str, path: &std::path::Path, format: &str, binary: bool, compress: bool,
     ) -> Result<(usize, crate::thumb::trace::Trace), String> {
         let (_, triple, features) = self.monitor_assembly_target(cpu)?;
         let hart = self.named_hart(cpu)?;
@@ -1440,12 +1440,12 @@ impl Machine {
         } else {
             return Err("execution tracing is unavailable for this CPU".into());
         };
-        let tracer = crate::thumb::trace::Trace::create(name, path, format, binary, (triple, features, &model))?;
+        let tracer = crate::thumb::trace::Trace::create(name, path, format, binary, compress, (triple, features, &model))?;
         Ok((slot, tracer))
     }
 
     pub(crate) fn start_execution_trace(
-        &mut self, cpu: &str, name: &str, path: &std::path::Path, format: &str, binary: bool,
+        &mut self, cpu: &str, name: &str, path: &std::path::Path, format: &str, binary: bool, compress: bool,
     ) -> Result<(), String> {
         let slot = self.named_hart(cpu)?.slot;
         if self.bus.execution_traces.contains_key(&slot)
@@ -1453,7 +1453,7 @@ impl Machine {
         {
             return Err(format!("an execution tracer already exists for CPU {cpu:?}"));
         }
-        let (_, trace) = self.open_execution_trace(cpu, name, path, format, binary)?;
+        let (_, trace) = self.open_execution_trace(cpu, name, path, format, binary, compress)?;
         self.bus.execution_traces.insert(slot, trace);
         Ok(())
     }
@@ -1464,7 +1464,7 @@ impl Machine {
             old.finish()?;
         }
         if let Some(path) = path {
-            let (_, trace) = self.open_execution_trace(cpu, cpu, path, "Disassembly", false)?;
+            let (_, trace) = self.open_execution_trace(cpu, cpu, path, "Disassembly", false, false)?;
             self.bus.disassembly_logs.insert(slot, trace);
         }
         Ok(())

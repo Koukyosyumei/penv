@@ -1,8 +1,9 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufWriter, Seek, SeekFrom, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub struct TraceConfig {
@@ -54,6 +55,7 @@ pub struct Trace {
     vector: bool,
     atomics: bool,
     output: BufWriter<File>,
+    compressed: Option<CompressedTrace>,
     format: Format,
     binary: bool,
     pc_size: u8,
@@ -61,6 +63,41 @@ pub struct Trace {
     features: String,
     disassembly: HashMap<(u64, usize, bool), String>,
     block: Option<TraceBlock>,
+}
+
+struct CompressedTrace {
+    destination: PathBuf,
+    scratch: PathBuf,
+}
+
+impl CompressedTrace {
+    fn open(destination: &Path) -> io::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (scratch, file) = loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let scratch = std::env::temp_dir().join(format!("penv-trace-{}-{seq}", std::process::id()));
+            match OpenOptions::new().read(true).write(true).create_new(true).open(&scratch) {
+                Ok(file) => break (scratch, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        Ok((Self { destination: destination.to_owned(), scratch }, file))
+    }
+
+    fn finish(&self, input: &mut File) -> io::Result<()> {
+        input.seek(SeekFrom::Start(0))?;
+        let file = BufWriter::new(File::create(&self.destination)?);
+        let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        io::copy(input, &mut gzip)?;
+        gzip.finish()?.flush()
+    }
+}
+
+impl Drop for CompressedTrace {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.scratch);
+    }
 }
 
 struct TraceBlock {
@@ -76,6 +113,7 @@ impl Trace {
         path: &Path,
         format: &str,
         binary: bool,
+        compress: bool,
         target: (&'static str, String, &str),
     ) -> Result<Self, String> {
         let format = Format::parse(format, binary)?;
@@ -87,9 +125,12 @@ impl Trace {
         } else {
             4
         };
-        let mut output = BufWriter::new(
-            File::create(path).map_err(|error| format!("{}: {error}", path.display()))?,
-        );
+        let (compressed, file) = if compress {
+            CompressedTrace::open(path).map(|(scratch, file)| (Some(scratch), file))
+        } else {
+            File::create(path).map(|file| (None, file))
+        }.map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut output = BufWriter::new(file);
         let mut header = || -> std::io::Result<()> {
             output.write_all(b"ReTrace\x05")?;
             let include_opcode = !matches!(format, Format::Pc);
@@ -130,6 +171,7 @@ impl Trace {
             vector: false,
             atomics: false,
             output,
+            compressed,
             format,
             binary,
             pc_size,
@@ -379,8 +421,11 @@ impl Trace {
         self.close_record()?;
         self.close_block()
             .map_err(|error| format!("closing trace block: {error}"))?;
-        self.output
-            .flush()
-            .map_err(|error| format!("flushing trace: {error}"))
+        self.flush()?;
+        if let Some(compressed) = self.compressed.take() {
+            compressed.finish(self.output.get_mut())
+                .map_err(|error| format!("compressing trace: {error}"))?;
+        }
+        Ok(())
     }
 }

@@ -1213,7 +1213,7 @@ enum Action {
     CpuRegister(String, String, Option<u64>),
     RiscvNmiVector(String, bool, Option<u32>),
     RiscvNmi(String, u32, bool, Option<u32>),
-    CreateExecutionTrace(String, String, PathBuf, String, bool),
+    CreateExecutionTrace(String, String, PathBuf, String, bool, bool),
     TrackExecutionTrace(String, crate::thumb::trace::Tracking),
     FinishExecutionTrace(String),
     SetDisassemblyLog(String, Option<PathBuf>),
@@ -2882,8 +2882,8 @@ fn run_commands<'a>(
                 writeln!(output.reply(), "0x{pc:X}")
                     .map_err(|error| error.to_string()).map(|()| None)
             }),
-            Action::CreateExecutionTrace(cpu, name, path, format, binary) => {
-                machine.start_execution_trace(cpu, name, path, format, *binary)?;
+            Action::CreateExecutionTrace(cpu, name, path, format, binary, compress) => {
+                machine.start_execution_trace(cpu, name, path, format, *binary, *compress)?;
                 Ok(None)
             }
             Action::TrackExecutionTrace(name, tracking) => {
@@ -8023,12 +8023,28 @@ fn execute(
                 condition,
             ))
         }
-        [target, "CreateExecutionTracing" | "CreateExecutionTracingSynchronous", name, filename, format, options @ ..] if options.len() <= 1 => {
+        [target, "CreateExecutionTracing" | "CreateExecutionTracingSynchronous", name, filename, format, options @ ..] => {
             let value = resolve(filename)?.trim_start_matches('@');
             let path = script.parent().unwrap_or(Path::new(".")).join(unquote(value));
-            let binary = options.first().map(|option| parse_tester_bool(resolve(option)?)).transpose()?.unwrap_or(false);
+            let mut flags = [None; 3];
+            for option in options {
+                let (name, value) = option.split_once('=').unwrap_or(("", option));
+                let index = match name {
+                    "isBinary" => 0,
+                    "compress" => 1,
+                    "isSynchronous" => 2,
+                    "" => flags.iter().position(Option::is_none).ok_or("too many trace options")?,
+                    _ => return Err(format!("unknown execution trace option {name:?}")),
+                };
+                let value = parse_tester_bool(resolve(value)?)?;
+                if flags[index].replace(value).is_some() {
+                    return Err("duplicate execution trace option".into());
+                }
+            }
+            // The Rust tracer already completes each record synchronously.
+            let [binary, compress, _] = flags.map(Option::unwrap_or_default);
             Some(Action::CreateExecutionTrace(resolve(target)?.trim_start_matches("sysbus.").into(),
-                unquote(resolve(name)?).into(), path, unquote(resolve(format)?).into(), binary))
+                unquote(resolve(name)?).into(), path, unquote(resolve(format)?).into(), binary, compress))
         }
         [target, mode @ ("TrackMemoryAccesses" | "TrackVectorConfiguration" | "TrackRiscvAtomics")] => {
             use crate::thumb::trace::Tracking;
