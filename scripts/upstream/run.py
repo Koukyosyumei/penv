@@ -293,6 +293,8 @@ def main():
     parser.add_argument("--negative-control", action="store_true", help="additional short-deadline HEX pilot")
     parser.add_argument("--nunit-root", type=Path, help="writable pinned clone with upstream build prerequisites")
     parser.add_argument("--dotnet", default="dotnet")
+    parser.add_argument("--tool-dir", type=Path, action="append", default=[],
+                        help="prepend a host tool directory to PATH; repeat in search order")
     args = parser.parse_args()
     renode, out = args.renode.resolve(), args.out.resolve()
     if not out.is_relative_to(ROOT) or out.is_relative_to(renode):
@@ -304,6 +306,17 @@ def main():
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["DOTNET_CLI_UI_LANGUAGE"] = "en-US"
     os.environ["RENODE_CI_MODE"] = "YES"
+    tool_dirs = [path.resolve() for path in args.tool_dir]
+    for path in tool_dirs:
+        if not path.is_dir() or os.pathsep in str(path):
+            parser.error(f"invalid host tool directory: {path}")
+    if tool_dirs:
+        os.environ["PATH"] = os.pathsep.join([*map(str, tool_dirs), os.environ.get("PATH", os.defpath)])
+    host_tools = {tool: shutil.which(tool) for tool in (
+        "gdb", "gdb-multiarch", "arm-zephyr-eabi-gdb", "riscv64-zephyr-elf-gdb",
+        "aarch64-zephyr-elf-gdb", "powerpc-unknown-elf-gdb",
+        "llvm-mc", "ld.lld", "llvm-readobj", "llvm-objcopy",
+    )}
     system = {"Linux": "linux", "Darwin": "osx"}.get(platform.system(), "windows")
     arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "i386"
     host = dict(os=system, arch=arch, build_arch="arm" if arch == "aarch64" else "i386",
@@ -338,7 +351,8 @@ def main():
                     renode=str(renode), robot_suites=len(providers), robot_instances=len(rows),
                     robot_host_skipped=sum(row["skipped"] for row in rows),
                     nunit_projects=len(projects), host_case_timeout_s=args.host_case_timeout,
-                    case_timeouts_s=case_timeouts)
+                    case_timeouts_s=case_timeouts, host_tool_dirs=list(map(str, tool_dirs)),
+                    host_tools=host_tools)
     write_json(out / "inventory.json", dict(metadata=metadata, robot=rows, nunit=projects))
     results, nunit_runs, nunit = [], [], []
     if not args.inventory_only:
