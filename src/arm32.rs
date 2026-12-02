@@ -45,6 +45,7 @@ pub(crate) fn select_packed_bytes(left: u32, right: u32, ge: u32) -> u32 {
 }
 
 pub(crate) mod pmsa;
+pub(crate) mod smmu;
 pub(crate) mod pmsa_v7;
 pub(crate) mod private_timer;
 pub(crate) mod pl031;
@@ -1841,14 +1842,19 @@ impl Cpu {
     }
 
     pub(crate) fn debug_address(&self, bus: &Bus, slot: usize, address: u32, access: pmsa::Access) -> Option<u64> {
-        self.vmsa_configuration().map_or(Some(u64::from(address)), |config| config.translate(bus, slot, address, access).ok())
+        let physical = self.vmsa_configuration().map_or(Some(u64::from(address)), |config| config.translate(bus, slot, address, access).ok())?;
+        bus.arm_smmu_translate(slot, physical, access).ok()
     }
 
     fn guest_address(
         &self, bus: &mut Bus, slot: usize, address: u32, access: pmsa::Access,
     ) -> Result<u64, String> {
-        let Some(config) = self.vmsa_configuration() else { return Ok(u64::from(address)) };
-        bus.arm_vmsa_address(slot, &config, address, access)
+        let physical = if let Some(config) = self.vmsa_configuration() {
+            bus.arm_vmsa_address(slot, &config, address, access)?
+        } else {
+            u64::from(address)
+        };
+        bus.arm_smmu_translate(slot, physical, access)
     }
 
     fn fetch(&self, bus: &mut Bus, slot: usize, address: u32, width: usize) -> Result<u32, String> {

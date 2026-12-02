@@ -615,6 +615,8 @@ crate::snapshot::device_state!(ArmStm32UartRoute { base, slot, irq, dma, request
 
 #[derive(Default)]
 pub struct Bus {
+    arm_smmus: Vec<crate::arm32::smmu::Smmu>,
+    arm_smmu_streams: [Option<(usize, u32)>; crate::machine::MAX_HARTS],
     pub(crate) external_mmus: [Option<Box<crate::machine::external_mmu::ExternalMmu>>; crate::machine::MAX_HARTS],
     pub(crate) external_mmu_devices: Vec<crate::machine::external_mmu::Device>,
     monitor_log_level: Option<i8>,
@@ -4056,6 +4058,9 @@ impl Bus {
     }
 
     fn peripheral_overlaps(&self, start: u64, end: u64) -> bool {
+        if self.arm_smmus.iter().any(|smmu| overlaps_range(start, end, smmu.base, crate::arm32::smmu::Smmu::SIZE)) {
+            return true;
+        }
         if self.external_mmu_devices.iter().any(|device| {
             overlaps_range(start, end, device.base, crate::machine::external_mmu::Device::SIZE)
         }) {
@@ -5452,6 +5457,41 @@ impl Bus {
         })
     }
 
+    pub(crate) fn map_arm_smmu(&mut self, name: &str, base: u32, context: Option<usize>) -> Result<(), String> {
+        use crate::arm32::smmu::Smmu;
+        self.check_peripheral_range(base, Smmu::SIZE)?;
+        if self.arm_smmus.iter().any(|smmu| smmu.name == name) {
+            return Err(format!("duplicate ARM SMMU {name:?}"));
+        }
+        self.arm_smmus.push(Smmu::new(name.to_owned(), base, context));
+        Ok(())
+    }
+
+    pub(crate) fn attach_arm_smmu_stream(&mut self, slot: usize, name: &str, stream: u32) -> Result<(), String> {
+        let index = self.arm_smmus.iter().position(|smmu| smmu.name == name).ok_or("unknown ARM SMMU")?;
+        if self.arm_smmu_streams[slot].is_some() {
+            return Err("CPU already has an SMMU stream".into());
+        }
+        self.arm_smmu_streams[slot] = Some((index, stream));
+        Ok(())
+    }
+
+    pub(crate) fn arm_smmu_translate(&self, slot: usize, address: u64, access: crate::arm32::pmsa::Access) -> Result<u64, String> {
+        match self.arm_smmu_streams[slot] {
+            Some((index, stream)) => self.arm_smmus[index].translate(self, stream, address, access),
+            None => Ok(address),
+        }
+    }
+
+    pub(crate) fn arm_smmu_quad_word(&mut self, address: u32, value: Option<u64>) -> Option<u64> {
+        let (smmu, offset) = self.arm_smmus.iter_mut()
+            .find_map(|smmu| smmu.offset(address).map(|offset| (smmu, offset)))?;
+        match value {
+            Some(value) => smmu.write(offset, 8, value).then_some(0),
+            None => smmu.read(offset, 8),
+        }
+    }
+
     pub(crate) fn arm_gic_quad_word(&mut self, address: u32, value: Option<u64>) -> Option<u64> {
         use crate::arm_gic::WindowKind;
         let address = self.redirect_address(u64::from(address), 8).and_then(|address| u32::try_from(address).ok())?;
@@ -5638,6 +5678,14 @@ impl Bus {
     pub(crate) fn reset_arm_sysctl(&mut self) {
         for device in &mut self.arm_sysctl {
             device.reset();
+        }
+    }
+
+    pub(crate) fn reset_arm_smmus(&mut self, skip: &std::collections::HashSet<String>) {
+        for smmu in &mut self.arm_smmus {
+            if !skip.contains(&smmu.name) {
+                smmu.reset();
+            }
         }
     }
 
@@ -7043,6 +7091,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(smmu) = self.arm_smmus.iter().find(|smmu| smmu.name == bare) {
+            return (offset < crate::arm32::smmu::Smmu::SIZE).then(|| smmu.base + offset);
+        }
         if let Some(device) = self.external_mmu_devices.iter().find(|device| device.name == bare) {
             return (offset < crate::machine::external_mmu::Device::SIZE).then(|| device.base + offset);
         }
@@ -11306,7 +11357,7 @@ impl Bus {
     }
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
-        self.supports_arm32_device_snapshot()
+        self.arm_smmus.is_empty() && self.supports_arm32_device_snapshot()
             && self.arm_gic.as_ref().is_none_or(crate::arm_gic::Gic::supports_snapshot)
     }
 
@@ -12616,6 +12667,10 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if let Some(value) = self.arm_smmus.iter()
+            .find_map(|smmu| smmu.offset(address).and_then(|offset| smmu.read(offset, N))) {
+            return Ok(value as u32);
+        }
         if N == 4 && let Some((device, offset)) = self.external_mmu_devices.iter()
             .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
@@ -14166,6 +14221,12 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if let Some((smmu, offset)) = self.arm_smmus.iter_mut()
+            .find_map(|smmu| smmu.offset(address).map(|offset| (smmu, offset)))
+            && smmu.write(offset, width, value.into())
+        {
+            return Ok(());
+        }
         if width == 4 && let Some((device, offset)) = self.external_mmu_devices.iter()
             .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {

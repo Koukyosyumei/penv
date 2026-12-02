@@ -53,8 +53,20 @@ pub(super) fn construct(
     let mut tcm = Vec::new();
     let mut r5_tcm = Vec::new();
     let mut signals_connections = Vec::new();
+    let mut smmu_streams = Vec::new();
     for (hart, entry) in cpus.iter().enumerate() {
-        let cluster = cluster_path(entries, entry)?;
+        let cluster = if entry.model == "CPU.ARMv8R" && let Some(registrations) = entry.registration_list() {
+            let ["sysbus", stream] = registrations.as_slice() else {
+                return Err(entry.error("expected sysbus and an SMMU stream registration"));
+            };
+            let (smmu, stream) = stream.split_once(char::is_whitespace)
+                .ok_or_else(|| entry.error("SMMU registration requires a stream ID"))?;
+            let stream = number(stream.trim()).map_err(|error| entry.error(&error))?;
+            smmu_streams.push((hart, entry, smmu, stream));
+            None
+        } else {
+            cluster_path(entries, entry)?
+        };
         let (properties, init) = split_init(entry);
         if entry.model == "CPU.CortexM" {
             map_mixed_cortex_m(&mut machine, entries, entry, hart)?;
@@ -262,6 +274,15 @@ pub(super) fn construct(
             "Memory.MappedMemory" | "Memory.ArrayMemory" => {
                 map_memory(&mut machine, entry, entries, &mut tcm, &mut r5_tcm)?;
                 mapped = true;
+            }
+            "MemoryControllers.ARM_SMMUv3" => {
+                let fields = keys_in(entry, &entry.body, &["context"])?;
+                let context = fields.first().map(|&(_, cpu)| {
+                    cpus.iter().position(|candidate| candidate.name == cpu)
+                        .ok_or_else(|| entry.error("unknown SMMU context CPU"))
+                }).transpose()?;
+                machine.bus.map_arm_smmu(&entry.name, entry.address()?, context)
+                    .map_err(|error| entry.error(&error))?;
             }
             "UART.PL011" => {
                 let target = entry.body.iter().find_map(|(_, line)| {
@@ -812,6 +833,9 @@ pub(super) fn construct(
         return Err(format!(
             "ARM TCM {memory:?} has no corresponding CPU-scoped registration"
         ));
+    }
+    for (hart, entry, smmu, stream) in smmu_streams {
+        machine.bus.attach_arm_smmu_stream(hart, smmu, stream).map_err(|error| entry.error(&error))?;
     }
     if require_ram && !mapped {
         return Err("ARMv7 platform has no mapped RAM".into());

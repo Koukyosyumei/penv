@@ -2652,6 +2652,7 @@ impl Machine {
                 rom.reset();
             }
             self.bus.reset_arm_sysctl();
+            self.bus.reset_arm_smmus(skip);
             Ok(())
         })();
         self.monitor_reset_harts = initial;
