@@ -6250,6 +6250,14 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn attach_ehci_hub(&mut self, base: u32, port: u8, ports: u8) -> Result<(), String> {
+        let index = self.arm_ehci.iter().position(|controller| controller.base == base)
+            .ok_or("unknown EHCI controller")?;
+        self.arm_ehci[index].attach_hub(port, ports)?;
+        self.refresh_ehci_irq(index);
+        Ok(())
+    }
+
     fn refresh_ehci_irq(&mut self, index: usize) {
         let level = self.arm_ehci[index].irq();
         for route in 0..self.arm_ehci[index].routes.len() {

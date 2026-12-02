@@ -311,6 +311,9 @@ impl Bus {
             stm32_uarts: Vec::new(),
             arm_stm32_uart_routes: Vec::new(),
         };
+        for (restored, configured) in devices.arm_ehci.iter_mut().zip(&self.arm_ehci) {
+            restored.hubs.clone_from(&configured.hubs);
+        }
         if version >= 22 {
             devices.stm32_uarts = Vec::load_state(input)?;
             devices.arm_stm32_uart_routes = Vec::load_state(input)?;

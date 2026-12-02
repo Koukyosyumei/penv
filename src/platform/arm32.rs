@@ -765,8 +765,16 @@ pub(super) fn construct(
         let (parent, port) = usb_registration(entry)?;
         let props = super::keys(entry, &["nrPorts"])?;
         let ports = props.first().map(|&(_, value)| number(value)).transpose()?.unwrap_or(4);
-        machine.bus.attach_isp1761_hub(&parent, port, u8::try_from(ports).map_err(|_| entry.error("invalid USB hub ports"))?)?;
-        hubs.insert(entry.name.as_str(), parent);
+        let ports = u8::try_from(ports).map_err(|_| entry.error("invalid USB hub ports"))?;
+        if let Some(controller) = entries.iter().find(|controller| {
+            controller.name == parent && controller.model == "USBDeprecated.EHCIHostController"
+        }) {
+            let (base, _) = super::sysbus_range(controller, 0x1000)?;
+            machine.bus.attach_ehci_hub(base, port, ports).map_err(|error| entry.error(&error))?;
+        } else {
+            machine.bus.attach_isp1761_hub(&parent, port, ports).map_err(|error| entry.error(&error))?;
+            hubs.insert(entry.name.as_str(), parent);
+        }
     }
     for entry in entries.iter().filter(|entry| matches!(entry.model.as_str(), "USBDeprecated.USBMouse" | "USBDeprecated.USBKeyboard")) {
         super::keys(entry, &[])?;

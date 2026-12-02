@@ -3,6 +3,14 @@ const RECLAMATION: u32 = 1 << 13;
 const PERIODIC_RUNNING: u32 = 1 << 14;
 const ASYNC_RUNNING: u32 = 1 << 15;
 const ASYNC_ADVANCE: u32 = 1 << 5;
+const PORT_CHANGE: u32 = 1 << 2;
+const PORT_CONNECTED: u32 = 1;
+const PORT_CONNECT_CHANGE: u32 = 1 << 1;
+const PORT_ENABLED: u32 = 1 << 2;
+const PORT_ENABLE_CHANGE: u32 = 1 << 3;
+const PORT_RESET: u32 = 1 << 8;
+const PORT_POWER: u32 = 1 << 12;
+const PORT_HIGH_SPEED: u32 = 1 << 27;
 const STATUS_INTERRUPTS: u32 = 0x3f;
 
 pub(crate) struct Ehci {
@@ -20,6 +28,7 @@ pub(crate) struct Ehci {
     config: u32,
     mode: u32,
     ports: Vec<u32>,
+    pub(crate) hubs: std::collections::BTreeMap<usize, u8>,
 }
 
 impl Ehci {
@@ -56,6 +65,7 @@ impl Ehci {
             config: 0,
             mode: 0,
             ports: vec![0; ports],
+            hubs: Default::default(),
         };
         controller.reset();
         Ok(controller)
@@ -70,7 +80,21 @@ impl Ehci {
         self.async_list = 0;
         self.config = 0;
         self.mode = 0;
-        self.ports.fill(0x1000);
+        self.ports.fill(PORT_POWER);
+        for &index in self.hubs.keys() {
+            self.ports[index] |= PORT_CONNECTED | PORT_CONNECT_CHANGE;
+        }
+    }
+
+    pub(crate) fn attach_hub(&mut self, port: u8, downstream_ports: u8) -> Result<(), String> {
+        let index = usize::from(port.checked_sub(1).ok_or("EHCI port numbers start at 1")?);
+        if index >= self.ports.len() || downstream_ports == 0 || self.hubs.contains_key(&index) {
+            return Err("invalid or occupied EHCI hub port".into());
+        }
+        self.hubs.insert(index, downstream_ports);
+        self.ports[index] |= PORT_CONNECTED | PORT_CONNECT_CHANGE | PORT_ENABLED | PORT_ENABLE_CHANGE;
+        self.status |= PORT_CHANGE;
+        Ok(())
     }
 
     pub(crate) fn offset(&self, address: u32) -> Option<u32> {
@@ -105,7 +129,8 @@ impl Ehci {
             Some(0x18) => self.async_list,
             Some(0x40) => self.config,
             Some(register @ 0x44..) if ((register - 0x44) / 4) < self.ports.len() as u32 => {
-                self.ports[((register - 0x44) / 4) as usize]
+                let index = ((register - 0x44) / 4) as usize;
+                self.ports[index] | if self.hubs.contains_key(&index) { PORT_HIGH_SPEED } else { 0 }
             }
             _ => match offset {
                 0x124 => 0x10,
@@ -144,8 +169,14 @@ impl Ehci {
             Some(0x18) => self.async_list = value,
             Some(0x40) => self.config = value & 1,
             Some(register @ 0x44..) if ((register - 0x44) / 4) < self.ports.len() as u32 => {
-                let port = &mut self.ports[((register - 0x44) / 4) as usize];
+                let index = ((register - 0x44) / 4) as usize;
+                let port = &mut self.ports[index];
+                let reset_finished = *port & PORT_RESET != 0 && value & PORT_RESET == 0;
                 *port = *port & !(0x0070_11c0 | value & 0x2a) | value & 0x0070_11c0;
+                if reset_finished && self.hubs.contains_key(&index) {
+                    *port |= PORT_CONNECTED | PORT_ENABLED;
+                    *port &= !(PORT_CONNECT_CHANGE | PORT_ENABLE_CHANGE);
+                }
             }
             _ if offset == 0x1a8 => self.mode = value & 3,
             _ => {}
@@ -154,6 +185,7 @@ impl Ehci {
 }
 
 crate::snapshot::device_state!(Ehci {
+    @default(hubs)
     base, aperture, routes, capability_offset, capability_length, command, status, interrupt_mask,
     frame_index, periodic_list, async_list, config, mode, ports,
 });
