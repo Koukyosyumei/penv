@@ -3072,6 +3072,26 @@ mod tests {
     }
 
     #[test]
+    fn conditional_select_uses_apsr_and_preserves_flags() {
+        let mut bus = Bus::default();
+        let mut output = std::io::sink();
+        bus.map_ram(0, 0x100).unwrap();
+        bus.write(0x10, 2, 0xea52, &mut output).unwrap();
+        bus.write(0x12, 2, 0x9212, &mut output).unwrap(); // CINC r2, r2, EQ
+        let mut thumb = Thumb::default();
+        thumb.armv81m = true;
+        thumb.thumb2 = true;
+        for (flags, expected) in [(1 << 30, 8), (0, 7)] {
+            let mut registers = [0; 32];
+            registers[2] = 7;
+            let mut pc = 0x10;
+            thumb.set_apsr(flags);
+            thumb.step(&mut pc, &mut registers, &mut bus, &mut output).unwrap();
+            assert_eq!((pc, registers[2], thumb.apsr()), (0x14, expected, flags));
+        }
+    }
+
+    #[test]
     fn debug_step_wfi_respects_debug_mode() {
         for enabled in [false, true] {
             let mut bus = Bus::default();

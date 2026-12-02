@@ -270,7 +270,7 @@ enum BinaryOperation {
     PredicateSelect,
     ReverseWithinDoubleword,
     WidenMultiply { top: bool },
-    AddInteger,
+    AddInteger { subtract: bool },
     MultiplyInteger,
     ModifiedImmediate { value: u32, combine: bool, invert: bool },
     VariableShift { rounding: bool },
@@ -387,16 +387,27 @@ impl VectorArithmetic {
                 bits: 8 << size,
             });
         }
-        if size < 3 && instruction & 0xff81_1f51 == 0xef00_0840 {
-            return Some(Self {
-                operation: AddInteger,
-                destination: (low >> 13) as usize,
-                left: ((high >> 1) & 7) as usize,
-                right: ((low >> 1) & 7) as usize,
-                scalar: false,
-                unsigned: true,
-                bits: 8 << size,
-            });
+        if size < 3 {
+            let binary = match instruction & 0xef81_1f51 {
+                0xef00_0840 => Some((AddInteger { subtract: high & 0x1000 != 0 }, false)),
+                _ if !matches!(low & 15, 13 | 15) => match instruction & 0xff81_1f70 {
+                    0xee01_0f40 | 0xee01_1f40 => Some((AddInteger { subtract: low & 0x1000 != 0 }, true)),
+                    0xee01_1e60 => Some((MultiplyInteger, true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((operation, scalar)) = binary {
+                return Some(Self {
+                    operation,
+                    destination: (low >> 13) as usize,
+                    left: ((high >> 1) & 7) as usize,
+                    right: if scalar { (low & 15) as usize } else { ((low >> 1) & 7) as usize },
+                    scalar,
+                    unsigned: true,
+                    bits: 8 << size,
+                });
+            }
         }
         if high & 0x3f >= 8 && instruction & 0xefc0_1ff1 == 0xef80_0050 {
             let immediate = high & 0x3f;
@@ -1071,7 +1082,7 @@ impl Thumb {
                     saturated |= lane_active && clamped != value;
                     clamped
                 }
-                AddInteger => a + b,
+                AddInteger { subtract } => if subtract { a - b } else { a + b },
                 PredicateSelect => if self.vpr & (1 << (shift / 8)) != 0 { a } else { b },
                 ReverseWithinDoubleword => lane(left >> (shift ^ (64 - inst.bits))),
                 WidenMultiply { .. } => unreachable!(),
@@ -1659,6 +1670,20 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn predicated_byte_dot_product_accumulates_signed_lanes() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        cpu.vpr = 0x88_0007;
+        let mut registers = [0; 32];
+        registers[4] = 8;
+        cpu.write_vector(0, 0x05_04_03_fe, u16::MAX);
+        cpu.write_vector(3, 0x07_ff_02_06, u16::MAX);
+        let operation = VectorArithmetic::decode(0xeef0, 0x4f26).unwrap();
+        cpu.execute_vector_arithmetic(operation, &mut registers);
+        assert_eq!(registers[4], 0xffff_fffe);
+    }
 
     #[test]
     fn vector_modified_immediates_can_replace_set_and_clear_bits() {
