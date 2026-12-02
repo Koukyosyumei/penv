@@ -20,6 +20,7 @@ pub(crate) struct Sci {
     input: VecDeque<u8>,
     pending: u8,
     irq_delay: u32,
+    iic_end_irq: bool,
     ra6: Option<[u8; 0x20]>,
     iic: Option<Box<crate::renesas_ra_iic::Iic>>,
 }
@@ -36,6 +37,7 @@ impl Sci {
             input: VecDeque::new(),
             pending: 0,
             irq_delay: 0,
+            iic_end_irq: false,
             ra6: None,
             iic: None,
         }
@@ -74,6 +76,7 @@ impl Sci {
         self.input.clear();
         self.pending = 0;
         self.irq_delay = 0;
+        self.iic_end_irq = false;
         if let Some(iic) = self.iic() {
             iic.reset();
             iic.reset_sensors();
@@ -116,7 +119,7 @@ impl Sci {
         }
     }
 
-    pub(crate) fn tick(&mut self, mut pulse: impl FnMut(usize)) {
+    pub(crate) fn tick(&mut self, mut drive: impl FnMut(usize, bool)) {
         if self.irq_delay != 0 {
             self.irq_delay -= 1;
             if self.irq_delay == 0 {
@@ -124,14 +127,25 @@ impl Sci {
             }
         }
         if let Some(event) = self.iic().and_then(crate::renesas_ra_iic::Iic::take_sensor_irq) {
-            pulse(event);
+            drive(event, true);
+            drive(event, false);
+        }
+        let iic_end_irq = self.iic_mode() && self.ra6.as_ref().is_some_and(|registers| {
+            registers[2] & RA6_TRANSMIT_END_IRQ != 0 && registers[0xb] & 8 != 0
+        });
+        if self.iic_end_irq != iic_end_irq {
+            self.iic_end_irq = iic_end_irq;
+            if let Some(event) = self.routes[2] {
+                drive(event, iic_end_irq);
+            }
         }
         let pending = std::mem::take(&mut self.pending);
         for (index, route) in self.routes.iter().enumerate() {
             if pending & (1 << index) != 0
                 && let Some(event) = route
             {
-                pulse(*event);
+                drive(*event, true);
+                drive(*event, false);
             }
         }
     }
@@ -257,9 +271,6 @@ impl Sci {
                     if let Some(iic) = self.iic() {
                         iic.end_transfer();
                     }
-                    if control & RA6_TRANSMIT_END_IRQ != 0 {
-                        self.pending |= 4;
-                    }
                 }
             }
             0xc => {}
@@ -284,12 +295,12 @@ mod tests {
         sci.write(2, u32::from(RA6_TRANSMIT_IRQ | RA6_TRANSMIT_END_IRQ), clocks);
         sci.write(0xb, 0x51, clocks);
         assert_eq!(sci.read(0xb), 0x58);
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| events.push((event, level)));
         sci.write(3, 0x89, clocks);
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| events.push((event, level)));
         assert_eq!(sci.read(0xc), 0);
         assert_eq!(sci.read(0xb), 0x50);
-        assert_eq!(events, [12, 11]);
+        assert_eq!(events, [(12, true), (12, false), (11, true), (11, false)]);
         let bytes = std::array::from_fn::<_, 4, _>(|_| sci.read(5) as u8);
         assert_eq!(bytes, crate::stm32f1_i2c::Hs3001::default().measurement());
         sci.write(0xb, 0x54, clocks);
@@ -306,16 +317,16 @@ mod tests {
         assert_eq!(sci.write(0x1003, b'A'.into(), 2_000), None);
         sci.write(0x1002, u32::from(RA6_RECEIVE | RA6_RECEIVE_IRQ | RA6_TRANSMIT | RA6_TRANSMIT_IRQ | RA6_TRANSMIT_END_IRQ), 2_000);
         let mut events = Vec::new();
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert!(events.is_empty());
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12]);
         sci.queue_input([b'B'].into_iter());
         assert_eq!(sci.read(0x1004), 0xc4);
         assert_eq!(sci.read(0x1005), u32::from(b'B'));
         assert_eq!(sci.read(0x1004), 0x84);
         assert_eq!(sci.write(0x1003, b'C'.into(), 2_000), Some(b'C'));
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12, 10, 11, 12]);
     }
 
@@ -331,14 +342,14 @@ mod tests {
             2_000,
         );
         let mut events = Vec::new();
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert!(events.is_empty());
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12]);
         sci.queue_input([b'B'].into_iter());
         assert_eq!(sci.read(0), u32::from(b'B'));
         assert_eq!(sci.write(4, b'C'.into(), 2_000), Some(b'C'));
-        sci.tick(|event| events.push(event));
+        sci.tick(|event, level| { if level { events.push(event); } });
         assert_eq!(events, [11, 12, 10, 11, 12]);
     }
 }

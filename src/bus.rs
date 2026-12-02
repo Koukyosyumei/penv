@@ -8207,7 +8207,11 @@ impl Bus {
             }
         }
         for uart in &mut self.renesas_ra_sci {
-            uart.tick(&mut pulse);
+            uart.tick(|event, level| {
+                if let Some(icu) = &mut self.renesas_ra_icu {
+                    icu.set_event(event, level);
+                }
+            });
         }
         if let Some(icu) = &mut self.renesas_ra_icu {
             for device in &mut self.renesas_ra_iic {
