@@ -586,7 +586,7 @@ pub struct Bus {
     nrf_clock_remainder: u64,
     uart_tx: Option<u32>,
     potato_uart: Option<PotatoUart>,
-    trivial_uart: Option<(u32, String)>,
+    trivial_uart: Option<(Vec<u32>, String)>,
     uart_logs: Vec<(TesterPort, String, Vec<u8>)>,
     named_stm32_gpios: Vec<(String, u32)>,
     pub uart: Option<MuraxUart>,
@@ -3878,9 +3878,8 @@ impl Bus {
                 .uart_tx
                 .is_some_and(|address| (start..end).contains(&u64::from(address)))
             || self.potato_uart.as_ref().is_some_and(|uart| overlaps_range(start, end, uart.base, 0x100))
-            || self.trivial_uart.as_ref().is_some_and(|(base, _)| {
-                let base = u64::from(*base);
-                start < base + 4 && base < end
+            || self.trivial_uart.as_ref().is_some_and(|(bases, _)| {
+                bases.iter().any(|base| overlaps_range(start, end, *base, 4))
             })
             || self.uart.as_ref().is_some_and(|uart| {
                 let other = u64::from(uart.base);
@@ -4371,7 +4370,10 @@ impl Bus {
         if !self.uart_testers.is_empty() || !self.uart_logs.is_empty() {
             return Err("CPU-less snapshots require an unattached UART".into());
         }
-        self.trivial_uart.as_ref().map(|(base, name)| (*base, name.as_str()))
+        self.trivial_uart.as_ref().and_then(|(bases, name)| {
+            let [base] = bases.as_slice() else { return None; };
+            Some((*base, name.as_str()))
+        })
             .ok_or_else(|| "CPU-less snapshot requires a TrivialUart".into())
     }
 
@@ -4416,11 +4418,20 @@ impl Bus {
     }
 
     pub fn map_trivial_uart(&mut self, base: u32, name: &str) -> Result<(), String> {
-        let start = u64::from(base);
-        if self.trivial_uart.is_some() || base & 3 != 0 || self.overlaps(start, start + 4) {
-            return Err("invalid, duplicate, or overlapping TrivialUart".into());
+        self.map_trivial_uart_aliases(vec![base], name)
+    }
+
+    pub(crate) fn map_trivial_uart_aliases(&mut self, bases: Vec<u32>, name: &str) -> Result<(), String> {
+        if self.trivial_uart.is_some() || bases.is_empty() {
+            return Err("invalid or duplicate TrivialUart".into());
         }
-        self.trivial_uart = Some((base, name.to_owned()));
+        for (index, &base) in bases.iter().enumerate() {
+            self.check_peripheral_range(base, 4)?;
+            if bases[..index].contains(&base) {
+                return Err("duplicate TrivialUart address".into());
+            }
+        }
+        self.trivial_uart = Some((bases, name.to_owned()));
         Ok(())
     }
 
@@ -8934,7 +8945,7 @@ impl Bus {
     pub(crate) fn trivial_uart_register(&self, target: &str, offset: u32) -> Option<u32> {
         let target = target.strip_prefix("sysbus.").unwrap_or(target);
         self.trivial_uart.as_ref().filter(|(_, name)| name == target && offset == 0)
-            .map(|(base, _)| *base)
+            .map(|(bases, _)| bases[0])
     }
 
     fn is_trivial_uart(&self, target: &str) -> bool {
@@ -12474,7 +12485,7 @@ impl Bus {
         if let Some(result) = self.write_faulting_peripheral(address, width, value) {
             return result;
         }
-        if self.trivial_uart.as_ref().is_some_and(|(base, _)| *base == address)
+        if self.trivial_uart.as_ref().is_some_and(|(bases, _)| bases.contains(&address))
             && matches!(width, 1 | 2 | 4)
         {
             let byte = value as u8;

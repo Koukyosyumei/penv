@@ -1623,11 +1623,14 @@ fn load_platform(
                 "isCpuWaitSignalSet",
                 "nvic",
                 "enableTrustZone",
+                "cpuId",
                 "numberOfMPURegions",
             ],
         )? {
             match key {
                 "cpuType" => cpu_type = Some(value),
+                "cpuId" if number(value).ok() == Some(0) => {}
+                "cpuId" => return Err(entry.error("single Cortex-M CPU requires cpuId 0")),
                 "enableTrustZone" => {
                     trustzone = boolean_value(value).ok_or_else(|| entry.error("invalid enableTrustZone"))?;
                 }
@@ -1680,37 +1683,29 @@ fn load_platform(
                     .and_then(|fields| fields.trim().strip_prefix('{'))
                     .and_then(|fields| fields.strip_suffix('}'))
                     .ok_or_else(|| controller.error("expected a Non-secure NVIC registration"))?;
-                let mut fields = alias.split(';').map(str::trim);
-                let valid = fields.next().and_then(|f| f.strip_prefix("address:"))
-                    .and_then(|address| number(address.trim()).ok()) == Some(0xe002_e000)
-                    && fields.next().and_then(|f| f.strip_prefix("size:"))
-                        .and_then(|size| number(size.trim()).ok()) == Some(0x1000)
-                    && fields.next().and_then(|f| f.strip_prefix("region:"))
-                        .is_some_and(|region| region.trim() == r#""NonSecure""#)
-                    && fields.next().is_none();
-                if !valid {
+                let mut fields = object_fields(alias).map_err(|error| controller.error(error))?;
+                let mut expected = vec![
+                    ("address", "0xE002E000"), ("size", "0x1000"), ("region", r#""NonSecure""#),
+                ];
+                if fields.iter().any(|(key, _)| *key == "cpu") {
+                    expected.push(("cpu", entry.name.as_str()));
+                }
+                fields.sort_unstable_by_key(|(key, _)| *key);
+                expected.sort_unstable_by_key(|(key, _)| *key);
+                if fields.len() != expected.len() || !fields.iter().zip(expected).all(|(&(key, value), (expected_key, expected_value))| {
+                    key == expected_key && if matches!(key, "address" | "size") {
+                        number(value).ok() == number(expected_value).ok()
+                    } else {
+                        value == expected_value
+                    }
+                }) {
                     return Err(controller.error("invalid Non-secure NVIC alias"));
                 }
-                controller.registration_address(secure)?
+                cortex_m_nvic_address(controller, secure, &entry.name)?
             } else if let Some(registrations) = controller.registration_list()
                 && let [registration] = registrations.as_slice()
-                && let Some(fields) = registration.strip_prefix("sysbus new Bus.BusPointRegistration")
             {
-                let fields = fields.trim().strip_prefix('{').and_then(|fields| fields.strip_suffix('}'))
-                    .ok_or_else(|| controller.error("invalid CPU-scoped NVIC bus point"))?;
-                let mut address = None;
-                let mut cpu = None;
-                for (key, value) in object_fields(fields).map_err(|error| controller.error(error))? {
-                    match key {
-                        "address" if address.is_none() => address = Some(number(value).map_err(|error| controller.error(&error))?),
-                        "cpu" if cpu.is_none() => cpu = Some(value),
-                        _ => return Err(controller.error("invalid or duplicate NVIC bus point field")),
-                    }
-                }
-                if cpu != Some(entry.name.as_str()) {
-                    return Err(controller.error("NVIC bus point refers to the wrong CPU"));
-                }
-                address.ok_or_else(|| controller.error("missing NVIC bus point address"))?
+                cortex_m_nvic_address(controller, registration, &entry.name)?
             } else if controller.registration.is_some() {
                 controller.address()?
             } else {
@@ -1753,7 +1748,7 @@ fn load_platform(
         let mut uart_irq = None;
         if let Some(uart) = uart.filter(|uart| uart.model == "UART.TrivialUart") {
             keys(uart, &[])?;
-            machine.bus.map_trivial_uart(uart.address()?, &uart.name)
+            machine.bus.map_trivial_uart_aliases(uart.addresses()?, &uart.name)
                 .map_err(|error| uart.error(&error))?;
         } else if let Some(uart) = uart.filter(|uart| uart.model == "UART.NS16550") {
             let fields = keys(uart, &["wideRegisters"])?;
@@ -3637,6 +3632,27 @@ pub(crate) fn has_empty_time_provider(entry: &Entry) -> bool {
             name.trim() == "timeProvider" && value.trim() == "empty"
         })
     })
+}
+
+fn cortex_m_nvic_address(entry: &Entry, registration: &str, owner: &str) -> Result<u32, String> {
+    let Some(fields) = registration.strip_prefix("sysbus new Bus.BusPointRegistration") else {
+        return entry.registration_address(registration);
+    };
+    let fields = fields.trim().strip_prefix('{').and_then(|fields| fields.strip_suffix('}'))
+        .ok_or_else(|| entry.error("invalid CPU-scoped NVIC bus point"))?;
+    let mut address = None;
+    let mut cpu = None;
+    for (key, value) in object_fields(fields).map_err(|error| entry.error(error))? {
+        match key {
+            "address" if address.is_none() => address = Some(number(value).map_err(|error| entry.error(&error))?),
+            "cpu" if cpu.is_none() => cpu = Some(value),
+            _ => return Err(entry.error("invalid or duplicate NVIC bus point field")),
+        }
+    }
+    if cpu != Some(owner) {
+        return Err(entry.error("NVIC bus point refers to the wrong CPU"));
+    }
+    address.ok_or_else(|| entry.error("missing NVIC bus point address"))
 }
 
 fn memory_registrations(entry: &Entry, length: u32) -> Result<Vec<(u32, u32, u32)>, String> {
