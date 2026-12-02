@@ -17,6 +17,8 @@ pub struct Plic {
     sources: u32,
     priorities_enabled: bool,
     andes: bool,
+    opentitan: bool,
+    software: Vec<(u32, bool)>,
 }
 
 impl Plic {
@@ -27,6 +29,7 @@ impl Plic {
         self.level.fill(0);
         self.pending.fill(0);
         self.claimed_by.fill(None);
+        for (_, state) in &mut self.software { *state = false; }
         for context in &mut self.contexts {
             context.enabled.fill(0);
             context.threshold = 0;
@@ -53,6 +56,8 @@ impl Plic {
             sources,
             priorities_enabled: true,
             andes: false,
+            opentitan: false,
+            software: Vec::new(),
         }
     }
 
@@ -64,6 +69,13 @@ impl Plic {
     pub(crate) fn with_andes_range(mut self, size: u64) -> Self {
         self.size = size;
         self.andes = true;
+        self
+    }
+
+    pub(crate) fn with_opentitan(mut self, outputs: &[u32]) -> Self {
+        self.opentitan = true;
+        self.size = 0x800_0000;
+        self.software = outputs.iter().map(|&output| (output, false)).collect();
         self
     }
 
@@ -125,7 +137,8 @@ impl Plic {
     }
 
     pub fn irq_outputs(&self) -> u32 {
-        self.contexts.iter().fold(0, |outputs, context| {
+        let software = self.software.iter().filter(|(_, active)| *active).fold(0, |lines, (output, _)| lines | output);
+        self.contexts.iter().fold(software, |outputs, context| {
             if context.output != 0 && self.select(context, context.threshold) != 0 {
                 outputs | context.output
             } else {
@@ -142,8 +155,9 @@ impl Plic {
 
     fn enable_register(&self, offset: u32) -> Option<(usize, usize)> {
         let offset = offset.checked_sub(0x2000)?;
-        let context = (offset / 0x80) as usize;
-        let word = (offset % 0x80 / 4) as usize;
+        let stride = if self.opentitan { 0x100 } else { 0x80 };
+        let context = (offset / stride) as usize;
+        let word = (offset % stride / 4) as usize;
         (context < self.contexts.len() && word < self.pending.len()).then_some((context, word))
     }
 
@@ -151,6 +165,10 @@ impl Plic {
         let offset = address - self.base;
         if offset & 3 != 0 {
             return 0;
+        }
+        if self.opentitan
+            && let Some((_, state)) = offset.checked_sub(0x400_0000).and_then(|offset| self.software.get((offset / 4) as usize)) {
+            return u32::from(*state);
         }
         if let Some((index, word)) = self.enable_register(offset) {
             return self.contexts[index].enabled[word];
@@ -172,6 +190,7 @@ impl Plic {
         }
         match offset {
             offset if offset <= self.sources * 4 => self.priority[(offset / 4) as usize],
+            0x1000..=0x107c if self.opentitan => 0,
             0x1000..=0x107c => self
                 .pending
                 .get(((offset - 0x1000) / 4) as usize)
@@ -186,6 +205,11 @@ impl Plic {
     pub fn write(&mut self, address: u32, value: u32) {
         let offset = address - self.base;
         if offset & 3 != 0 {
+            return;
+        }
+        if self.opentitan
+            && let Some((_, state)) = offset.checked_sub(0x400_0000).and_then(|offset| self.software.get_mut((offset / 4) as usize)) {
+            *state = value & 1 != 0;
             return;
         }
         if let Some((index, word)) = self.enable_register(offset) {
@@ -208,7 +232,7 @@ impl Plic {
                 _ => {}
             }
         } else if self.priorities_enabled && offset != 0 && offset <= self.sources * 4 {
-            self.priority[(offset / 4) as usize] = value;
+            self.priority[(offset / 4) as usize] = if self.opentitan { value & 7 } else { value };
         }
     }
 }

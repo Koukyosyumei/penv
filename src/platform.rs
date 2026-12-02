@@ -1266,7 +1266,8 @@ fn load_platform(
                     return Err(entry.error("only one LiteX SoC controller is supported"));
                 }
             }
-            "IRQControllers.PlatformLevelInterruptController" | "IRQControllers.AndesNCEPLIC100" => plic.push(entry),
+            "IRQControllers.PlatformLevelInterruptController" | "IRQControllers.AndesNCEPLIC100"
+            | "IRQControllers.OpenTitan_PlatformLevelInterruptController" => plic.push(entry),
             "GPIOPort.STM32_GPIOPort" | "GPIOPort.STM32F1GPIOPort" => stm32_gpios.push(entry),
             "GPIOPort.STM32F1AFIO" => {
                 if stm32f1_afio.replace(entry).is_some() {
@@ -3390,11 +3391,19 @@ fn load_platform(
     let mut plic_config = None;
     for entry in plic {
         let andes = entry.model == "IRQControllers.AndesNCEPLIC100";
-        let mut outputs = vec![0; if andes { 32 } else { 2 }];
+        let opentitan = entry.model == "IRQControllers.OpenTitan_PlatformLevelInterruptController";
+        let mut outputs = vec![0; if andes || opentitan { 32 } else { 2 }];
+        let mut alert = None;
         let mut sources = None;
         let mut contexts = None;
         let mut priorities = None;
         for (_, line) in &entry.body {
+            if opentitan && let Some(target) = line.strip_prefix("FatalAlert -> ") {
+                if alert.replace(opentitan_alert_route(entry, target)?).is_some() {
+                    return Err(entry.error("duplicate OpenTitan PLIC alert"));
+                }
+                continue;
+            }
             if let Some((context, target)) = line.split_once("->") {
                 let (name, lines) = target
                     .split_once('@')
@@ -3407,7 +3416,7 @@ fn load_platform(
                 }
                 for (context, line) in contexts.into_iter().zip(lines) {
                     let context = usize::from(context);
-                    if !(matches!(line, 9 | 11) || andes && line == 3)
+                    if !(matches!(line, 9 | 11) || (andes || opentitan) && line == 3)
                         || outputs[context] != 0
                         || outputs.contains(&(1 << line))
                     {
@@ -3437,20 +3446,25 @@ fn load_platform(
                 return Err(entry.error("unsupported PLIC wiring"));
             }
         }
+        let max_contexts = if opentitan { outputs.len() / 2 } else { outputs.len() };
         let count = contexts
-            .filter(|count| (1..=outputs.len() as u32).contains(count))
+            .filter(|count| (1..=max_contexts as u32).contains(count))
             .ok_or_else(|| entry.error("invalid PLIC context count"))?
             as usize;
+        let output_count = if opentitan { count * 2 } else { count };
         if outputs[..count].iter().all(|&line| line == 0)
-            || outputs[count..].iter().any(|&line| line != 0)
-            || !matches!(cpu.model.as_str(), "CPU.RiscV32" | "CPU.VexRiscv")
+            || outputs[output_count..].iter().any(|&line| line != 0)
+            || !(matches!(cpu.model.as_str(), "CPU.RiscV32" | "CPU.VexRiscv")
+                || opentitan && cpu.model == "CPU.IbexRiscV32")
         {
             return Err(
                 entry.error("expected PLIC context outputs wired to standard RISC-V IRQs")
             );
         }
         let sources = sources.ok_or_else(|| entry.error("missing PLIC numberOfSources"))?;
-        if andes {
+        if opentitan {
+            machine.bus.map_opentitan_plic(&entry.name, entry.address()?, sources, &outputs[..count], &outputs[count..output_count])
+        } else if andes {
             let (base, size) = sysbus_range(entry, crate::plic::Plic::SIZE as u32)?;
             machine.bus.map_andes_plic(&entry.name, base, size, sources, &outputs[..count], priorities.unwrap_or(true))
         } else {

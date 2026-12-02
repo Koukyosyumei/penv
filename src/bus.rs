@@ -6478,6 +6478,13 @@ impl Bus {
             .with_priorities(priorities).with_andes_range(u64::from(size)))
     }
 
+    pub(crate) fn map_opentitan_plic(&mut self, name: &str, base: u32, sources: u32, outputs: &[u32], software: &[u32]) -> Result<(), String> {
+        if !(1..=254).contains(&sources) || outputs.len() > 16 {
+            return Err("invalid OpenTitan PLIC source or context count".into());
+        }
+        self.register_plic(name, Plic::new(base, sources, outputs).with_opentitan(software))
+    }
+
     fn register_plic(&mut self, name: &str, plic: Plic) -> Result<(), String> {
         let base = plic.base;
         let start = u64::from(base);
