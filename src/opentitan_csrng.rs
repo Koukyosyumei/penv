@@ -131,14 +131,14 @@ impl Csrng {
         }
     }
 
-    pub fn write(&mut self, offset: u32, value: u32) {
+    pub fn write(&mut self, offset: u32, value: u32, entropy: impl FnOnce() -> Option<[u8; 48]>) {
         match offset {
             0 => self.pending &= !value,
             4 => self.enabled = value & 15,
             8 => self.pending |= value & 15,
             0x10 => self.write_enable &= value & 1 != 0,
             0x14 if self.write_enable => self.control = value & 0xff,
-            0x18 if self.control & 15 != 9 => self.write_command(value),
+            0x18 if self.control & 15 != 9 => self.write_command(value, entropy),
             0x28 => {
                 self.selection = value & 15;
                 self.state.clear();
@@ -162,11 +162,11 @@ impl Csrng {
         }
     }
 
-    fn write_command(&mut self, value: u32) {
+    fn write_command(&mut self, value: u32, entropy: impl FnOnce() -> Option<[u8; 48]>) {
         if let Some((header, mut words)) = self.command.take() {
             words.push(value);
             if words.len() == ((header >> 4) & 15) as usize {
-                self.execute(header, &words);
+                self.execute(header, &words, entropy);
             } else {
                 self.command = Some((header, words));
             }
@@ -180,7 +180,7 @@ impl Csrng {
         } else if length != 0 && matches!(operation, 1 | 2 | 4) {
             self.command = Some((value, Vec::with_capacity(length)));
         } else {
-            self.execute(value, &[]);
+            self.execute(value, &[], entropy);
         }
     }
 
@@ -190,17 +190,23 @@ impl Csrng {
         self.pending |= 8;
     }
 
-    fn execute(&mut self, header: u32, words: &[u32]) {
+    fn execute(&mut self, header: u32, words: &[u32], entropy: impl FnOnce() -> Option<[u8; 48]>) {
         let operation = header & 15;
         let needs_entropy = matches!(operation, 1 | 2) && header & 0x100 == 0;
-        if needs_entropy {
+        let mut seed = if needs_entropy {
             self.pending |= 2;
-            self.fail();
-            return;
-        }
-        let mut seed = [0; 48];
+            let Some(seed) = entropy() else {
+                self.fail();
+                return;
+            };
+            seed
+        } else {
+            [0; 48]
+        };
         for (chunk, word) in seed.rchunks_exact_mut(4).zip(words) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+            for (byte, extra) in chunk.iter_mut().zip(word.to_be_bytes()) {
+                *byte ^= extra;
+            }
         }
         self.failed = false;
         match operation {
@@ -209,7 +215,7 @@ impl Csrng {
                 drbg.update(seed);
                 drbg.reseeds = 1;
                 self.drbg = Some(drbg);
-                self.fips = false;
+                self.fips = needs_entropy;
             }
             2..=4 => {
                 let Some(drbg) = &mut self.drbg else {
@@ -223,7 +229,7 @@ impl Csrng {
                     drbg.update(seed);
                     if operation == 2 {
                         drbg.reseeds = 1;
-                        self.fips = false;
+                        self.fips = needs_entropy;
                     }
                 }
             }

@@ -958,6 +958,20 @@ fn load_platform(
                 }
                 machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
             }
+            "Miscellaneous.OpenTitan_EntropySource" => {
+                let mut device = crate::opentitan_entropy::Source::new(entry.name.clone(), entry.address()?);
+                let signals = ["EsEntropyValidIRQ", "EsHealthTestFailedIRQ", "EsObserveFifoReadyIRQ",
+                    "EsFatalErrIRQ", "RecoverableAlert", "FatalAlert"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected entropy source output route"))?;
+                    let index = signals.iter().position(|name| *name == signal.trim())
+                        .ok_or_else(|| entry.error("unknown entropy source output"))?;
+                    if device.routes[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate entropy source output route"));
+                    }
+                }
+                machine.bus.map_opentitan_entropy(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_CSRNG" => {
                 let mut entropy_source = None;
                 let mut interrupts = [const { None }; 4];
