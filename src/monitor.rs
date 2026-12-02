@@ -1283,7 +1283,8 @@ enum Action {
     ToggleButton(String),
     UnregisterGpio(String),
     NvicGpio(String, u32, bool),
-    VeerMaxPriorityIrq(String),
+    VeerPicSignal(String, bool, bool),
+    RemoveAllCpuHooks(String),
     NvicPending(String, u32),
     NvicClocked(String, bool),
     Frequency(String, u32),
@@ -3200,12 +3201,19 @@ fn run_commands<'a>(
                 .set_miv_button(name, crate::litex_panel::ButtonAction::Toggle)
                 .or_else(|_| machine.bus.set_litex_button(name, crate::litex_panel::ButtonAction::Toggle))
                 .map(|()| None),
-            Action::VeerMaxPriorityIrq(target) => {
+            Action::VeerPicSignal(target, max_priority, is_set) => {
                 let target = target.trim_start_matches("sysbus.");
                 let pic = machine.bus.veer_pics.iter().find(|pic| pic.name == target).ok_or("unknown VeeR PIC")?;
-                writeln!(output.reply(), "{}", if pic.max_priority_interrupt() { "True" } else { "False" })
-                    .map(|()| None).map_err(|error| error.to_string())
+                let active = if *max_priority { pic.max_priority_interrupt() } else { pic.interrupt() };
+                let value = match (*is_set, active) {
+                    (true, true) => "True",
+                    (true, false) => "False",
+                    (false, true) => "GPIO: set",
+                    (false, false) => "GPIO: unset",
+                };
+                writeln!(output.reply(), "{value}").map(|()| None).map_err(|error| error.to_string())
             }
+            Action::RemoveAllCpuHooks(target) => machine.remove_all_monitor_hooks(target).map(|()| None),
             Action::NvicGpio(target, line, high) => {
                 let name = target.trim_start_matches("sysbus.");
                 if let Some(result) = machine.bus.drive_veer_pic(name, *line, *high) {
@@ -8286,7 +8294,10 @@ fn execute(
                 resolve(target)?.into(), crate::parse_address(resolve(sample)?)?, crate::parse_address(resolve(channel)?)?, repeat,
             ))
         }
-        [target, "MaxPriorityIRQ", "IsSet"] => Some(Action::VeerMaxPriorityIrq(resolve(target)?.into())),
+        [target, signal @ ("IRQ" | "MaxPriorityIRQ")] =>
+            Some(Action::VeerPicSignal(resolve(target)?.into(), *signal == "MaxPriorityIRQ", false)),
+        [target, "MaxPriorityIRQ", "IsSet"] => Some(Action::VeerPicSignal(resolve(target)?.into(), true, true)),
+        [target, "RemoveAllHooks"] => Some(Action::RemoveAllCpuHooks(resolve(target)?.into())),
         [target, "IRQ", "IsSet"] => Some(Action::WatchdogIrq(resolve(target)?.into())),
         ["emulation", "SynchroniseQuantum"] => Some(Action::SynchroniseQuantum),
         [target, operation @ ("Pause" | "Resume" | "IsPaused")] => {
@@ -8506,7 +8517,7 @@ fn execute(
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                        | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                        | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)

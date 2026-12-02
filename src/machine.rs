@@ -864,6 +864,14 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn remove_all_monitor_hooks(&mut self, cpu: &str) -> Result<(), String> {
+        let hart = self.named_hart(cpu)?;
+        let index = hart.slot;
+        hart.monitor_hooks.clear();
+        self.python_hooks.retain(|(hart, _, _)| *hart != index);
+        Ok(())
+    }
+
     pub(crate) fn remove_monitor_hooks(&mut self, cpu: &str, pc: u64) -> Result<(), String> {
         let index = std::iter::once(&self.primary).chain(&self.secondary)
             .position(|hart| hart.name.as_deref() == Some(cpu))
