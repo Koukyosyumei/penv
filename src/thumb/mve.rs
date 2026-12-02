@@ -232,6 +232,8 @@ enum BinaryOperation {
     ReverseWithinDoubleword,
     WidenMultiply { top: bool },
     AddInteger,
+    ShiftRight { amount: u32 },
+    IntegerToFloat,
     ComplexMultiplyFloat { rotation: u32, accumulate: bool },
     ComplexAddFloat { rotate_270: bool },
     FloatSign { negate: bool },
@@ -316,6 +318,30 @@ impl VectorArithmetic {
                 scalar: false,
                 unsigned: true,
                 bits: 8 << size,
+            });
+        }
+        if high & 0x3f >= 8 && instruction & 0xefc0_1ff1 == 0xef80_0050 {
+            let immediate = high & 0x3f;
+            let bits = 1 << immediate.ilog2();
+            return Some(Self {
+                operation: ShiftRight { amount: 2 * bits - immediate },
+                destination: (low >> 13) as usize,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
+                bits,
+            });
+        }
+        if instruction & 0xffff_1e71 == 0xffbb_0640 {
+            return Some(Self {
+                operation: if low & 0x100 == 0 { IntegerToFloat } else { FloatToInteger { mode: 3 } },
+                destination: (low >> 13) as usize,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: low & 0x80 != 0,
+                bits: 32,
             });
         }
         let reverse_size = (high >> 2) & 3;
@@ -727,6 +753,22 @@ impl Thumb {
                 right >> shift
             });
             let value = match inst.operation {
+                ShiftRight { amount } => a >> amount,
+                IntegerToFloat => {
+                    let exact = a as f64;
+                    let nearest = a as f32;
+                    let value = match (self.fpscr >> 22) & 3 {
+                        1 if f64::from(nearest) < exact => nearest.next_up(),
+                        2 if f64::from(nearest) > exact => nearest.next_down(),
+                        3 if a < 0 && f64::from(nearest) < exact => nearest.next_up(),
+                        3 if a > 0 && f64::from(nearest) > exact => nearest.next_down(),
+                        _ => nearest,
+                    };
+                    if lane_active && f64::from(value) != exact {
+                        self.fpscr |= 1 << 4;
+                    }
+                    i64::from(value.to_bits())
+                }
                 AddInteger => a + b,
                 PredicateSelect => if self.vpr & (1 << (shift / 8)) != 0 { a } else { b },
                 ReverseWithinDoubleword => lane(left >> (shift ^ (64 - inst.bits))),
@@ -1315,6 +1357,22 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn vector_shift_and_conversion_apply_signedness_and_rounding() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = (4 << 16) | (1 << 22);
+        let mut registers = [0; 32];
+        cpu.write_vector(1, u128::from((-4i32) as u32), u16::MAX);
+        let shift = VectorArithmetic::decode(0xefbf, 0x0052).unwrap();
+        cpu.execute_vector_arithmetic(shift, &mut registers);
+        assert_eq!(cpu.vector(0) as u32, (-2i32) as u32);
+        cpu.write_vector(1, 16_777_217, u16::MAX);
+        let convert = VectorArithmetic::decode(0xffbb, 0x0642).unwrap();
+        cpu.execute_vector_arithmetic(convert, &mut registers);
+        assert_eq!(f32::from_bits(cpu.vector(0) as u32), 16_777_218.0);
+        assert_ne!(cpu.fpscr & (1 << 4), 0);
+    }
 
     #[test]
     fn vector_select_reverse_and_widen_preserve_lane_order() {
