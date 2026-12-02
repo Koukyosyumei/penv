@@ -274,8 +274,11 @@ enum BinaryOperation {
     ReverseWithinDoubleword,
     WidenMultiply { top: bool },
     AddInteger,
+    MultiplyInteger,
+    VariableShift { rounding: bool },
+    SaturatingDoubleMultiplyHigh { rounding: bool },
     ReduceInteger { accumulator: usize, minimum: bool },
-    LongMultiplyAccumulate { low: usize, high: usize, accumulate: bool, exchange: bool },
+    LongMultiplyAccumulate { low: usize, high: usize, accumulate: bool, exchange: bool, rounded_high: bool },
     ReduceFloat { accumulator: usize, minimum: bool, absolute: bool },
     ShiftRight { amount: u32 },
     IntegerToFloat,
@@ -419,7 +422,8 @@ impl VectorArithmetic {
             });
         }
         let acc_high = ((high >> 4) & 7) * 2 + 1;
-        if acc_high < 13 && instruction & 0xef80_0fd1 == 0xee80_0e00
+        let rounded_high = instruction & 0xef81_0fd1 == 0xee80_0f00;
+        if acc_high < 13 && (rounded_high || instruction & 0xef80_0fd1 == 0xee80_0e00)
             && (high & 0x1000 == 0 || low & 0x1000 == 0)
         {
             return Some(Self {
@@ -428,14 +432,53 @@ impl VectorArithmetic {
                     high: acc_high as usize,
                     accumulate: low & 0x20 != 0,
                     exchange: low & 0x1000 != 0,
+                    rounded_high,
                 },
                 destination: 0,
                 left: ((high >> 1) & 7) as usize,
                 right: ((low >> 1) & 7) as usize,
                 scalar: false,
                 unsigned: high & 0x1000 != 0,
-                bits: if high & 1 == 0 { 16 } else { 32 },
+                bits: if rounded_high || high & 1 != 0 { 32 } else { 16 },
             });
+        }
+        if size < 3 {
+            let operation = match instruction & 0xef81_1f51 {
+                0xef00_0440 => Some(VariableShift { rounding: false }),
+                0xef00_0540 => Some(VariableShift { rounding: true }),
+                0xef00_0950 if high & 0x1000 == 0 => Some(MultiplyInteger),
+                0xef00_0b40 => Some(SaturatingDoubleMultiplyHigh { rounding: high & 0x1000 != 0 }),
+                _ => None,
+            };
+            if let Some(operation) = operation {
+                let first = ((high >> 1) & 7) as usize;
+                let second = ((low >> 1) & 7) as usize;
+                let (left, right) = if matches!(operation, VariableShift { .. }) {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                return Some(Self {
+                    operation,
+                    destination: (low >> 13) as usize,
+                    left,
+                    right,
+                    scalar: false,
+                    unsigned: matches!(operation, VariableShift { .. }) && high & 0x1000 != 0,
+                    bits: 8 << size,
+                });
+            }
+            if instruction & 0xef81_1ff0 == 0xee01_0e60 && !matches!(low & 15, 13 | 15) {
+                return Some(Self {
+                    operation: SaturatingDoubleMultiplyHigh { rounding: high & 0x1000 != 0 },
+                    destination: (low >> 13) as usize,
+                    left: ((high >> 1) & 7) as usize,
+                    right: (low & 15) as usize,
+                    scalar: true,
+                    unsigned: false,
+                    bits: 8 << size,
+                });
+            }
         }
         let reverse_size = (high >> 2) & 3;
         if reverse_size < 3 && instruction & 0xfff3_1ff1 == 0xffb0_0040 {
@@ -752,7 +795,7 @@ impl Thumb {
             self.fp_active = true;
             return;
         }
-        if let LongMultiplyAccumulate { low, high, accumulate, exchange } = inst.operation {
+        if let LongMultiplyAccumulate { low, high, accumulate, exchange, rounded_high } = inst.operation {
             let mut result = if accumulate {
                 u64::from(registers[low]) | u64::from(registers[high]) << 32
             } else { 0 };
@@ -760,7 +803,8 @@ impl Thumb {
                 if predicate & (1 << (shift / 8)) != 0 {
                     let left_shift = if exchange { shift ^ inst.bits } else { shift };
                     let product = i128::from(lane(left >> left_shift)) * i128::from(lane(right >> shift));
-                    result = result.wrapping_add(product as u64);
+                    let value = if rounded_high { (product + 128) >> 8 } else { product };
+                    result = result.wrapping_add(value as u64);
                 }
             }
             registers[low] = result as u32;
@@ -914,6 +958,30 @@ impl Thumb {
                         self.fpscr |= 1 << 4;
                     }
                     i64::from(value.to_bits())
+                }
+                MultiplyInteger => a.wrapping_mul(b),
+                VariableShift { rounding } => {
+                    let amount = b as i8;
+                    if amount >= 0 {
+                        if amount as u32 >= inst.bits { 0 } else { a << amount }
+                    } else {
+                        let distance = u32::from(amount.unsigned_abs());
+                        if rounding && distance <= inst.bits {
+                            ((i128::from(a) + (1i128 << (distance - 1))) >> distance) as i64
+                        } else if rounding {
+                            0
+                        } else {
+                            a >> distance.min(63)
+                        }
+                    }
+                }
+                SaturatingDoubleMultiplyHigh { rounding } => {
+                    let product = i128::from(a) * i128::from(b) * 2;
+                    let bias = if rounding { 1i128 << (inst.bits - 1) } else { 0 };
+                    let value = ((product + bias) >> inst.bits) as i64;
+                    let clamped = value.clamp(minimum, maximum);
+                    saturated |= lane_active && clamped != value;
+                    clamped
                 }
                 AddInteger => a + b,
                 PredicateSelect => if self.vpr & (1 << (shift / 8)) != 0 { a } else { b },
@@ -1503,6 +1571,32 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn vector_address_writeback_and_byte_loads_use_their_encoded_width() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        let mut bus = Bus::default();
+        bus.map_ram(0x1000, 0x100).unwrap();
+        let mut registers = [0; 32];
+        registers[1] = 0x1000;
+        let bytes = std::array::from_fn::<_, 16, _>(|index| index as u8);
+        bus.memory(0x1000, 16).unwrap().copy_from_slice(&bytes);
+        let mut output = std::io::sink();
+        let mut transfer = |cpu: &mut Thumb, high, low| {
+            cpu.execute_vector_transfer(
+                VectorTransfer::decode(high, low).unwrap(), high, low,
+                &mut registers, &mut bus, &mut output,
+            ).unwrap();
+        };
+        transfer(&mut cpu, 0xed91, 0x9e00);
+        assert_eq!(cpu.vector(4), u128::from_le_bytes(bytes));
+        cpu.write_vector(2, 0x100c_00001008_00001004_00001000, u16::MAX);
+        transfer(&mut cpu, 0xfdb4, 0x7e00);
+        assert_eq!(cpu.vector(3), u128::from_le_bytes(bytes));
+        transfer(&mut cpu, 0xfdb4, 0x7e01);
+        assert_eq!(cpu.vector(2), 0x1010_0000100c_00001008_00001004);
+    }
 
     #[test]
     fn predicated_vector_store_leaves_inactive_words_unchanged() {
