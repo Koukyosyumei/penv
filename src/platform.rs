@@ -1557,6 +1557,37 @@ fn load_platform(
                 }
             }
             "UART.STM32F7_USART" | "UART.STM32_UART" => stm32_uarts.push(entry),
+            "UART.CMSDK_APB_UART" => {
+                let mut routes = [None; 2];
+                let mut properties = Vec::new();
+                for item in &entry.body {
+                    if let Some((signal, destination)) = item.1.split_once("->") {
+                        let index = match signal.trim() {
+                            "TxInterrupt" => 0,
+                            "RxInterrupt" => 1,
+                            _ => return Err(entry.error("unknown CMSDK UART signal")),
+                        };
+                        let (target, input) = destination.trim().split_once('@')
+                            .ok_or_else(|| entry.error("expected CMSDK UART interrupt destination"))?;
+                        if !entries.iter().any(|device| device.name == target.trim() && device.model == "IRQControllers.NVIC") {
+                            return Err(entry.error("CMSDK UART route requires an NVIC"));
+                        }
+                        let line = irq_index(input, 256).map_err(|error| entry.error(&error))?;
+                        if routes[index].replace(line).is_some() {
+                            return Err(entry.error("duplicate CMSDK UART interrupt route"));
+                        }
+                    } else {
+                        properties.push(item.clone());
+                    }
+                }
+                if let [(_, frequency)] = keys_in(entry, &properties, &["frequency"])?.as_slice()
+                    && number(frequency).map_err(|error| entry.error(&error))? == 0
+                {
+                    return Err(entry.error("CMSDK UART clock frequency must be positive"));
+                }
+                machine.bus.map_cmsdk_uart(crate::cmsdk_uart::Uart::new(entry.name.clone(), entry.address()?, routes))
+                    .map_err(|error| entry.error(&error))?;
+            }
             "UART.PL011" => {
                 let controller = entries.iter().find(|entry| entry.model == "IRQControllers.NVIC");
                 map_pl011(entry, controller, &mut machine.bus)?;

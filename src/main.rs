@@ -147,6 +147,7 @@ mod plic;
 mod veer_pic;
 mod veer_timer;
 mod pl011;
+mod cmsdk_uart;
 mod pmp;
 mod pydev;
 mod renesas_ra_agt;

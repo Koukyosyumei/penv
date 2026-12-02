@@ -352,6 +352,7 @@ enum TesterPort {
     Cadence(usize),
     OpenTitan(usize),
     RenesasSci(usize),
+    Cmsdk(usize),
     Samd5(usize),
     NxpFlexcomm(usize),
     RzgScifa(usize),
@@ -887,6 +888,7 @@ pub struct Bus {
     renesas_ra_iic: Vec<crate::renesas_ra_iic::Iic>,
     renesas_sci_input: usize,
     samd5_uarts: Vec<crate::samd5_uart::Uart>,
+    cmsdk_uarts: Vec<crate::cmsdk_uart::Uart>,
     samd5_uart_input: usize,
     renesas_gpio: Vec<crate::renesas_ra_gpio::Port>,
     renesas_gpio_protection: Vec<crate::renesas_ra_gpio::Protection>,
@@ -1662,6 +1664,7 @@ impl Bus {
             .chain(self.virtual_consoles.iter().map(|console| console.name.as_str()))
             .chain(self.renesas_ra_sci.iter().map(|uart| uart.name.as_str()))
             .chain(self.samd5_uarts.iter().map(|uart| uart.name.as_str()))
+            .chain(self.cmsdk_uarts.iter().map(|uart| uart.name.as_str()))
             .chain(self.renesas_ra_icu.iter().map(|icu| icu.name.as_str()))
     }
 
@@ -2457,6 +2460,9 @@ impl Bus {
         for iic in &mut self.renesas_ra_iic {
             iic.reset();
             iic.reset_sensors();
+        }
+        for uart in &mut self.cmsdk_uarts {
+            uart.reset();
         }
         for uart in &mut self.samd5_uarts {
             uart.reset();
@@ -3448,7 +3454,7 @@ impl Bus {
             || !self.gpio_pwm_leds.is_empty()
             || !self.stm32_regular_adcs.is_empty()
             || self.stm32_adc.is_some() || self.stm32_dma.iter().any(Stm32Dma::has_enabled_channels)
-            || !self.renesas_ra_sci.is_empty() || !self.renesas_ra_iic.is_empty() || !self.samd5_uarts.is_empty()
+            || !self.renesas_ra_sci.is_empty() || !self.renesas_ra_iic.is_empty() || !self.samd5_uarts.is_empty() || !self.cmsdk_uarts.is_empty()
             || self.renesas_ra_agt.iter().any(crate::renesas_ra_agt::Agt::running)
             || self.renesas_ra_gpt.iter().any(crate::renesas_ra_gpt::Gpt::running)
             || self.renesas_ra_icu.as_ref().is_some_and(crate::renesas_ra_icu::Icu::has_pending)
@@ -4546,6 +4552,9 @@ impl Bus {
             })
             || self.renesas_ra_iic.iter().any(|device| {
                 overlaps_range(start, end, device.base, crate::renesas_ra_iic::Iic::SIZE)
+            })
+            || self.cmsdk_uarts.iter().any(|uart| {
+                overlaps_range(start, end, uart.base, crate::cmsdk_uart::Uart::SIZE)
             })
             || self.samd5_uarts.iter().any(|uart| {
                 overlaps_range(start, end, uart.base, crate::samd5_uart::Uart::SIZE)
@@ -8089,6 +8098,12 @@ impl Bus {
             .ok_or("unknown Renesas I²C controller")?.attach_zmod4xxx(address, name, model, irq)
     }
 
+    pub(crate) fn map_cmsdk_uart(&mut self, uart: crate::cmsdk_uart::Uart) -> Result<(), String> {
+        self.check_peripheral_range(uart.base, crate::cmsdk_uart::Uart::SIZE)?;
+        self.cmsdk_uarts.push(uart);
+        Ok(())
+    }
+
     pub(crate) fn map_samd5_uart(&mut self, uart: crate::samd5_uart::Uart) -> Result<(), String> {
         self.check_peripheral_range(uart.base, crate::samd5_uart::Uart::SIZE)?;
         self.samd5_uarts.push(uart);
@@ -8249,6 +8264,13 @@ impl Bus {
         }
         self.fire_renesas_agt_hooks(&agt_events);
         if let Some(nvic) = self.nvic.as_mut() {
+            for uart in &self.cmsdk_uarts {
+                for (index, line) in uart.routes.into_iter().enumerate() {
+                    if let Some(line) = line {
+                        nvic.set_line(line, uart.interrupts() & (1 << index) != 0, active);
+                    }
+                }
+            }
             for uart in &self.samd5_uarts {
                 if let Some(line) = uart.irq {
                     nvic.set_line(line, uart.interrupt(), active);
@@ -10196,6 +10218,10 @@ impl Bus {
             self.samd5_uarts[index].queue_input(bytes);
             return Ok(());
         }
+        if let TesterPort::Cmsdk(index) = port {
+            self.cmsdk_uarts[index].queue(bytes);
+            return Ok(());
+        }
         if let TesterPort::RenesasSci(index) = port {
             self.renesas_ra_sci[index].queue_input(bytes);
             return Ok(());
@@ -10280,7 +10306,7 @@ impl Bus {
             || !self.cadence_uarts.is_empty()
             || !self.opentitan_uarts.is_empty()
             || !self.renesas_ra_sci.is_empty()
-            || !self.samd5_uarts.is_empty()
+            || !self.samd5_uarts.is_empty() || !self.cmsdk_uarts.is_empty()
             || self.ns16550.is_some()
             || self.litex_uart.is_some()
             || !self.stm32_uarts.is_empty()
@@ -10395,6 +10421,8 @@ impl Bus {
             Ok(TesterPort::NxpFlexcomm(index))
         } else if let Some(index) = self.samd5_uarts.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::Samd5(index))
+        } else if let Some(index) = self.cmsdk_uarts.iter().position(|uart| uart.name == name) {
+            Ok(TesterPort::Cmsdk(index))
         } else if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.name == name) {
             Ok(TesterPort::RenesasSci(index))
         } else if let Some(index) = self.opentitan_uarts.iter().position(|uart| uart.name == name) {
@@ -13529,6 +13557,11 @@ impl Bus {
         if N == 1 && let Some(protection) = self.renesas_gpio_protection.iter().find(|device| device.contains(address)) {
             return Ok(protection.read(address));
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some(device) = self.cmsdk_uarts.iter_mut().find(|uart| uart.contains(address))
+        {
+            return Ok(device.read(address));
+        }
         if N == 1 && let Some(uart) = self.samd5_uarts.iter_mut().find(|uart| uart.contains(address)) {
             return Ok(u32::from(uart.read(address)));
         }
@@ -15386,6 +15419,16 @@ impl Bus {
         }
         if width == 1 && let Some(protection) = self.renesas_gpio_protection.iter_mut().find(|device| device.contains(address)) {
             protection.write(address, value);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, device)) = self.cmsdk_uarts.iter_mut().enumerate().find(|(_, uart)| uart.contains(address))
+        {
+            if let Some(byte) = device.write(address, value) {
+                uart.write_all(&[byte]).map_err(BusError::Output)?;
+                let console = self.monitor_log_enabled(1);
+                self.observe_uart_output(TesterPort::Cmsdk(index), &[byte], console);
+            }
             return Ok(());
         }
         if width == 1 && let Some((index, device)) = self.samd5_uarts.iter_mut().enumerate()
