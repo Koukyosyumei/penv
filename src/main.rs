@@ -21,6 +21,7 @@ pub mod register_enum;
 pub mod register_fields;
 pub mod svd;
 pub mod opentitan_aes;
+pub mod opentitan_alert;
 pub mod opentitan_aon_timer;
 pub mod opentitan_csrng;
 pub mod opentitan_edn;

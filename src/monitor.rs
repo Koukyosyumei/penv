@@ -2503,7 +2503,8 @@ fn run_commands<'a>(
                 }
             }
             Action::ClicGpio(name, id, asserted) => {
-                if let Some(result) = machine.bus.drive_opentitan_gpio(name, *id, *asserted)
+                if let Some(result) = machine.bus.drive_opentitan_alert(name, *id, *asserted)
+                    .or_else(|| machine.bus.drive_opentitan_gpio(name, *id, *asserted))
                     .or_else(|| machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted))
                     .or_else(|| machine.bus.drive_rzg_gpio(name, *id as usize, *asserted))
                 {

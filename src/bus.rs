@@ -710,6 +710,7 @@ pub struct Bus {
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
+    pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
     pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
     pub(crate) opentitan_entropy: Vec<crate::opentitan_entropy::Source>,
     pub(crate) opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
@@ -4179,6 +4180,7 @@ impl Bus {
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
+            || self.opentitan_alerts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_alert::Handler::SIZE))
             || self.opentitan_edns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_edn::Device::SIZE))
             || self.opentitan_entropy.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_entropy::Source::SIZE))
             || self.opentitan_csrngs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_csrng::Csrng::SIZE))
@@ -4809,6 +4811,32 @@ impl Bus {
             && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
             plic.set_line(*source, device.interrupt());
         }
+    }
+
+    pub(crate) fn map_opentitan_alert(&mut self, handler: crate::opentitan_alert::Handler) -> Result<(), String> {
+        self.check_peripheral_range(handler.base, crate::opentitan_alert::Handler::SIZE)?;
+        self.opentitan_alerts.push(handler);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_alert_interrupts(&mut self, index: usize) {
+        let handler = &self.opentitan_alerts[index];
+        let active = handler.active_interrupts();
+        for (bit, route) in handler.routes.iter().enumerate() {
+            let Some((name, irq)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*irq, active & (1 << bit) != 0);
+            }
+        }
+    }
+
+    pub(crate) fn drive_opentitan_alert(&mut self, name: &str, input: u32, active: bool) -> Option<Result<(), String>> {
+        let index = self.opentitan_alerts.iter().position(|handler| handler.name == name)?;
+        if active {
+            let result = self.opentitan_alerts[index].receive(input);
+            self.sync_opentitan_alert_interrupts(index);
+            Some(result)
+        } else { Some(Ok(())) }
     }
 
     pub(crate) fn map_opentitan_edn(&mut self, device: crate::opentitan_edn::Device) -> Result<(), String> {
@@ -6616,6 +6644,9 @@ impl Bus {
         }
         if let Some(device) = self.opentitan_hmacs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_hmac::Hmac::SIZE).then(|| device.base + offset);
+        }
+        if let Some(device) = self.opentitan_alerts.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_alert::Handler::SIZE).then(|| device.base + offset);
         }
         if let Some(device) = self.opentitan_edns.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_edn::Device::SIZE).then(|| device.base + offset);
@@ -12407,6 +12438,10 @@ impl Bus {
             .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_alerts.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
+            return Ok(value);
+        }
         if let Some(value) = self.opentitan_edns.iter()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
@@ -14422,6 +14457,12 @@ impl Bus {
             self.sync_opentitan_hmac_interrupt(index);
             return Ok(());
         }
+        if let Some((index, offset)) = self.opentitan_alerts.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
+            self.opentitan_alerts[index].write(offset, value);
+            self.sync_opentitan_alert_interrupts(index);
+            return Ok(());
+        }
         if let Some((index, offset)) = self.opentitan_edns.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             let edn = &mut self.opentitan_edns[index];
@@ -14527,13 +14568,16 @@ impl Bus {
         if let Some((sram, offset)) = self.opentitan_sram.iter()
             .find_map(|sram| sram.offset(address, width).map(|offset| (sram, offset))) {
             if let Some((target, pin)) = sram.write(offset, value) {
-                crate::monitor_log::record(1, &format!("{}: FatalError pulse to {target}@{pin}", sram.name));
+                let target = target.to_owned();
+                self.drive_opentitan_alert(&target, pin, true);
             }
             return Ok(());
         }
         if let Some((rom, offset)) = self.opentitan_rom.iter_mut()
             .find_map(|rom| rom.offset(address, width).map(|offset| (rom, offset))) {
-            rom.write(offset, value);
+            if rom.write(offset, value) && let Some((target, pin)) = rom.fatal_alert.clone() {
+                self.drive_opentitan_alert(&target, pin, true);
+            }
             return Ok(());
         }
         if let Some((peripheral, offset)) = self.constant_mmio.iter().find_map(|peripheral| {
