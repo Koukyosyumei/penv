@@ -242,6 +242,7 @@ pub(crate) struct OpenTitanKeyManagerMapping {
     pub rom: String,
     pub aes: Option<String>,
     pub kmac: Option<String>,
+    pub alerts: [Option<(String, u32)>; 2],
 }
 
 impl OpenTitanKeyManagerMapping {
@@ -4913,6 +4914,14 @@ impl Bus {
         }
     }
 
+    fn pulse_opentitan_alerts(&mut self, mask: u32, routes: impl IntoIterator<Item = Option<(String, u32)>>) {
+        for (bit, route) in routes.into_iter().enumerate() {
+            if mask & (1 << bit) != 0 && let Some((target, pin)) = route {
+                self.drive_opentitan_alert(&target, pin, true);
+            }
+        }
+    }
+
     pub(crate) fn drive_opentitan_alert(&mut self, name: &str, input: u32, active: bool) -> Option<Result<(), String>> {
         let index = self.opentitan_alerts.iter().position(|handler| handler.name == name)?;
         if active {
@@ -6679,11 +6688,11 @@ impl Bus {
             .with_priorities(priorities).with_andes_range(u64::from(size)))
     }
 
-    pub(crate) fn map_opentitan_plic(&mut self, name: &str, base: u32, sources: u32, outputs: &[u32], software: &[u32]) -> Result<(), String> {
+    pub(crate) fn map_opentitan_plic(&mut self, name: &str, base: u32, sources: u32, outputs: &[u32], software: &[u32], alert: Option<(String, u32)>) -> Result<(), String> {
         if !(1..=254).contains(&sources) || outputs.len() > 16 {
             return Err("invalid OpenTitan PLIC source or context count".into());
         }
-        self.register_plic(name, Plic::new(base, sources, outputs).with_opentitan(software))
+        self.register_plic(name, Plic::new(base, sources, outputs).with_opentitan(software, alert))
     }
 
     fn register_plic(&mut self, name: &str, plic: Plic) -> Result<(), String> {
@@ -14000,7 +14009,11 @@ impl Bus {
         if width == 4
             && let Some((_, plic)) = self.plics.iter_mut().find(|(_, plic)| plic.contains(address))
         {
+            let alert = plic.alert_test(address, value);
             plic.write(address, value);
+            if let Some((name, pin)) = alert {
+                self.drive_opentitan_alert(&name, pin, true);
+            }
             return Ok(());
         }
         if let Some(device) = self.litex_uart.as_mut()
@@ -14508,21 +14521,37 @@ impl Bus {
                 && let Some(reset) = self.opentitan_reset_managers.iter_mut().find(|reset| reset.name == device.reset) {
                 reset.pending = Some(crate::opentitan_reset::Cause::LifeCycle);
             }
+            if offset == 0 && value != 0 {
+                let routes = device.alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_otps.iter_mut()
             .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
             device.write(offset, value);
+            if offset == 0xc && value != 0 {
+                let routes = device.alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((manager, offset)) = self.opentitan_reset_managers.iter_mut()
             .find_map(|manager| manager.offset(address, width).map(|offset| (manager, offset))) {
             manager.write(offset, value);
+            if offset == 0 && value != 0 {
+                let routes = manager.alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_power_managers.iter().enumerate()
             .find_map(|(index, manager)| manager.offset(address, width).map(|offset| (index, offset))) {
             self.opentitan_power_managers[index].write(offset, value);
+            if offset == 0xc && value & 1 != 0 {
+                let routes = [self.opentitan_power_managers[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_power_interrupt(index);
             if offset == 0x18 {
                 let now = self.monitor_time_ns(self.uart_clock_step);
@@ -14536,6 +14565,10 @@ impl Bus {
             .find_map(|(index, timer)| timer.offset(address, width).map(|offset| (index, offset))) {
             let now = self.monitor_time_ns(self.uart_clock_step);
             self.opentitan_aon_timers[index].write(offset, value, now);
+            if offset == 0 && value & 1 != 0 {
+                let routes = [self.opentitan_aon_timers[index].routes[2].clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.advance_opentitan_aon(index, now);
             return Ok(());
         }
@@ -14550,12 +14583,20 @@ impl Bus {
                 (timer.read(register, now) & !(255 << shift)) | ((value & 255) << shift)
             } else { value };
             timer.write(register, value, now);
+            if register == 0 && value & 1 != 0 {
+                let routes = [timer.fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if matches!(width, 1 | 2 | 4)
             && let Some((index, offset)) = self.opentitan_kmacs.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset))) {
             self.opentitan_kmacs[index].write(offset, width, value);
+            if offset == 0xc && width == 4 && value != 0 {
+                let routes = self.opentitan_kmacs[index].routes[3..].to_vec();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_kmac_interrupts(index);
             return Ok(());
         }
@@ -14563,6 +14604,10 @@ impl Bus {
             && let Some((index, offset)) = self.opentitan_hmacs.iter().enumerate()
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset))) {
             self.opentitan_hmacs[index].write(offset, width, value);
+            if offset == 0xc && width == 4 && value & 1 != 0 {
+                let routes = [self.opentitan_hmacs[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_hmac_interrupt(index);
             return Ok(());
         }
@@ -14591,6 +14636,10 @@ impl Bus {
         if let Some((index, offset)) = self.opentitan_otbns.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             self.opentitan_otbns[index].write(offset, value);
+            if offset == 0xc && value != 0 {
+                let routes = self.opentitan_otbns[index].routes[1..].to_vec();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_otbn_interrupt(index);
             return Ok(());
         }
@@ -14608,17 +14657,29 @@ impl Bus {
                 self.write_opentitan_csrng(csrng, 0x18, command);
             }
             self.sync_opentitan_edn_interrupts(index);
+            if offset == 0xc && value != 0 {
+                let routes = self.opentitan_edns[index].routes[2..].to_vec();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_entropy.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             self.opentitan_entropy[index].write(offset, value);
+            if offset == 0xc && value != 0 {
+                let routes = self.opentitan_entropy[index].routes[4..].to_vec();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_entropy_interrupts(index);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_csrngs.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             self.write_opentitan_csrng(index, offset, value);
+            if offset == 0xc && value != 0 {
+                let routes = self.opentitan_csrngs[index].alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()
@@ -14641,16 +14702,28 @@ impl Bus {
                 }
                 _ => {}
             }
+            if offset == 0xc && value != 0 {
+                let routes = device.alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_aes.iter_mut()
             .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
             crate::bus_translation::NativePeripheral::write(&mut device.model, None, offset, value.into());
+            if offset == 0 && value != 0 {
+                let routes = [device.update_error_alert.clone(), device.fatal_fault_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_gpios.iter().enumerate()
             .find_map(|(index, gpio)| gpio.offset(address, width).map(|offset| (index, offset))) {
             self.opentitan_gpios[index].write(offset, value);
+            if offset == 0xc && value & 1 != 0 {
+                let routes = [self.opentitan_gpios[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.refresh_opentitan_gpio(index);
             return Ok(());
         }
@@ -14659,12 +14732,20 @@ impl Bus {
         }) {
             crate::bus_translation::NativePeripheral::write_width(&mut self.opentitan_spi_devices[index].model, None, offset, access, value.into());
             self.sync_opentitan_spi_device_interrupts(index);
+            if offset == 0xc && width == 4 && value & 1 != 0 {
+                let routes = [self.opentitan_spi_devices[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if matches!(width, 1 | 2 | 4)
             && let Some((index, offset)) = self.opentitan_spi_hosts.iter().enumerate()
                 .find_map(|(index, host)| host.offset(address).map(|offset| (index, offset))) {
             self.opentitan_spi_hosts[index].write(offset, width, value);
+            if offset == 0xc && value & 1 != 0 {
+                let routes = [self.opentitan_spi_hosts[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             self.sync_opentitan_spi_host_interrupts(index);
             return Ok(());
         }
@@ -14672,6 +14753,10 @@ impl Bus {
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             crate::bus_translation::NativePeripheral::write(&mut self.opentitan_i2cs[index].model, None, offset.into(), value.into());
             self.sync_opentitan_i2c_interrupts(index);
+            if offset == 0xc && value & 1 != 0 {
+                let routes = [self.opentitan_i2cs[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_uarts.iter().enumerate()
@@ -14679,6 +14764,10 @@ impl Bus {
             let mut output = Vec::new();
             self.opentitan_uarts[index].write(offset, value, |byte| output.push(byte));
             self.sync_opentitan_uart_interrupts(index);
+            if offset == 0xc && value & 1 != 0 {
+                let routes = [self.opentitan_uarts[index].fatal_alert.clone()];
+                self.pulse_opentitan_alerts(value, routes);
+            }
             if !output.is_empty() {
                 uart.write_all(&output).map_err(BusError::Output)?;
                 self.observe_uart_output(TesterPort::OpenTitan(index), &output, self.monitor_log_enabled(1));
@@ -14700,6 +14789,10 @@ impl Bus {
                 None => {}
             }
             self.sync_opentitan_flash_interrupts(index);
+            if offset == 0xc && value != 0 {
+                let routes = self.opentitan_flash[index].alerts.clone();
+                self.pulse_opentitan_alerts(value, routes);
+            }
             return Ok(());
         }
         if let Some((sram, offset)) = self.opentitan_sram.iter()

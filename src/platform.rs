@@ -3578,7 +3578,7 @@ fn load_platform(
         }
         let sources = sources.ok_or_else(|| entry.error("missing PLIC numberOfSources"))?;
         if opentitan {
-            machine.bus.map_opentitan_plic(&entry.name, entry.address()?, sources, &outputs[..count], &outputs[count..output_count])
+            machine.bus.map_opentitan_plic(&entry.name, entry.address()?, sources, &outputs[..count], &outputs[count..output_count], alert)
         } else if andes {
             let (base, size) = sysbus_range(entry, crate::plic::Plic::SIZE as u32)?;
             machine.bus.map_andes_plic(&entry.name, base, size, sources, &outputs[..count], priorities.unwrap_or(true))
@@ -5594,13 +5594,19 @@ fn map_opentitan_key_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result
 
     let mut properties = HashMap::new();
     let mut routes = HashSet::new();
+    let mut alerts = [const { None }; 2];
     for (_, line) in &entry.body {
         if let Some((signal, target)) = line.split_once("->") {
             let name = signal.trim();
             if !matches!(name, "OperationDoneIRQ" | "RecoverableAlert" | "FatalAlert") || !routes.insert(name) {
                 return Err(entry.error("unknown or duplicate key manager output"));
             }
-            opentitan_alert_route(entry, target.trim())?;
+            let route = opentitan_alert_route(entry, target.trim())?;
+            match name {
+                "RecoverableAlert" => alerts[0] = Some(route),
+                "FatalAlert" => alerts[1] = Some(route),
+                _ => {}
+            }
         } else {
             let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected key manager property"))?;
             if properties.insert(name.trim(), value.trim()).is_some() {
@@ -5644,7 +5650,7 @@ fn map_opentitan_key_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result
         return Err(entry.error(&format!("unknown key manager property {name}")));
     }
     bus.map_opentitan_key_manager(crate::bus::OpenTitanKeyManagerMapping {
-        name: entry.name.clone(), base: entry.address()?, model: KeyManager::new(material, [0; 32]), rom: rom.into(), aes, kmac,
+        name: entry.name.clone(), base: entry.address()?, model: KeyManager::new(material, [0; 32]), rom: rom.into(), aes, kmac, alerts,
     }).map_err(|error| entry.error(&error))
 }
 

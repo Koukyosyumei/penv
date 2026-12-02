@@ -18,6 +18,7 @@ pub struct Plic {
     priorities_enabled: bool,
     andes: bool,
     opentitan: bool,
+    fatal_alert: Option<(String, u32)>,
     software: Vec<(u32, bool)>,
 }
 
@@ -57,6 +58,7 @@ impl Plic {
             priorities_enabled: true,
             andes: false,
             opentitan: false,
+            fatal_alert: None,
             software: Vec::new(),
         }
     }
@@ -72,11 +74,20 @@ impl Plic {
         self
     }
 
-    pub(crate) fn with_opentitan(mut self, outputs: &[u32]) -> Self {
+    pub(crate) fn with_opentitan(mut self, outputs: &[u32], alert: Option<(String, u32)>) -> Self {
         self.opentitan = true;
+        self.fatal_alert = alert;
         self.size = 0x800_0000;
         self.software = outputs.iter().map(|&output| (output, false)).collect();
         self
+    }
+
+    pub(crate) fn alert_test(&self, address: u32, value: u32) -> Option<(String, u32)> {
+        if self.opentitan && address - self.base == 0x400_4000 && value & 1 != 0 {
+            self.fatal_alert.clone()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn validate_source(&self, source: u32) -> Result<(), String> {
