@@ -1513,7 +1513,7 @@ fn load_platform(
             }
             "I2C.MB85RC1MTLo" | "I2C.MB85RC1MTHi" => i2c_fram_relays.push(entry),
             "Memory.GenericI2cEeprom" => i2c_eeproms.push(entry),
-            "Sensors.HS3001" | "Sensors.ZMOD4xxx" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
+            "Sensors.HS3001" | "Sensors.ZMOD4xxx" | "Sensors.ICP_101xx" if entry.registration.as_deref().and_then(|value| value.split_whitespace().next())
                 .is_some_and(|parent| entries.iter().any(|device| device.name == parent
                     && device.model == "I2C.RenesasRA_IIC")) =>
             renesas_iic_sensors.push(entry),
@@ -3014,6 +3014,9 @@ fn load_platform(
             let result = if sensor.model == "Sensors.HS3001" {
                 keys(sensor, &[])?;
                 machine.bus.attach_renesas_hs3001(target, address, sensor.name.clone())
+            } else if sensor.model == "Sensors.ICP_101xx" {
+                keys(sensor, &[])?;
+                machine.bus.attach_renesas_icp101xx(target, address, sensor.name.clone())
             } else {
                 let ([irq], properties) = renesas_icu_routes(sensor, &entries, ["IRQ"])?;
                 let properties = keys_in(sensor, &properties, &["model"])?;

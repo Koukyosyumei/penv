@@ -19,6 +19,13 @@ enum State {
 
 enum Target {
     Eeprom(Eeprom),
+    PressureSensor {
+        name: String,
+        sensor: crate::icp101xx::Sensor,
+        command: Vec<u8>,
+        reading: [u8; 9],
+        offset: usize,
+    },
     GasSensor {
         name: String,
         sensor: crate::zmod4xxx::Sensor,
@@ -37,6 +44,10 @@ impl Target {
     fn start(&mut self, read: bool) {
         match self {
             Self::Eeprom(eeprom) if !read => eeprom.start_write(),
+            Self::PressureSensor { sensor, reading, offset, .. } if read => {
+                *reading = sensor.response();
+                *offset = 0;
+            }
             Self::GasSensor { select_register, .. } if !read => *select_register = true,
             Self::HumiditySensor { sensor, reading, offset, .. } if read => {
                 *reading = sensor.measurement();
@@ -50,11 +61,23 @@ impl Target {
         match self {
             Self::Eeprom(eeprom) => eeprom.read(),
             Self::GasSensor { sensor, .. } => sensor.read(),
+            Self::PressureSensor { reading, offset, .. } => {
+                let byte = reading.get(*offset).copied().unwrap_or(0);
+                *offset = offset.saturating_add(1);
+                byte
+            }
             Self::HumiditySensor { reading, offset, .. } => {
                 let byte = reading.get(*offset).copied().unwrap_or(0);
                 *offset = offset.saturating_add(1);
                 byte
             }
+        }
+    }
+
+    fn finish_write(&mut self) {
+        if let Self::PressureSensor { sensor, command, .. } = self {
+            sensor.write(command);
+            command.clear();
         }
     }
 
@@ -66,6 +89,11 @@ impl Target {
                     sensor.select(byte);
                 } else if sensor.write(byte) {
                     return *irq;
+                }
+            }
+            Self::PressureSensor { command, .. } => {
+                if command.len() < 5 {
+                    command.push(byte);
                 }
             }
             Self::HumiditySensor { .. } => {}
@@ -138,6 +166,10 @@ impl Iic {
                 sensor.reset();
                 *select_register = false;
             }
+            if let Target::PressureSensor { sensor, command, .. } = target {
+                sensor.reset();
+                command.clear();
+            }
         }
     }
 
@@ -148,6 +180,12 @@ impl Iic {
     pub(crate) fn attach_hs3001(&mut self, address: u8, name: String) -> Result<(), String> {
         self.attach_target(address, Target::HumiditySensor {
             name, sensor: Hs3001::default(), reading: [0; 4], offset: 0,
+        })
+    }
+
+    pub(crate) fn attach_icp101xx(&mut self, address: u8, name: String) -> Result<(), String> {
+        self.attach_target(address, Target::PressureSensor {
+            name, sensor: crate::icp101xx::Sensor::default(), command: Vec::new(), reading: [0; 9], offset: 0,
         })
     }
 
@@ -163,6 +201,8 @@ impl Iic {
         for target in self.devices.values_mut() {
             match target {
                 Target::HumiditySensor { name: registered, sensor, .. } if registered == name =>
+                    return sensor.set_property(property, value),
+                Target::PressureSensor { name: registered, sensor, .. } if registered == name =>
                     return sensor.set_property(property, value),
                 Target::GasSensor { name: registered, sensor, .. } if registered == name =>
                     return sensor.set_property(property, value),
@@ -184,7 +224,16 @@ impl Iic {
         address.wrapping_sub(self.base) < Self::SIZE
     }
 
+    fn finish_write(&mut self) {
+        if let State::Write(address) = self.state
+            && let Some(device) = self.devices.get_mut(&address)
+        {
+            device.finish_write();
+        }
+    }
+
     fn start(&mut self) {
+        self.finish_write();
         self.pending_address = None;
         self.state = State::Address;
         self.finish_reading = false;
@@ -192,6 +241,7 @@ impl Iic {
     }
 
     fn stop(&mut self) {
+        self.finish_write();
         self.pending_address = None;
         self.state = State::Idle;
         self.finish_reading = false;
@@ -369,6 +419,27 @@ mod tests {
         assert_eq!(iic.read(9) & NACK, 0);
         assert_eq!(iic.read(0x13), 0);
         assert_eq!(std::array::from_fn::<_, 4, _>(|_| iic.read(0x13)), [0x20, 0x11, 0x53, 0x04]);
+    }
+
+    #[test]
+    fn icp101xx_latches_a_repeated_start_command_and_streams_crc_words() {
+        let mut iic = Iic::new(0, "iic0".into(), [None; 4]);
+        iic.attach_icp101xx(0x63, "barometer".into()).unwrap();
+        iic.set_sensor_property("barometer", "DefaultPressure", "40000").unwrap();
+        iic.set_sensor_property("barometer", "DefaultTemperature", "13.5").unwrap();
+        let clocks = 10_000;
+        iic.write(0, 0x80, clocks);
+        iic.write(1, 2, clocks);
+        iic.write(0x12, 0xc6, clocks);
+        iic.tick(|_, _| {});
+        iic.write(0x12, 0x68, clocks);
+        iic.write(0x12, 0x25, clocks);
+        iic.write(1, 4, clocks);
+        iic.write(0x12, 0xc7, clocks);
+        iic.tick(|_, _| {});
+        assert_eq!(iic.read(0x13), 0);
+        let response = std::array::from_fn::<_, 9, _>(|_| iic.read(0x13));
+        assert_eq!(response, [0x55, 0x93, 0x7b, 0x35, 0x0d, 0x08, 0xec, 0x00, 0x43]);
     }
 
     #[test]

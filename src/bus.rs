@@ -8033,6 +8033,11 @@ impl Bus {
             .ok_or("unknown Renesas I²C controller")?.attach_hs3001(address, name)
     }
 
+    pub(crate) fn attach_renesas_icp101xx(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
+        self.renesas_ra_iic.iter_mut().find(|bus| bus.name == target)
+            .ok_or("unknown Renesas I²C controller")?.attach_icp101xx(address, name)
+    }
+
     pub(crate) fn attach_renesas_zmod4xxx(
         &mut self, target: &str, address: u8, name: String, model: crate::zmod4xxx::Model, irq: Option<usize>,
     ) -> Result<(), String> {
