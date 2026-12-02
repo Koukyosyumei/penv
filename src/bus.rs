@@ -671,6 +671,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
     pub(crate) opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
@@ -4127,6 +4128,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
             || self.opentitan_csrngs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_csrng::Csrng::SIZE))
@@ -4616,6 +4618,29 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_timer(&mut self, device: crate::opentitan_timer::Timer) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_timer::Timer::SIZE)?;
+        self.opentitan_timers.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn opentitan_timer_state(&self, slot: usize, step: u64) -> (u32, Option<u64>) {
+        if self.opentitan_timers.is_empty() {
+            return (0, None);
+        }
+        let now = self.monitor_time_ns(step);
+        let pending = self.opentitan_timers.iter().any(|timer| timer.hart == Some(slot) && timer.interrupt(now));
+        let time = self.opentitan_timers.iter().find(|timer| timer.provider == Some(slot)).map(|timer| timer.counter(now));
+        (if pending { crate::clint::TIMER } else { 0 }, time)
+    }
+
+    pub(crate) fn reset_opentitan_timers(&mut self) {
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        for timer in &mut self.opentitan_timers {
+            timer.reset(now);
+        }
     }
 
     pub(crate) fn map_opentitan_kmac(&mut self, device: crate::opentitan_kmac::Device) -> Result<(), String> {
@@ -6379,6 +6404,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(timer) = self.opentitan_timers.iter().find(|timer| timer.name == bare) {
+            return (offset < crate::opentitan_timer::Timer::SIZE).then(|| timer.base + offset);
+        }
         if let Some(device) = self.opentitan_kmacs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_kmac::Device::SIZE).then(|| device.base + offset);
         }
@@ -12123,6 +12151,11 @@ impl Bus {
         {
             return Ok(value);
         }
+        if matches!(N, 1 | 4) && address.is_multiple_of(N as u32)
+            && let Some((timer, offset)) = self.opentitan_timers.iter().find_map(|timer| timer.offset(address).map(|offset| (timer, offset))) {
+            let value = timer.read(offset & !3, self.monitor_time_ns(self.uart_clock_step));
+            return Ok(if N == 1 { (value >> ((offset & 3) * 8)) & 255 } else { value });
+        }
         if let Some(value) = self.opentitan_kmacs.iter()
             .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
             return Ok(value);
@@ -14064,6 +14097,19 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if matches!(width, 1 | 4) && address.is_multiple_of(width as u32)
+            && let Some((index, offset)) = self.opentitan_timers.iter().enumerate()
+                .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset))) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            let timer = &mut self.opentitan_timers[index];
+            let register = offset & !3;
+            let value = if width == 1 {
+                let shift = (offset & 3) * 8;
+                (timer.read(register, now) & !(255 << shift)) | ((value & 255) << shift)
+            } else { value };
+            timer.write(register, value, now);
             return Ok(());
         }
         if matches!(width, 1 | 2 | 4)

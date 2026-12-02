@@ -2439,6 +2439,7 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            self.bus.reset_opentitan_timers();
             for index in 0..self.bus.opentitan_kmacs.len() {
                 self.bus.opentitan_kmacs[index].reset();
                 self.bus.sync_opentitan_kmac_interrupts(index);
@@ -5255,6 +5256,11 @@ impl Hart {
             }
             time = timer.time;
         }
+        let (opentitan_irq, opentitan_time) = bus.opentitan_timer_state(self.slot, elapsed_steps);
+        pending |= opentitan_irq;
+        if let Some(value) = opentitan_time {
+            time = value;
+        }
         let count_retired = self.csr.tick_counters(time);
         let uart = bus
             .uart
@@ -5283,6 +5289,7 @@ impl Hart {
             || self.csr.has_local_irq_to_clear()
             || bus.clint.is_some()
             || bus.litex_cpu_timer.is_some()
+            || !bus.opentitan_timers.is_empty()
             || bus.uart.is_some()
             || bus.timer.is_some()
             || bus.has_litex_irq()

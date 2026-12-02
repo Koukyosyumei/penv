@@ -731,6 +731,7 @@ fn load_platform(
     let mut ram = false;
     let mut memory_bases = HashMap::new();
     let mut opentitan_roms = Vec::new();
+    let mut opentitan_timers = Vec::new();
     let mut opentitan_key_managers = Vec::new();
     let mut opentitan_flashes = Vec::new();
     let mut stm32l0_flash = None;
@@ -892,6 +893,7 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Miscellaneous.OpenTitan_KMAC" => {
                 let mut device = crate::opentitan_kmac::Device::new(entry.name.clone(), entry.address()?);
                 let signals = ["KmacDoneIRQ", "FifoEmptyIRQ", "KmacErrorIRQ", "RecoverableAlert", "FatalAlert"];
@@ -3284,6 +3286,42 @@ fn load_platform(
         machine.bus.map_riscv_machine_timer(&entry.name, crate::riscv_machine_timer::RiscvMachineTimer::new(
             entry.address()?, 0, time_provider, frequency,
         )).map_err(|error| entry.error(&error))?;
+    }
+    for entry in opentitan_timers {
+        let mut frequency = None;
+        let mut irq = None;
+        let mut alert = None;
+        for (_, line) in &entry.body {
+            if let Some(value) = line.strip_prefix("frequency:") {
+                let value = number(value.trim()).map_err(|error| entry.error(&error))?;
+                if value == 0 || frequency.replace(u64::from(value)).is_some() {
+                    return Err(entry.error("expected one positive timer frequency"));
+                }
+                continue;
+            }
+            let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected timer output route"))?;
+            let route = opentitan_alert_route(entry, target.trim())?;
+            let slot = match signal.trim() {
+                "IRQ" => &mut irq,
+                "FatalAlert" => &mut alert,
+                _ => return Err(entry.error("unknown OpenTitan timer output")),
+            };
+            if slot.replace(route).is_some() {
+                return Err(entry.error("duplicate timer output route"));
+            }
+        }
+        let mut timer = crate::opentitan_timer::Timer::new(entry.name.clone(), entry.address()?, frequency.unwrap_or(24_000_000));
+        if let Some((cpu_name, line)) = irq {
+            timer.hart = configs.iter().position(|config| config.1.name == cpu_name && line == 7);
+            if timer.hart.is_none() {
+                return Err(entry.error("expected timer IRQ routed to RISC-V line 7"));
+            }
+        }
+        timer.provider = configs.iter().position(|config| config.1.body.iter().any(|(_, row)| {
+            row.strip_prefix("timeProvider:").is_some_and(|name| name.trim() == entry.name)
+        }));
+        timer.fatal_alert = alert;
+        machine.bus.map_opentitan_timer(timer).map_err(|error| entry.error(&error))?;
     }
     if let Some(entry) = litex_cpu_timer {
         if configs.len() != 1 || clint.is_some() || !uses_vex_irq(cpu) {
