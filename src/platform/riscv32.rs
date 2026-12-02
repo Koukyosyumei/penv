@@ -71,6 +71,7 @@ pub(crate) fn parse_rv32_cpu<'a>(
             "builtInIrqController",
             "allowUnalignedAccesses",
             "CyclesPerInstruction",
+            "PerformanceInMips",
             "vectorBootstrap",
             "zfaFli",
             "zfaMinMax",
@@ -80,6 +81,7 @@ pub(crate) fn parse_rv32_cpu<'a>(
         ],
     )? {
         match (key, value) {
+            ("PerformanceInMips", _) => {}
             ("cpuType", value) => {
                 let architecture = value.trim_matches('"').to_ascii_lowercase();
                 let mut base = architecture.as_str();

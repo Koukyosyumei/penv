@@ -6933,6 +6933,7 @@ fn execute(
             if boot.started || boot.has_platform() && (options.iter().any(|option| option.starts_with("cpu="))
                 || boot.runtime.iter().any(|entry| matches!(entry.action,
                     Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)
+                    | Action::RiscvNmiVector(..) | Action::LoadMonitorElf(..)
                     | Action::RegisterCfiFlash(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)))) =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;

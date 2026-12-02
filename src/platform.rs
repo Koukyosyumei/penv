@@ -3261,6 +3261,20 @@ fn load_platform(
         machine.bus.map_named_monitor_ram(&entry.name, Some(slot), u64::from(address), length)
             .map_err(|error| entry.error(&error))?;
     }
+    let mut cpu_rate = None;
+    for config in &configs {
+        let entry = config.1;
+        if let Some(value) = entry.body.iter().find_map(|(_, line)| line.strip_prefix("PerformanceInMips:")) {
+            let rate = number(value.trim()).map_err(|error| entry.error(&error))?;
+            if cpu_rate.is_some_and(|existing| existing != rate) {
+                return Err(entry.error("RV32 CPUs sharing a scheduler require the same PerformanceInMips"));
+            }
+            cpu_rate = Some(rate);
+        }
+    }
+    if let Some(rate) = cpu_rate {
+        machine.set_monitor_cpu_rate(rate)?;
+    }
     let cpu = configs[0].1;
     if configs.iter().all(|config| config.1.model == "CPU.RiscV32") {
         // Renode's system bus returns zero for an unmapped data read
