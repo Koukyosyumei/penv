@@ -5020,6 +5020,70 @@ impl Bus {
             && !self.has_redirects()
     }
 
+    pub(crate) fn supports_simple_rv32_snapshot(&self) -> bool {
+        self.aliases.is_empty() && self.pydevs.is_empty() && self.scoped_pydevs.is_empty()
+            && self.virtual_consoles.is_empty() && self.virtio_block.is_empty()
+            && self.bus_watchpoints.is_empty() && self.monitor_watchpoints.is_empty()
+            && self.instruction_hooks.is_empty() && self.uart_file_backends.is_empty()
+            && self.translated_peripherals.is_empty() && !self.has_redirects() && !self.trace_instructions()
+    }
+
+    pub(crate) fn save_simple_rv32_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
+        use crate::snapshot::DeviceState;
+        self.clint.is_some().save_state(output)?;
+        if let Some(clint) = &self.clint {
+            clint.save_snapshot(output)?;
+        }
+        self.external_mmus[0].save_state(output)?;
+        self.external_mmu_devices.save_state(output)?;
+        self.reservations.save_state(output)?;
+        self.save_uart_testers(output)?;
+        self.save_sparse_memory(output)
+    }
+
+    pub(crate) fn load_simple_rv32_snapshot(&mut self, input: &mut impl Read) -> io::Result<()> {
+        use crate::{machine::external_mmu::{Device, ExternalMmu}, snapshot::{DeviceState, invalid}};
+        if bool::load_state(input)? != self.clint.is_some() {
+            return Err(invalid("RV32 snapshot CLINT layout differs"));
+        }
+        let mut clint = self.clint.clone();
+        if let Some(clint) = &mut clint {
+            clint.load_snapshot(input)?;
+        }
+        let mmu = Option::<Box<ExternalMmu>>::load_state(input)?;
+        let devices = Vec::<Device>::load_state(input)?;
+        if mmu.as_ref().is_none_or(|mmu| !mmu.valid_snapshot(&devices)) && (mmu.is_some() || !devices.is_empty()) {
+            return Err(invalid("invalid RV32 snapshot MMU state"));
+        }
+        let old_devices = std::mem::take(&mut self.external_mmu_devices);
+        let valid = devices.iter().enumerate().all(|(index, device)| {
+            device.slot == 0 && device.base.is_multiple_of(4) && device.windows.len() <= 256
+                && !device.name.is_empty()
+                && self.check_peripheral_range(device.base, Device::SIZE).is_ok()
+                && !devices[..index].iter().any(|other| {
+                    let start = u64::from(device.base);
+                    other.name == device.name
+                        || overlaps_range(start, start + u64::from(Device::SIZE), other.base, Device::SIZE)
+                })
+        });
+        self.external_mmu_devices = old_devices;
+        if !valid {
+            return Err(invalid("invalid RV32 snapshot MMU device layout"));
+        }
+        let reservations = DeviceState::load_state(input)?;
+        let testers = self.read_uart_testers_snapshot(input, 256)?;
+        let contents = self.read_sparse_memory(input)?;
+        for (region, bytes) in self.regions.iter_mut().zip(contents) {
+            region.bytes = bytes;
+        }
+        self.clint = clint;
+        self.external_mmus[0] = mmu;
+        self.external_mmu_devices = devices;
+        self.reservations = reservations;
+        self.restore_uart_testers_snapshot(testers);
+        Ok(())
+    }
+
     pub(crate) fn save_veer_snapshot(&self, output: &mut impl Write) -> io::Result<()> {
         use crate::snapshot::DeviceState;
         self.veer_pics[0].save_state(output)?;

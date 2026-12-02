@@ -335,8 +335,9 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
     }
     let rv64_version = crate::snapshot::rv64_version(header);
     let arm32_version = crate::snapshot::arm32_version(header);
-    let veer_snapshot = crate::snapshot::veer_version(header).is_some();
-    if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC) || veer_snapshot
+    let portable_rv32 = crate::snapshot::veer_version(header).is_some()
+        || header.starts_with(crate::snapshot::RV32_MMU_MAGIC);
+    if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC) || portable_rv32
         || arm32_version.is_some()
         || crate::snapshot::arm64_version(header).is_some()
     {
@@ -351,7 +352,7 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         }
         let platform = if repl.is_file() {
             SnapshotPlatform::File(repl)
-        } else if veer_snapshot || rv64_version.is_some_and(|version| version >= 7) || arm32_version.is_some_and(|version| version >= 28) {
+        } else if portable_rv32 || rv64_version.is_some_and(|version| version >= 7) || arm32_version.is_some_and(|version| version >= 28) {
             SnapshotPlatform::Embedded(crate::snapshot::read_text(&mut input).map_err(|error| error.to_string())?)
         } else {
             return Err("unsupported snapshot platform path".into());
@@ -1369,8 +1370,7 @@ impl BusScalar {
         if width == 8 && let Some(result) = bus.access_pydev(address, 8, None) {
             return result.map_err(|error| error.to_string());
         }
-        let address32 = u32::try_from(address)
-            .ok()
+        let address32 = u32::try_from(address).ok()
             .filter(|&address| address.checked_add(width as u32 - 1).is_some());
         if width == 8 && let Some(result) = address32.and_then(|address| bus.cosimulation_access(address, width, None)) {
             return result.map_err(|error| error.to_string());
@@ -1383,6 +1383,18 @@ impl BusScalar {
         }
         if !address.is_multiple_of(width as u64) && bus.ram64(address, width).is_some() {
             return crate::memory_setup::read_ram(bus, address, width);
+        }
+        if address32.is_none() && address <= u64::from(u32::MAX) && width <= 4 {
+            let mut bytes = [0; 8];
+            for (offset, byte) in bytes[..width].iter_mut().enumerate() {
+                let address = address + offset as u64;
+                *byte = if let Ok(address) = u32::try_from(address) {
+                    bus.read_scalar::<1>(address, true).map_err(|error| error.to_string())? as u8
+                } else {
+                    bus.ram64(address, 1).map_or(0, |memory| memory[0])
+                };
+            }
+            return Ok(u64::from_le_bytes(bytes));
         }
         match (address32, width) {
             (Some(address), 1) => bus.read_scalar::<1>(address, true),

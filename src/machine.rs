@@ -165,6 +165,7 @@ pub struct Machine {
     pub(crate) monitor_firmware_symbols: bool,
     pub(crate) monitor_scoped_symbols: BTreeMap<String, Vec<std::path::PathBuf>>,
     pub(crate) monitor_platform: Option<std::path::PathBuf>,
+    pub(crate) rv32_simple_snapshot_platform: bool,
     monitor_reset_harts: Box<[Hart]>,
     pub(crate) monitor_asset_dir: Option<std::path::PathBuf>,
     pub(crate) monitor_quantum: u64,
@@ -512,6 +513,7 @@ impl Machine {
             monitor_firmware_symbols: true,
             monitor_scoped_symbols: BTreeMap::new(),
             monitor_platform: None,
+            rv32_simple_snapshot_platform: false,
             monitor_reset_harts: Box::default(),
             monitor_asset_dir: None,
             monitor_quantum: DEFAULT_MONITOR_QUANTUM,
@@ -2757,6 +2759,7 @@ impl Machine {
             || crate::snapshot::rv64_version(&header).is_some()
             || &header == crate::snapshot::CORTEX_MAGIC
             || crate::snapshot::arm64_version(&header).is_some()
+            || &header == crate::snapshot::RV32_MMU_MAGIC
         {
             Ok(())
         } else {
@@ -2812,12 +2815,14 @@ impl Machine {
     }
 
     pub(crate) fn has_rv32_snapshot_cpu(&self) -> bool {
-        self.primary.csr.ibex || !self.bus.veer_pics.is_empty()
+        self.primary.csr.ibex || !self.bus.veer_pics.is_empty() || self.rv32_simple_snapshot_platform
     }
 
     pub(crate) fn rv32_snapshot_platform(&self) -> Result<&std::path::Path, String> {
         let supported_bus = if self.primary.csr.ibex {
             self.bus.supports_opentitan_snapshot()
+        } else if self.rv32_simple_snapshot_platform {
+            self.bus.supports_simple_rv32_snapshot()
         } else {
             self.bus.supports_veer_snapshot()
         };
@@ -2825,7 +2830,7 @@ impl Machine {
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !self.python_hooks.is_empty() || !self.rtt_hooks.is_empty() || !self.halt_hooks.is_empty()
             || !self.primary.monitor_hooks.is_empty() || self.pc_trace.is_some() || self.profile.is_some()
-            || self.bus.external_mmus.iter().any(Option::is_some)
+            || !self.rv32_simple_snapshot_platform && self.bus.external_mmus.iter().any(Option::is_some)
             || !self.reset_steps.is_empty() || !self.button_events.is_empty() || !self.adc_events.is_empty()
             || !self.external_cpus.is_empty() || !self.uart_device_events.is_empty()
             || !self.queued_frame_waits.is_empty() || self.monitor_wall_clock.is_some()
@@ -2836,11 +2841,12 @@ impl Machine {
     }
 
     pub(crate) fn write_rv32_snapshot(&mut self, output: &mut impl Write) -> Result<(), String> {
-        use crate::snapshot::{DeviceState, IBEX_MAGIC, VEER_MAGIC, write_text};
+        use crate::snapshot::{DeviceState, IBEX_MAGIC, RV32_MMU_MAGIC, VEER_MAGIC, write_text};
         let platform = self.rv32_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         (|| -> std::io::Result<()> {
             let ibex = self.primary.csr.ibex;
-            output.write_all(if ibex { IBEX_MAGIC } else { VEER_MAGIC })?;
+            let simple = self.rv32_simple_snapshot_platform;
+            output.write_all(if ibex { IBEX_MAGIC } else if simple { RV32_MMU_MAGIC } else { VEER_MAGIC })?;
             write_text(output, &platform.to_string_lossy())?;
             if !ibex {
                 write_text(output, &std::fs::read_to_string(&platform)?)?;
@@ -2859,13 +2865,18 @@ impl Machine {
             [hart.pc_written, hart.monitor_halted, hart.monitor_paused, hart.monitor_single_step,
                 hart.wfi_as_nop, hart.waiting_for_interrupt, hart.cpu_wait_asserted, hart.reset_held,
                 hart.reset_pc_written].save_state(output)?;
-            if ibex { self.bus.save_opentitan_snapshot(output) } else { self.bus.save_veer_snapshot(output) }
+            if ibex { self.bus.save_opentitan_snapshot(output) }
+            else if simple { self.bus.save_simple_rv32_snapshot(output) }
+            else { self.bus.save_veer_snapshot(output) }
         })().map_err(|error| error.to_string())
     }
 
-    fn read_rv32_snapshot(&mut self, input: &mut impl Read, veer_version: Option<u8>) -> Result<(), String> {
+    fn read_rv32_snapshot(&mut self, input: &mut impl Read, veer_version: Option<u8>, simple: bool) -> Result<(), String> {
         use crate::snapshot::{DeviceState, invalid, read_text};
-        let ibex = veer_version.is_none();
+        let ibex = veer_version.is_none() && !simple;
+        if simple != self.rv32_simple_snapshot_platform {
+            return Err("RV32 snapshot platform type is different".into());
+        }
         let platform = self.rv32_snapshot_platform()?.canonicalize().map_err(|error| error.to_string())?;
         (|| -> std::io::Result<()> {
             let saved_path = read_text(input)?;
@@ -2896,7 +2907,9 @@ impl Machine {
                 hart.wfi_as_nop, hart.waiting_for_interrupt, hart.cpu_wait_asserted, hart.reset_held,
                 hart.reset_pc_written] = <[bool; 9]>::load_state(input)?;
             hart.translations = TranslationCache::default();
-            if ibex { self.bus.load_opentitan_snapshot(input)?; } else { self.bus.load_veer_snapshot(input, veer_version.unwrap())?; }
+            if ibex { self.bus.load_opentitan_snapshot(input)?; }
+            else if simple { self.bus.load_simple_rv32_snapshot(input)?; }
+            else { self.bus.load_veer_snapshot(input, veer_version.unwrap())?; }
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_ns = nanos;
             self.bus.monitor_clock_step = steps;
@@ -3509,8 +3522,9 @@ impl Machine {
             return self.read_arm32_snapshot(input, version);
         }
         let veer_version = crate::snapshot::veer_version(&header);
-        if &header == crate::snapshot::IBEX_MAGIC || veer_version.is_some() {
-            return self.read_rv32_snapshot(input, veer_version);
+        let simple_rv32 = &header == crate::snapshot::RV32_MMU_MAGIC;
+        if &header == crate::snapshot::IBEX_MAGIC || veer_version.is_some() || simple_rv32 {
+            return self.read_rv32_snapshot(input, veer_version, simple_rv32);
         }
         if &header == crate::snapshot::CORTEX_MAGIC {
             return self.read_cortex_live_snapshot(input);

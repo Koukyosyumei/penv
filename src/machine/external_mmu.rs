@@ -1,4 +1,6 @@
 use crate::bus::BusError;
+use crate::snapshot::{DeviceState, invalid};
+use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
@@ -19,6 +21,17 @@ pub(crate) enum Position {
     Before,
     After,
     Replace,
+}
+
+impl DeviceState for Position {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        (*self as u8).save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        [Self::None, Self::Before, Self::After, Self::Replace]
+            .get(u8::load_state(input)? as usize).copied().ok_or_else(|| invalid("invalid MMU position"))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +60,23 @@ struct Window {
     owner: Option<String>,
 }
 
+crate::snapshot::device_state!(Window { id, access_type, start, end, addend, privileges, owner });
+crate::snapshot::device_state!(ExternalMmu { position, next_id, windows });
+
 impl ExternalMmu {
+    pub(crate) fn valid_snapshot(&self, devices: &[Device]) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        self.windows.iter().all(|window| {
+            window.id < self.next_id && ids.insert(window.id)
+                && window.access_type <= 7 && window.privileges <= 7
+                && aligned_address(window.start, u32::MAX.into()).is_ok()
+                && aligned_address(window.end, 1 << 32).is_ok()
+                && window.owner.as_ref().is_none_or(|owner| {
+                    devices.iter().any(|device| device.name == *owner && device.windows.contains(&window.id))
+                })
+        })
+    }
+
     pub(crate) fn allocate_device(&mut self, owner: &str, count: u32) -> Result<Vec<u64>, String> {
         self.next_id.checked_add(u64::from(count)).ok_or("external MMU window IDs exhausted")?;
         self.position = Position::Replace;
@@ -186,6 +215,26 @@ pub(crate) struct Device {
     pub(crate) slot: usize,
     pub(crate) windows: Vec<u64>,
     pub(crate) irq: std::cell::Cell<bool>,
+}
+
+impl DeviceState for Device {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.name.save_state(output)?;
+        self.base.save_state(output)?;
+        self.slot.save_state(output)?;
+        self.windows.save_state(output)?;
+        self.irq.get().save_state(output)
+    }
+
+    fn load_state(input: &mut impl Read) -> io::Result<Self> {
+        Ok(Self {
+            name: String::load_state(input)?,
+            base: u32::load_state(input)?,
+            slot: usize::load_state(input)?,
+            windows: Vec::load_state(input)?,
+            irq: std::cell::Cell::new(bool::load_state(input)?),
+        })
+    }
 }
 
 pub(crate) fn device_properties<S>(properties: &[(S, String)]) -> Result<(&str, u32), String> {

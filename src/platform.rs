@@ -714,6 +714,10 @@ fn load_platform(
         return Err("--stm32f0-console requires a platform with an STM32F0 RCC".into());
     }
     let cortex_m = entries.iter().any(|entry| entry.model == "CPU.CortexM");
+    machine.rv32_simple_snapshot_platform = entries.iter().filter(|entry| entry.model == "CPU.RiscV32").count() == 1
+        && entries.iter().all(|entry| matches!(entry.model.as_str(),
+            "CPU.RiscV32" | "Memory.MappedMemory" | "Memory.ArrayMemory"
+            | "IRQControllers.CoreLevelInterruptor" | "Miscellaneous.ExternalWindowMMU"));
     let mut names = HashSet::new();
     let mut cpus = Vec::new();
     let mut scoped_memory = Vec::new();
