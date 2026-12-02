@@ -6211,6 +6211,17 @@ impl Hart {
                     next = bus.read_scalar::<4>(next, false)
                         .map_err(|error| Fault::Bus(Access::Load, error.at_virtual(next)))? & !1;
                 }
+                if let Some(pic) = bus.veer_pics.iter_mut().find(|pic| pic.hart == self.slot && pic.cpu_interrupt())
+                    && let Some(vector) = self.csr.interrupt(next, EXTERNAL)
+                {
+                    next = if pic.fast {
+                        let pointer = pic.capture();
+                        bus.read_scalar::<4>(pointer, false)
+                            .map_err(|error| Fault::Bus(Access::Load, error.at_virtual(pointer)))?
+                    } else {
+                        vector
+                    };
+                }
                 None
             }
             0x73 if insn == 0x1020_0073 => {
