@@ -134,7 +134,8 @@ const SESSION_SNAPSHOT_V4: &[u8; 9] = b"PENVSESS\x04";
 const SESSION_SNAPSHOT_V5: &[u8; 9] = b"PENVSESS\x05";
 const SESSION_SNAPSHOT_V6: &[u8; 9] = b"PENVSESS\x06";
 const SESSION_SNAPSHOT_V7: &[u8; 9] = b"PENVSESS\x07";
-const SESSION_SNAPSHOT: &[u8; 9] = b"PENVSESS\x08";
+const SESSION_SNAPSHOT_V8: &[u8; 9] = b"PENVSESS\x08";
+const SESSION_SNAPSHOT: &[u8; 9] = b"PENVSESS\x09";
 const SINGLE_SWITCH_SNAPSHOT: &[u8; 9] = b"PENVSWCH\x01";
 const MULTI_SNAPSHOT: &[u8; 9] = b"PENVMULT\x02";
 
@@ -210,11 +211,24 @@ struct SnapshotMetadata {
     variables: HashMap<String, String>,
     macros: HashMap<String, Macro>,
     aliases: HashMap<String, String>,
+    testers: Option<TesterSnapshot>,
 }
+
+struct TesterSnapshot {
+    uart: Vec<(Option<String>, usize)>,
+    led: Vec<(Option<String>, String, u64)>,
+    named_led: Vec<(String, (Option<String>, String, u64))>,
+    led_timeout: u64,
+    log: Option<crate::monitor_log::Capture>,
+}
+
+crate::snapshot::device_state!(TesterSnapshot { uart, led, named_led, led_timeout, log });
 
 fn read_snapshot_metadata(input: &mut impl BufRead) -> Result<Option<SnapshotMetadata>, String> {
     let header = input.fill_buf().map_err(|e| e.to_string())?;
     let version = if header.starts_with(SESSION_SNAPSHOT) {
+        9
+    } else if header.starts_with(SESSION_SNAPSHOT_V8) {
         8
     } else if header.starts_with(SESSION_SNAPSHOT_V7) {
         7
@@ -324,6 +338,10 @@ fn read_snapshot_metadata(input: &mut impl BufRead) -> Result<Option<SnapshotMet
             }
         }
     }
+    let testers = (version >= 9).then(|| {
+        use crate::snapshot::DeviceState;
+        TesterSnapshot::load_state(&mut data).map_err(|error| error.to_string())
+    }).transpose()?;
     let mut variables = HashMap::new();
     while !data.is_empty() {
         let key = read_string(&mut data)?;
@@ -332,7 +350,7 @@ fn read_snapshot_metadata(input: &mut impl BufRead) -> Result<Option<SnapshotMet
             return Err("invalid monitor variable snapshot".into());
         }
     }
-    Ok(Some(SnapshotMetadata { selected, user_state, number_mode, machine_cleared, quantum, cpu_mips, variables, macros, aliases }))
+    Ok(Some(SnapshotMetadata { selected, user_state, number_mode, machine_cleared, quantum, cpu_mips, variables, macros, aliases, testers }))
 }
 
 enum SnapshotPlatform {
@@ -701,18 +719,10 @@ impl Session {
             NumberMode::Decimal => 1,
             NumberMode::Both => 2,
         };
-        let has_user_state = !machine.bus.monitor_user_state.is_empty();
-        let version_has_user_state = has_user_state || number_mode != 0;
         encode(&mut data, self.machine.as_deref().unwrap_or_default())?;
-        if version_has_user_state || self.machine_cleared {
-            data.push(u8::from(self.machine_cleared));
-        }
-        if version_has_user_state {
-            encode(&mut data, &machine.bus.monitor_user_state)?;
-        }
-        if number_mode != 0 {
-            data.push(number_mode);
-        }
+        data.push(u8::from(self.machine_cleared));
+        encode(&mut data, &machine.bus.monitor_user_state)?;
+        data.push(number_mode);
         fn encode_size(data: &mut Vec<u8>, value: usize) -> Result<(), String> {
             if data.len() > MAX_MONITOR_PAYLOAD - 4 {
                 return Err("monitor snapshot exceeds size limit".into());
@@ -721,7 +731,7 @@ impl Session {
             data.extend_from_slice(&value.to_le_bytes());
             Ok(())
         }
-        if version_has_user_state || self.machine_cleared || !self.macros.is_empty() || !self.aliases.is_empty() {
+        {
             let mut macros: Vec<_> = self.macros.iter().collect();
             macros.sort_unstable_by_key(|(name, _)| *name);
             encode_size(&mut data, macros.len())?;
@@ -735,7 +745,7 @@ impl Session {
                 }
             }
         }
-        if version_has_user_state || self.machine_cleared || !self.aliases.is_empty() {
+        {
             let mut aliases: Vec<_> = self.aliases.iter().collect();
             aliases.sort_unstable_by_key(|(name, _)| *name);
             encode_size(&mut data, aliases.len())?;
@@ -744,26 +754,25 @@ impl Session {
                 encode(&mut data, command)?;
             }
         }
+        use crate::snapshot::DeviceState;
+        let mut named_led: Vec<_> = self.named_led_testers.iter()
+            .map(|(name, tester)| (name.clone(), tester.clone())).collect();
+        named_led.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.uart_testers.save_state(&mut data).map_err(|error| error.to_string())?;
+        self.led_testers.save_state(&mut data).map_err(|error| error.to_string())?;
+        named_led.save_state(&mut data).map_err(|error| error.to_string())?;
+        self.led_timeout.save_state(&mut data).map_err(|error| error.to_string())?;
+        crate::monitor_log::save_capture(&mut data).map_err(|error| error.to_string())?;
         for (key, value) in entries {
             encode(&mut data, key)?;
             encode(&mut data, value)?;
         }
+        if data.len() > MAX_MONITOR_PAYLOAD {
+            return Err("monitor snapshot exceeds size limit".into());
+        }
         let previous = self.saved_snapshots.iter().position(|(_, saved)| saved == path);
         let backup = write_snapshot(path, previous.is_some(), |file| {
-            let version = if number_mode != 0 {
-                SESSION_SNAPSHOT
-            } else if has_user_state {
-                SESSION_SNAPSHOT_V7
-            } else if self.machine_cleared {
-                SESSION_SNAPSHOT_V6
-            } else if !self.aliases.is_empty() {
-                SESSION_SNAPSHOT_V5
-            } else if !self.macros.is_empty() {
-                SESSION_SNAPSHOT_V4
-            } else {
-                SESSION_SNAPSHOT_V3
-            };
-            file.write_all(version).map_err(|e| e.to_string())?;
+            file.write_all(SESSION_SNAPSHOT).map_err(|e| e.to_string())?;
             file.write_all(&machine.monitor_quantum.to_le_bytes()).map_err(|e| e.to_string())?;
             let mips = if machine.cpu_less { 0 } else { (machine.bus.monitor_step_hz() / 1_000_000 / u64::from(machine.monitor_cpu_rate_divisor())) as u32 };
             file.write_all(&mips.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -968,7 +977,7 @@ impl Session {
     fn load(&mut self, machine: &mut Machine, path: &Path) -> Result<(), String> {
         let mut input = open_snapshot_input(path)?;
         let result = (|| {
-            let Some(SnapshotMetadata { selected, user_state, number_mode, machine_cleared, quantum, cpu_mips, mut variables, macros, aliases }) =
+            let Some(SnapshotMetadata { selected, user_state, number_mode, machine_cleared, quantum, cpu_mips, mut variables, macros, aliases, testers }) =
                 read_snapshot_metadata(&mut input)?
             else {
                 return machine.read_boot_snapshot(&mut input);
@@ -1021,6 +1030,13 @@ impl Session {
             self.number_mode = number_mode;
             self.macros = macros;
             self.aliases = aliases;
+            if let Some(testers) = testers {
+                self.uart_testers = testers.uart;
+                self.led_testers = testers.led;
+                self.named_led_testers = testers.named_led.into_iter().collect();
+                self.led_timeout = testers.led_timeout;
+                crate::monitor_log::restore_capture(testers.log);
+            }
             Ok(())
         })();
         result.map_err(|e| format!("{}: {e}", path.display()))

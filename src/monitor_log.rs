@@ -1,8 +1,9 @@
 //! Monitor log history and tester capture on the emulation thread.
 use crate::machine::{Machine, Stop};
+use crate::snapshot::{DeviceState, invalid};
 use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{self, Write}, path::Path};
 
-struct Capture {
+pub(crate) struct Capture {
     limit: usize,
     entries: VecDeque<(i8, String)>,
     minimum_level: i8,
@@ -11,9 +12,49 @@ struct Capture {
     revision: u64,
 }
 
+impl DeviceState for Capture {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.limit.save_state(output)?;
+        self.entries.save_state(output)?;
+        self.minimum_level.save_state(output)?;
+        self.dropped.save_state(output)?;
+        self.failing.save_state(output)?;
+        self.revision.save_state(output)
+    }
+
+    fn load_state(input: &mut impl io::Read) -> io::Result<Self> {
+        let limit = usize::load_state(input)?;
+        let entries = VecDeque::load_state(input)?;
+        let minimum_level = i8::load_state(input)?;
+        if !(1..=1_000_000).contains(&limit) || entries.len() > limit
+            || !(-1..=3).contains(&minimum_level)
+        {
+            return Err(invalid("invalid log tester snapshot"));
+        }
+        Ok(Self {
+            limit, entries, minimum_level, dropped: bool::load_state(input)?,
+            failing: Vec::load_state(input)?, revision: u64::load_state(input)?,
+        })
+    }
+}
+
 struct LogPattern {
     text: String,
     regex: Option<regex::Regex>,
+}
+
+impl DeviceState for LogPattern {
+    fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
+        self.text.save_state(output)?;
+        self.regex.is_some().save_state(output)
+    }
+
+    fn load_state(input: &mut impl io::Read) -> io::Result<Self> {
+        let text = String::load_state(input)?;
+        let regex = bool::load_state(input)?.then(|| regex::Regex::new(&text))
+            .transpose().map_err(io::Error::other)?;
+        Ok(Self { text, regex })
+    }
 }
 
 impl LogPattern {
@@ -214,6 +255,14 @@ pub(crate) fn attach(limit: usize) -> Result<(), String> {
         })
     });
     Ok(())
+}
+
+pub(crate) fn save_capture(output: &mut impl Write) -> io::Result<()> {
+    CAPTURE.with_borrow(|capture| capture.save_state(output))
+}
+
+pub(crate) fn restore_capture(capture: Option<Capture>) {
+    CAPTURE.with_borrow_mut(|current| *current = capture);
 }
 
 pub(crate) fn is_command(word: &str) -> bool {

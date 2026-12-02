@@ -120,7 +120,7 @@ macro_rules! scalar_state {
         })+
     };
 }
-scalar_state!(u8, u16, u32, u64, u128, i16, i32);
+scalar_state!(u8, u16, u32, u64, u128, i8, i16, i32);
 
 impl DeviceState for f64 {
     fn save_state(&self, output: &mut impl Write) -> io::Result<()> {
