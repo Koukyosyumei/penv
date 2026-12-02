@@ -2256,6 +2256,13 @@ impl Machine {
 
     pub fn validate_entry(&mut self) -> Result<(), String> {
         for hart in std::iter::once(&mut self.primary).chain(&mut self.secondary) {
+            if let Some(cpu) = &hart.legacy_cpu {
+                let address = cpu.program_counter();
+                if self.bus.cpu_ram64(hart.slot, address, 4).is_none() {
+                    return Err(format!("hart {}: CPU entry outside RAM at {address:#x}", hart.slot));
+                }
+                continue;
+            }
             if let Some(cpu) = &hart.rv64 {
                 cpu.validate(&mut self.bus)?;
                 continue;

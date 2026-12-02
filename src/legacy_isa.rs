@@ -7,6 +7,7 @@ pub(crate) struct Cpu {
     pub(crate) architecture: Architecture,
     pub(crate) pc: u64,
     npc: u32,
+    pub(crate) instruction_little_endian: bool,
     registers: [u64; 32],
     special: [u64; 8],
     stopped_store_pc: Option<u64>,
@@ -18,10 +19,14 @@ impl Cpu {
     pub(crate) fn new(architecture: Architecture, little_endian: bool) -> Self {
         let mut cpu = Self {
             architecture, pc: 0, npc: 4, registers: [0; 32], special: [0; 8],
-            stopped_store_pc: None, retired: 0, block_size: 1,
+            stopped_store_pc: None, retired: 0, block_size: 1, instruction_little_endian: false,
         };
         cpu.special[1] = u64::from(little_endian);
         cpu
+    }
+
+    pub(crate) fn little_endian(&self) -> bool {
+        self.architecture == Architecture::PowerPc64 && self.special[1] & 1 != 0
     }
 
     pub(crate) fn program_counter(&self) -> u64 {
@@ -68,7 +73,12 @@ impl Cpu {
         self.stopped_store_pc = None;
         let bytes = bus.cpu_ram64(slot, self.pc, 4)
             .ok_or_else(|| format!("CPU instruction fetch outside RAM at {:#x}", self.pc))?;
-        let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
+        let bytes = bytes.try_into().unwrap();
+        let instruction = if self.instruction_little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        };
         let previous_hit = bus.gdb_watch_hit;
         if self.architecture == Architecture::Sparc {
             let old_pc = self.pc;
@@ -164,6 +174,7 @@ impl Cpu {
         let wide = self.architecture == Architecture::PowerPc64;
         let big = self.special[1] & 1 == 0;
         let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        let rb = ((word >> 11) & 31) as usize;
         match opcode {
             14 | 15 => self.registers[rd] = base.wrapping_add(displacement << if opcode == 15 { 16 } else { 0 }) & mask,
             24..=29 => {
@@ -187,6 +198,71 @@ impl Cpu {
                 let offset = ((word << 6) as i32 >> 6) as i64 as u64 & !3;
                 next = if word & 2 == 0 { self.pc.wrapping_add(offset) } else { offset };
             }
+            16 => {
+                let displacement = (word & 0xfffc) as i16 as i64 as u64;
+                if self.power_branch_condition(word, mask) {
+                    next = if word & 2 == 0 { self.pc.wrapping_add(displacement) } else { displacement };
+                }
+                if word & 1 != 0 {
+                    self.special[3] = self.pc.wrapping_add(4) & mask;
+                }
+            }
+            19 if matches!(word >> 1 & 1023, 16 | 528) => {
+                let ctr = word >> 1 & 1023 == 528;
+                if ctr && word & (1 << 23) == 0 {
+                    return Err(format!("invalid PowerPC count-register branch at {:#x}", self.pc));
+                }
+                let target = self.special[if ctr { 4 } else { 3 }] & !3;
+                if self.power_branch_condition(word, mask) {
+                    next = target;
+                }
+                if word & 1 != 0 {
+                    self.special[3] = self.pc.wrapping_add(4) & mask;
+                }
+            }
+            30 if wide && word >> 2 & 7 <= 3 => {
+                let shift = (word >> 11 & 31) | (word & 2) << 4;
+                let bound = (word >> 6 & 31) | (word & 32);
+                let select = match word >> 2 & 7 {
+                    0 => u64::MAX >> bound,
+                    1 => u64::MAX << (63 - bound),
+                    2 | 3 if bound > 63 - shift => (u64::MAX >> bound) | (u64::MAX << shift),
+                    2 | 3 => (u64::MAX >> bound) & (u64::MAX << shift),
+                    _ => unreachable!(),
+                };
+                let source = self.registers[rd].rotate_left(shift);
+                let preserve = if word >> 2 & 7 == 3 { self.registers[ra] & !select } else { 0 };
+                self.registers[ra] = preserve | source & select;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[ra], mask);
+                }
+            }
+            31 if matches!(word >> 1 & 1023, 28 | 316 | 444) => {
+                let lhs = self.registers[rd];
+                let rhs = self.registers[rb];
+                self.registers[ra] = match word >> 1 & 1023 {
+                    28 => lhs & rhs,
+                    316 => lhs ^ rhs,
+                    _ => lhs | rhs,
+                } & mask;
+                if word & 1 != 0 {
+                    self.power_record_result(self.registers[ra], mask);
+                }
+            }
+            31 if matches!(word >> 1 & 1023, 339 | 467) => {
+                let spr = (word >> 16 & 31) | (word >> 6 & 0x3e0);
+                let index = match spr {
+                    1 => 5,
+                    8 => 3,
+                    9 => 4,
+                    _ => return Err(format!("unsupported PowerPC SPR {spr} at {:#x}", self.pc)),
+                };
+                if word >> 1 & 1023 == 467 {
+                    self.special[index] = self.registers[rd] & mask;
+                } else {
+                    self.registers[rd] = self.special[index] & mask;
+                }
+            }
             32 | 34 | 36 | 38 | 40 | 44 => {
                 let address = (base.wrapping_add(displacement) & mask)
                     .try_into().map_err(|_| "PowerPC data address exceeds the mapped bus")?;
@@ -206,6 +282,24 @@ impl Cpu {
         }
         self.pc = next & mask;
         Ok(true)
+    }
+
+    fn power_branch_condition(&mut self, word: u32, mask: u64) -> bool {
+        let options = (word >> 21) & 31;
+        let bit = (word >> 16) & 31;
+        let counter_matches = if options & 4 == 0 {
+            self.special[4] = self.special[4].wrapping_sub(1) & mask;
+            (self.special[4] != 0) != (options & 2 != 0)
+        } else {
+            true
+        };
+        let condition = self.special[2] & (1 << (31 - bit)) != 0;
+        counter_matches && (options & 16 != 0 || condition == (options & 8 != 0))
+    }
+
+    fn power_record_result(&mut self, value: u64, mask: u64) {
+        let comparison = if value == 0 { 2 } else if value > mask >> 1 { 8 } else { 4 };
+        self.special[2] = self.special[2] & !(15 << 28) | (comparison | (self.special[5] >> 31 & 1)) << 28;
     }
 
     fn read(&self, bus: &mut Bus, slot: usize, address: u32, width: usize, big: bool) -> Result<u32, String> {

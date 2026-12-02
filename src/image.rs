@@ -255,6 +255,9 @@ fn load_impl(
     let mut header = [0; 52];
     file.read_exact(&mut header)
         .map_err(|e| format!("ELF header: {e}"))?;
+    if !renode_elf_load && slot.is_none() && machine.primary.legacy_cpu.is_some() {
+        return load_legacy(machine, &mut file, length, &header, script_virtual_addresses != Some(false));
+    }
     if header[..7] == *b"\x7fELF\x02\x01\x01" {
         if slot.is_some() && !aarch64 {
             return Err("scoped ARM32 image requires ELF32".into());
@@ -572,6 +575,98 @@ fn half(bytes: &[u8], offset: usize) -> u16 {
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn load_legacy(
+    machine: &mut Machine, file: &mut File, length: u64, ident: &[u8; 52], virtual_addresses: bool,
+) -> Result<(), String> {
+    use crate::gdb_remote::Architecture;
+    let cpu = machine.primary.legacy_cpu.as_ref().expect("legacy ELF target");
+    let (class, endian, architecture) = match cpu.architecture {
+        Architecture::PowerPc => (1, 2, 20),
+        Architecture::PowerPc64 => (2, if cpu.little_endian() { 1 } else { 2 }, 21),
+        Architecture::Sparc => (1, 2, 2),
+        _ => return Err("unsupported legacy ELF architecture".into()),
+    };
+    let little = endian == 1;
+    let read_number = |bytes: &[u8]| {
+        if little {
+            bytes.iter().rev().fold(0u64, |word, byte| word << 8 | u64::from(*byte))
+        } else {
+            bytes.iter().fold(0u64, |word, byte| word << 8 | u64::from(*byte))
+        }
+    };
+    let header_size = if class == 2 { 64 } else { 52 };
+    let section_size = if class == 2 { 56 } else { 32 };
+    let mut header = [0; 64];
+    header[..ident.len()].copy_from_slice(ident);
+    if class == 2 {
+        read_at(file, 52, &mut header[52..])?;
+    }
+    let size_field = if class == 2 { 52 } else { 40 };
+    if &header[..4] != b"\x7fELF" || header[4..7] != [class, endian, 1]
+        || read_number(&header[16..18]) != 2 || read_number(&header[18..20]) != architecture
+        || read_number(&header[20..24]) != 1 || read_number(&header[size_field..size_field + 2]) != header_size
+        || read_number(&header[size_field + 2..size_field + 4]) != section_size
+    {
+        return Err("ELF header does not match the selected CPU".into());
+    }
+    let word = if class == 2 { 8 } else { 4 };
+    let entry = read_number(&header[24..24 + word]);
+    let table = read_number(&header[24 + word..24 + 2 * word]);
+    let count = read_number(&header[size_field + 4..size_field + 6]);
+    if entry & 3 != 0 || table.checked_add(count * section_size).is_none_or(|end| end > length) {
+        return Err("invalid legacy ELF entry or program header table".into());
+    }
+    let mut entry_address = None;
+    let mut segments = Vec::new();
+    for index in 0..count {
+        let mut program = [0; 56];
+        read_at(file, table + index * section_size, &mut program[..section_size as usize])?;
+        match read_number(&program[..4]) {
+            1 => {}
+            2 | 3 => return Err("dynamic ELF executables are unsupported".into()),
+            _ => continue,
+        }
+        let start = if class == 2 { 8 } else { 4 };
+        let field = |index| read_number(&program[start + index * word..start + (index + 1) * word]);
+        let offset = field(0);
+        let virtual_address = field(1);
+        let address = if virtual_addresses { virtual_address } else { field(2) };
+        let file_size = field(3);
+        let memory_size = field(4);
+        let flags = read_number(if class == 2 { &program[4..8] } else { &program[24..28] });
+        if file_size > memory_size || offset.checked_add(file_size).is_none_or(|end| end > length) {
+            return Err(format!("invalid ELF segment {index} file range"));
+        }
+        let load_size = if address == virtual_address { memory_size } else { file_size };
+        let end = address.checked_add(load_size).filter(|&end| class == 2 || end <= 1 << 32)
+            .ok_or_else(|| format!("invalid ELF segment {index} address range"))?;
+        if flags & 1 != 0 && entry.checked_sub(virtual_address)
+            .is_some_and(|delta| delta.checked_add(4).is_some_and(|end| end <= file_size))
+        {
+            entry_address = Some(address + (entry - virtual_address));
+        }
+        if load_size != 0 {
+            segments.push((offset, address, file_size, machine.bus.image_ram_spans(address, end, None)?));
+        }
+    }
+    let entry = entry_address.ok_or("ELF entry is outside executable file-backed segments")?;
+    for (offset, address, file_size, spans) in segments {
+        for span in spans {
+            let destination = machine.bus.memory64(span.start, (span.end - span.start) as usize)
+                .expect("validated RAM span");
+            let copied = (address + file_size).saturating_sub(span.start).min(span.end - span.start) as usize;
+            if copied != 0 {
+                read_at(file, offset + span.start - address, &mut destination[..copied])?;
+            }
+            destination[copied..].fill(0);
+        }
+    }
+    let cpu = machine.primary.legacy_cpu.as_mut().expect("legacy ELF target");
+    cpu.set_pc(entry)?;
+    cpu.instruction_little_endian = little;
+    Ok(())
 }
 
 fn read_at(file: &mut File, offset: u64, bytes: &mut [u8]) -> Result<(), String> {
