@@ -48,9 +48,11 @@ def robot_result(value):
 
 ASSET_ROOT = "https://dl.antmicro.com/projects/renode/"
 SVD_ASSET_ROOT = ASSET_ROOT + "svd/"
-LEGACY_FIRMWARE_PINS = {
-    "versatile--vmlinux-versatile-buildroot--b2f53187e2d5fd0f74e1b0c8922378605052915e":
+LEGACY_ASSET_PINS = {
+    ASSET_ROOT + "versatile--vmlinux-versatile-buildroot--b2f53187e2d5fd0f74e1b0c8922378605052915e":
         (5045140, "cf131e28b1df13f85e7c8a15ae3a5a082b1580f76d5e2bf49bd706ee2ba9d2d6"),
+    ASSET_ROOT + "coverage-tests/main.c":
+        (622, "c3712264fdfb8895d4f40c5a4bec6d7c3b7207b2b9a564268150506331fa52f9"),
 }
 SVD_PINS = {
     "ATSAME70Q21.svd": (6211467, "2906bec73828b9e7eeb6d66d23b612bc07529cfc985242d0fb2effcfa33e26bb"),
@@ -180,8 +182,8 @@ class Endpoint:
         pin = re.search(r"-s_(\d+)-([0-9a-f]{40})$", filename)
         if pin:
             size, digest, hash_data = int(pin[1]), pin[2], hashlib.sha1
-        elif url == ASSET_ROOT + filename and filename in LEGACY_FIRMWARE_PINS:
-            size, digest = LEGACY_FIRMWARE_PINS[filename]
+        elif url in LEGACY_ASSET_PINS:
+            size, digest = LEGACY_ASSET_PINS[url]
             hash_data = hashlib.sha256
         elif url == SVD_ASSET_ROOT + filename and filename in SVD_PINS:
             size, digest = SVD_PINS[filename]
