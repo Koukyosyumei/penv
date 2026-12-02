@@ -123,6 +123,7 @@ impl Thumb {
         }
         self.fp_active = true;
         let base = r[rn];
+        let predicate = self.vector_predicate(r[14]);
         let mut fp = self.fp;
         let mut updated_base = base;
         match transfer {
@@ -158,12 +159,18 @@ impl Thumb {
                 };
                 for lane in 0..4 {
                     let address = address.wrapping_add((lane * width) as u32);
+                    let active = predicate & (1 << (lane * 4)) != 0;
                     if load {
-                        fp[q * 4 + lane] = read_element(self, bus, address, width, high & 0x1000 == 0)?;
-                    } else {
+                        fp[q * 4 + lane] = if active {
+                            read_element(self, bus, address, width, high & 0x1000 == 0)?
+                        } else {
+                            0
+                        };
+                    } else if active {
                         self.data_write(bus, address, width, fp[q * 4 + lane], output)?;
                     }
                 }
+                self.advance_vector_predicate();
             }
             VectorTransfer::GatherScatter {
                 width,
@@ -181,14 +188,19 @@ impl Thumb {
                     for word in 0..words {
                         let address = base.wrapping_add(offset).wrapping_add(4 * word as u32);
                         let index = q * 4 + lane + word;
+                        let active = predicate & (1 << ((lane + word) * 4)) != 0;
                         if load {
-                            fp[index] =
-                                read_element(self, bus, address, width.min(4), high & 0x1000 == 0)?;
-                        } else {
+                            fp[index] = if active {
+                                read_element(self, bus, address, width.min(4), high & 0x1000 == 0)?
+                            } else {
+                                0
+                            };
+                        } else if active {
                             self.data_write(bus, address, width.min(4), fp[index], output)?;
                         }
                     }
                 }
+                self.advance_vector_predicate();
             }
             VectorTransfer::Fpscr { offset, add } => {
                 let address = offset_address(base, offset, add);
@@ -1357,6 +1369,22 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn predicated_vector_store_leaves_inactive_words_unchanged() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        cpu.vpr = 0x88_000f;
+        cpu.write_vector(0, u128::MAX, u16::MAX);
+        let mut bus = Bus::default();
+        bus.map_ram(0x1000, 16).unwrap();
+        let mut registers = [0; 32];
+        registers[0] = 0x1000;
+        let transfer = VectorTransfer::decode(0xed80, 0x1f00).unwrap();
+        cpu.execute_vector_transfer(transfer, 0xed80, 0x1f00, &mut registers, &mut bus, &mut std::io::sink()).unwrap();
+        assert_eq!(bus.memory(0x1000, 16).unwrap(), &[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cpu.vpr, 0xf);
+    }
 
     #[test]
     fn vector_shift_and_conversion_apply_signedness_and_rounding() {
