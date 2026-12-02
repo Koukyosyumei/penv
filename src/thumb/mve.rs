@@ -69,10 +69,10 @@ impl VectorTransfer {
                 });
             }
         }
-        if high & 0xee00 != 0xec00 || low & 0x0f00 != 0x0f00 {
+        if high & 0xee00 != 0xec00 || low & 0x0e00 != 0x0e00 {
             return None;
         }
-        if high & 0x100 == 0 && high & 0x80 != 0 && high & 0x20 == 0 && low & 0x1020 == 0 {
+        if high & 0x100 == 0 && high & 0x80 != 0 && high & 0x20 == 0 && low & 0x1f20 == 0x0f00 {
             let width = match low & 0xf0 {
                 0x00 => 1,
                 0x10 => 2,
@@ -87,20 +87,17 @@ impl VectorTransfer {
                 immediate: None,
             });
         }
-        if high & 0x100 != 0 || high & 0x20 != 0 {
-            let width = if low & 0x1000 != 0 {
-                4
-            } else if high & 8 != 0 {
-                2
-            } else {
-                1
-            };
-            return Some(Self::Contiguous {
-                width,
-                lane_width: 4,
-                offset: (low & 0x7f) * width as u32,
-                add: high & 0x80 != 0,
-            });
+        if high & 0x40 == 0 && high & 0x120 != 0 {
+            let size = (low >> 7) & 3;
+            if matches!(size, 1 | 2) && (high & 8 == 0 || size == 2) {
+                let width = if high & 8 == 0 { 1 } else { 2 };
+                return Some(Self::Contiguous {
+                    width,
+                    lane_width: 1 << size,
+                    offset: (low & 0x7f) * width as u32,
+                    add: high & 0x80 != 0,
+                });
+            }
         }
         None
     }
@@ -141,7 +138,7 @@ impl Thumb {
         let writeback = high & 0x20 != 0;
         let q = (low >> 13) as usize;
         let mut rn = (high & 15) as usize;
-        if matches!(transfer, VectorTransfer::Contiguous { width: 1 | 2, lane_width: 4, .. }) {
+        if matches!(transfer, VectorTransfer::Contiguous { width, lane_width, .. } if width < lane_width) {
             rn &= 7;
         }
         if rn == 15 && !matches!(transfer, VectorTransfer::GatherScatter { immediate: Some(_), .. }) {
@@ -1591,6 +1588,8 @@ mod arithmetic_tests {
         };
         transfer(&mut cpu, 0xed91, 0x9e00);
         assert_eq!(cpu.vector(4), u128::from_le_bytes(bytes));
+        transfer(&mut cpu, 0xed91, 0x0e80);
+        assert_eq!(cpu.vector(0), 0x0007_0006_0005_0004_0003_0002_0001_0000);
         cpu.write_vector(2, 0x100c_00001008_00001004_00001000, u16::MAX);
         transfer(&mut cpu, 0xfdb4, 0x7e00);
         assert_eq!(cpu.vector(3), u128::from_le_bytes(bytes));
