@@ -1579,7 +1579,7 @@ fn load_platform(
                     entry.address()?, entry.name.clone(), ra8,
                 )).map_err(|error| entry.error(&error))?;
             }
-            "GPIOPort.RenesasRA8_GPIO" => map_renesas_gpio(entry, &entries, &mut machine.bus)?,
+            "GPIOPort.RenesasRA6_GPIO" | "GPIOPort.RenesasRA8_GPIO" => map_renesas_gpio(entry, &entries, &mut machine.bus)?,
             "I2C.RenesasRA_IIC" => {
                 let (routes, properties) = renesas_icu_routes(
                     entry, &entries, ["ReceiveIRQ", "TransmitIRQ", "TransmitEndIRQ", "ErrorOrEventIRQ"],
@@ -1618,19 +1618,30 @@ fn load_platform(
                 machine.bus.map_samd5_uart(crate::samd5_uart::Uart::new(entry.address()?, entry.name.clone(), irq))
                     .map_err(|error| entry.error(&error))?;
             }
-            "UART.RenesasRA8M1_SCI" => {
+            "UART.RenesasRA8M1_SCI" | "SCI.RenesasRA6M5_SCI" => {
                 let (routes, properties) = renesas_icu_routes(
                     entry, &entries, ["ReceiveIRQ", "TransmitIRQ", "TransmitEndIRQ"],
                 )?;
-                if let [("frequency", frequency)] = keys_in(entry, &properties, &["frequency"])?.as_slice()
-                    && number(frequency).map_err(|error| entry.error(&error))? > 0
-                {
-                    machine.bus.map_renesas_ra_sci(crate::renesas_ra_sci::Sci::new(
-                        entry.address()?, entry.name.clone(), routes,
-                    )).map_err(|error| entry.error(&error))?;
-                } else {
+                let ra6 = entry.model == "SCI.RenesasRA6M5_SCI";
+                let allowed = if ra6 { &["frequency", "enableManchesterMode", "enableFIFO"][..] }
+                    else { &["frequency"][..] };
+                let fields = keys_in(entry, &properties, allowed)?;
+                let mut frequency = None;
+                for (key, value) in fields {
+                    if key == "frequency" && frequency.is_none() {
+                        frequency = Some(number(value).map_err(|error| entry.error(&error))?);
+                    } else if key == "frequency" || boolean_value(value) != Some(false) {
+                        return Err(entry.error("unsupported or duplicate SCI property"));
+                    }
+                }
+                if !frequency.is_some_and(|value| value > 0) {
                     return Err(entry.error("SCI requires a positive frequency"));
                 }
+                let base = entry.address()?;
+                let name = entry.name.clone();
+                let device = if ra6 { crate::renesas_ra_sci::Sci::new_ra6(base, name, routes) }
+                    else { crate::renesas_ra_sci::Sci::new(base, name, routes) };
+                machine.bus.map_renesas_ra_sci(device).map_err(|error| entry.error(&error))?;
             }
             "Timers.RenesasRA_AGT" => map_renesas_ra_agt(entry, &entries, &mut machine.bus)?,
             "Timers.RenesasRA_GPT" => map_renesas_ra_gpt(entry, &entries, &mut machine.bus)?,
@@ -5607,7 +5618,7 @@ pub(crate) fn validate_repl_python_sources(path: &Path, root: &Path) -> Result<(
 }
 
 fn map_renesas_gpio(entry: &Entry, entries: &[Entry], bus: &mut Bus) -> Result<(), String> {
-    use crate::renesas_ra_gpio::Port;
+    use crate::renesas_ra_gpio::{Family, Port};
     let mut base = None;
     let mut pfs = None;
     for registration in entry.registration_list().ok_or_else(|| entry.error("GPIO requires two windows"))? {
@@ -5649,6 +5660,7 @@ fn map_renesas_gpio(entry: &Entry, entries: &[Entry], bus: &mut Bus) -> Result<(
         number(field("portNumber")?).map_err(|error| entry.error(&error))? as usize,
         number(field("numberOfConnections")?).map_err(|error| entry.error(&error))? as usize,
         outputs,
+        if entry.model == "GPIOPort.RenesasRA6_GPIO" { Family::Ra6 } else { Family::Ra8 },
     ).map_err(|error| entry.error(&error))?;
     bus.map_renesas_gpio(port).map_err(|error| entry.error(&error))
 }

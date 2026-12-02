@@ -1,4 +1,4 @@
-const IRQ_PINS: [&[(usize, usize)]; 12] = [
+const RA8_IRQ_PINS: [&[(usize, usize)]; 12] = [
     &[
         (0, 6),
         (1, 7),
@@ -35,6 +35,26 @@ const IRQ_PINS: [&[(usize, usize)]; 12] = [
     &[(8, 6), (9, 5), (10, 4)],
     &[],
 ];
+
+const RA6_IRQ_PINS: [&[(usize, usize)]; 12] = [
+    &[(0, 6), (1, 7), (2, 8), (4, 9), (5, 10), (6, 11), (8, 12), (9, 13), (10, 14), (15, 13)],
+    &[(0, 2), (1, 1), (4, 1), (5, 0), (10, 3), (11, 4)],
+    &[(2, 3), (3, 2), (5, 1), (6, 0), (12, 3), (13, 2)],
+    &[(1, 6), (2, 5), (4, 9), (5, 8)],
+    &[(0, 0), (1, 5), (2, 4), (3, 14), (4, 15), (8, 7), (9, 6), (10, 5), (11, 4), (14, 9), (15, 8)],
+    &[(1, 11), (2, 12), (5, 14), (6, 15), (11, 15), (12, 14)],
+    &[(15, 7)],
+    &[(6, 7), (7, 8), (8, 11), (9, 10)],
+    &[(2, 3), (3, 2), (4, 1), (6, 0)],
+    &[(5, 8), (6, 9), (7, 10), (8, 11)],
+    &[(8, 6), (9, 5), (10, 4)],
+    &[],
+];
+
+pub(crate) enum Family {
+    Ra6,
+    Ra8,
+}
 
 pub(crate) struct Protection {
     pub(crate) base: u32,
@@ -114,8 +134,13 @@ impl Port {
         port: usize,
         pins: usize,
         outputs: [Option<usize>; 16],
+        family: Family,
     ) -> Result<Self, String> {
-        let mapping = IRQ_PINS.get(port).ok_or("invalid RA8 GPIO port number")?;
+        let mappings = match family {
+            Family::Ra6 => &RA6_IRQ_PINS,
+            Family::Ra8 => &RA8_IRQ_PINS,
+        };
+        let mapping = mappings.get(port).ok_or("invalid Renesas GPIO port number")?;
         if !(1..=16).contains(&pins) {
             return Err("invalid GPIO pin count".into());
         }
@@ -263,7 +288,7 @@ mod tests {
         let mut outputs = [None; 16];
         outputs[6] = Some(7);
         let mut port =
-            Port::new(0, 0x100, "port0".into(), "protect".into(), 0, 14, outputs).unwrap();
+            Port::new(0, 0x100, "port0".into(), "protect".into(), 0, 14, outputs, Family::Ra8).unwrap();
         let mut signals = Vec::new();
 
         protection.write(0x214, 0x40);

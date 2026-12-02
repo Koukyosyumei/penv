@@ -13416,8 +13416,7 @@ impl Bus {
         if N == 1 && let Some(device) = self.renesas_ra_iic.iter_mut().find(|device| device.contains(address)) {
             return Ok(u32::from(device.read(address)));
         }
-        if N == 4 && address & 3 == 0
-            && let Some(device) = self.renesas_ra_sci.iter_mut().find(|uart| uart.contains(address))
+        if let Some(device) = self.renesas_ra_sci.iter_mut().find(|uart| uart.supports_access(address, N))
         {
             return Ok(device.read(address));
         }
@@ -15281,8 +15280,7 @@ impl Bus {
             self.renesas_ra_iic[index].write(address, value as u8, step_hz);
             return Ok(());
         }
-        if width == 4 && address & 3 == 0
-            && let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.contains(address))
+        if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.supports_access(address, width))
         {
             let step_hz = self.step_hz();
             if let Some(byte) = self.renesas_ra_sci[index].write(address, value, step_hz) {
