@@ -88,15 +88,15 @@ fn offset_address(base: u32, offset: u32, add: bool) -> u32 {
     }
 }
 
-fn read_element(bus: &mut Bus, address: u32, width: usize, signed: bool) -> Result<u32, String> {
+fn read_element(cpu: &Thumb, bus: &mut Bus, address: u32, width: usize, signed: bool) -> Result<u32, String> {
     match width {
-        1 => bus
-            .thumb_read::<1>(address)
+        1 => cpu
+            .data_read::<1>(bus, address)
             .map(|v| if signed { v as i8 as i32 as u32 } else { v }),
-        2 => bus
-            .thumb_read::<2>(address)
+        2 => cpu
+            .data_read::<2>(bus, address)
             .map(|v| if signed { v as i16 as i32 as u32 } else { v }),
-        4 => bus.thumb_read::<4>(address),
+        4 => cpu.data_read::<4>(bus, address),
         _ => unreachable!("vector bus beats are at most four bytes"),
     }
 }
@@ -140,10 +140,10 @@ impl Thumb {
                         let shift = (byte % 4) * 8;
                         if load {
                             let mask = u32::MAX >> (32 - width * 8) << shift;
-                            let value = read_element(bus, address, width, false)?;
+                            let value = read_element(self, bus, address, width, false)?;
                             fp[word] = (fp[word] & !mask) | (value << shift);
                         } else {
-                            bus.thumb_write(address, width, fp[word] >> shift, output)?;
+                            self.data_write(bus, address, width, fp[word] >> shift, output)?;
                         }
                     }
                 }
@@ -159,9 +159,9 @@ impl Thumb {
                 for lane in 0..4 {
                     let address = address.wrapping_add((lane * width) as u32);
                     if load {
-                        fp[q * 4 + lane] = read_element(bus, address, width, high & 0x1000 == 0)?;
+                        fp[q * 4 + lane] = read_element(self, bus, address, width, high & 0x1000 == 0)?;
                     } else {
-                        bus.thumb_write(address, width, fp[q * 4 + lane], output)?;
+                        self.data_write(bus, address, width, fp[q * 4 + lane], output)?;
                     }
                 }
             }
@@ -183,9 +183,9 @@ impl Thumb {
                         let index = q * 4 + lane + word;
                         if load {
                             fp[index] =
-                                read_element(bus, address, width.min(4), high & 0x1000 == 0)?;
+                                read_element(self, bus, address, width.min(4), high & 0x1000 == 0)?;
                         } else {
-                            bus.thumb_write(address, width.min(4), fp[index], output)?;
+                            self.data_write(bus, address, width.min(4), fp[index], output)?;
                         }
                     }
                 }
@@ -193,9 +193,9 @@ impl Thumb {
             VectorTransfer::Fpscr { offset, add } => {
                 let address = offset_address(base, offset, add);
                 if load {
-                    self.fpscr = bus.thumb_read::<4>(address)?;
+                    self.fpscr = self.data_read::<4>(bus, address)?;
                 } else {
-                    bus.thumb_write(address, 4, self.fpscr, output)?;
+                    self.data_write(bus, address, 4, self.fpscr, output)?;
                 }
             }
         }

@@ -585,11 +585,11 @@ impl Thumb {
             }
             // FP context is active before the data access can take an exception.
             self.fp_active = true;
-            for value in &mut self.fp[first..first + count] {
+            for register in first..first + count {
                 if load {
-                    *value = bus.thumb_read::<4>(address)?;
+                    self.fp[register] = self.data_read::<4>(bus, address)?;
                 } else {
-                    bus.thumb_write(address, 4, *value, output)?;
+                    self.data_write(bus, address, 4, self.fp[register], output)?;
                 }
                 address = address.wrapping_add(4);
             }
