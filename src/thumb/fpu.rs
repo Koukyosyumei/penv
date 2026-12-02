@@ -923,9 +923,9 @@ impl Thumb {
                 let address = if pre_index { updated } else { start };
                 if do_access {
                     if transfer.read_system {
-                        bus.thumb_write(address, 4, result, output)?;
+                        self.data_write(bus, address, 4, result, output)?;
                     } else {
-                        incoming = bus.thumb_read::<4>(address)?;
+                        incoming = self.data_read::<4>(bus, address)?;
                     }
                 }
                 if writeback {
