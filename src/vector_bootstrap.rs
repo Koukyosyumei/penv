@@ -79,9 +79,9 @@ impl VectorBootstrap {
             (false, 0, false) => u32::MAX,
             _ => avl,
         };
-        if let Some(maximum) = vlmax(kind, self.vlen)
-            .filter(|&max| !preserve || vlmax(self.kind, self.vlen) == Some(max))
-        {
+        // Renode keeps the previous VL for rd=rs1=x0 and clamps it to the
+        // new VLMAX, including the first configuration after reset.
+        if let Some(maximum) = vlmax(kind, self.vlen) {
             self.kind = kind;
             self.length = requested.min(maximum);
         } else {
