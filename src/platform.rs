@@ -3254,6 +3254,10 @@ fn load_platform(
     for (slot, config) in configs.iter().enumerate() {
         configure_rv32_cpu(machine.hart_mut(slot), config, default_vector_mapped,
             external_pmps.get(config.1.name.as_str()).copied())?;
+        if config.1.model == "CPU.IbexRiscV32" {
+            machine.set_riscv_wfi_as_nop(&config.1.name, false)
+                .map_err(|error| config.1.error(&error))?;
+        }
     }
     for (entry, cpu, address, length) in scoped_memory {
         let slot = configs.iter().position(|config| config.1.name == cpu)
