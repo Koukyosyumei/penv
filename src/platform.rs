@@ -892,6 +892,19 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Miscellaneous.OpenTitan_KMAC" => {
+                let mut device = crate::opentitan_kmac::Device::new(entry.name.clone(), entry.address()?);
+                let signals = ["KmacDoneIRQ", "FifoEmptyIRQ", "KmacErrorIRQ", "RecoverableAlert", "FatalAlert"];
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected KMAC output route"))?;
+                    let index = signals.iter().position(|name| *name == signal.trim())
+                        .ok_or_else(|| entry.error("unknown OpenTitan KMAC output"))?;
+                    if device.routes[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate KMAC output route"));
+                    }
+                }
+                machine.bus.map_opentitan_kmac(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_HMAC" => {
                 let mut device = crate::opentitan_hmac::Hmac::new(entry.name.clone(), entry.address()?);
                 for (_, line) in &entry.body {
@@ -5276,13 +5289,13 @@ fn map_opentitan_key_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result
     };
     let rom = properties.remove("romController").ok_or_else(|| entry.error("missing ROM controller"))?;
     let aes = properties.remove("aes").map(str::to_owned);
-    properties.remove("kmac");
+    let kmac = properties.remove("kmac").map(str::to_owned);
     properties.remove("otbn");
     if let Some(name) = properties.keys().next() {
         return Err(entry.error(&format!("unknown key manager property {name}")));
     }
     bus.map_opentitan_key_manager(crate::bus::OpenTitanKeyManagerMapping {
-        name: entry.name.clone(), base: entry.address()?, model: KeyManager::new(material, [0; 32]), rom: rom.into(), aes,
+        name: entry.name.clone(), base: entry.address()?, model: KeyManager::new(material, [0; 32]), rom: rom.into(), aes, kmac,
     }).map_err(|error| entry.error(&error))
 }
 
