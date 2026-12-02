@@ -3057,10 +3057,19 @@ fn load_platform(
                 keys(sensor, &[])?;
                 machine.bus.attach_renesas_icp101xx(target, address, sensor.name.clone())
             } else if sensor.model == "Sensors.ICM20948" {
-                if sensor.body.iter().any(|(_, line)| !line.starts_with("IRQ -> ")) {
-                    return Err(sensor.error("unsupported ICM20948 property"));
-                }
-                machine.bus.attach_renesas_icm20948(target, address, sensor.name.clone())
+                let route = match sensor.body.as_slice() {
+                    [] => None,
+                    [(_, declaration)] => {
+                        let (port, pin) = declaration.split_once("->")
+                            .filter(|(output, _)| output.trim() == "IRQ")
+                            .and_then(|(_, destination)| destination.trim().split_once('@'))
+                            .ok_or_else(|| sensor.error("expected ICM20948 GPIO interrupt route"))?;
+                        let pin = irq_index(pin, 16).map_err(|error| sensor.error(&error))?;
+                        Some((port.trim(), usize::from(pin)))
+                    }
+                    _ => return Err(sensor.error("unsupported ICM20948 property or duplicate IRQ route")),
+                };
+                machine.bus.attach_renesas_icm20948(target, address, sensor.name.clone(), route)
             } else {
                 let ([irq], properties) = renesas_icu_routes(sensor, &entries, ["IRQ"])?;
                 let properties = keys_in(sensor, &properties, &["model"])?;

@@ -8074,9 +8074,29 @@ impl Bus {
             .ok_or("unknown Renesas I²C controller")?.attach_hs3001(address, name)
     }
 
-    pub(crate) fn attach_renesas_icm20948(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
+    pub(crate) fn attach_renesas_icm20948(
+        &mut self, target: &str, address: u8, name: String, route: Option<(&str, usize)>,
+    ) -> Result<(), String> {
+        let gpio = route.map(|(port, pin)| {
+            self.renesas_gpio_base(port).map(|base| (base, pin)).ok_or("unknown ICM20948 IRQ GPIO port")
+        }).transpose()?;
         self.renesas_sensor_bus(target)
-            .ok_or("unknown Renesas I²C controller")?.attach_icm20948(address, name)
+            .ok_or("unknown Renesas I²C controller")?.attach_icm20948(address, name, gpio)
+    }
+
+    fn update_motion_gpio(
+        controller: &crate::renesas_ra_iic::Iic,
+        ports: &mut [crate::renesas_ra_gpio::Port],
+        icu: &mut Option<crate::renesas_ra_icu::Icu>,
+    ) {
+        for (base, pin, level) in controller.motion_gpio_levels() {
+            if let Some(port) = ports.iter_mut().find(|port| port.base == base) {
+                port.set_input(pin, level);
+                if let Some(icu) = icu {
+                    port.sample_irqs(|event, high| icu.set_event(event, high));
+                }
+            }
+        }
     }
 
     pub(crate) fn attach_renesas_ak09916(&mut self, target: &str, address: u8, name: String) -> Result<(), String> {
@@ -15443,7 +15463,9 @@ impl Bus {
         }
         if width == 1 && let Some(index) = self.renesas_ra_iic.iter().position(|device| device.contains(address)) {
             let step_hz = self.step_hz();
-            self.renesas_ra_iic[index].write(address, value as u8, step_hz);
+            let device = &mut self.renesas_ra_iic[index];
+            device.write(address, value as u8, step_hz);
+            Self::update_motion_gpio(device, &mut self.renesas_gpio, &mut self.renesas_ra_icu);
             return Ok(());
         }
         if let Some(index) = self.renesas_ra_sci.iter().position(|uart| uart.supports_access(address, width))
@@ -15453,6 +15475,8 @@ impl Bus {
                 uart.write_all(&[byte]).map_err(BusError::Output)?;
                 let console = self.monitor_log_enabled(1);
                 self.observe_uart_output(TesterPort::RenesasSci(index), &[byte], console);
+            } else if let Some(iic) = self.renesas_ra_sci[index].iic() {
+                Self::update_motion_gpio(iic, &mut self.renesas_gpio, &mut self.renesas_ra_icu);
             }
             return Ok(());
         }

@@ -22,6 +22,7 @@ enum Target {
     MotionSensor {
         name: String,
         sensor: Box<crate::icm20948::Sensor>,
+        gpio: Option<(u32, usize)>,
         select_register: bool,
     },
     PressureSensor {
@@ -201,9 +202,19 @@ impl Iic {
         })
     }
 
-    pub(crate) fn attach_icm20948(&mut self, address: u8, name: String) -> Result<(), String> {
+    pub(crate) fn attach_icm20948(
+        &mut self, address: u8, name: String, gpio: Option<(u32, usize)>,
+    ) -> Result<(), String> {
         self.attach_target(address, Target::MotionSensor {
-            name, sensor: Box::default(), select_register: false,
+            name, sensor: Box::default(), gpio, select_register: false,
+        })
+    }
+
+    pub(crate) fn motion_gpio_levels(&self) -> impl Iterator<Item = (u32, usize, bool)> + '_ {
+        self.devices.values().filter_map(|target| match target {
+            Target::MotionSensor { sensor, gpio: Some((base, pin)), .. } =>
+                Some((*base, *pin, sensor.irq())),
+            _ => None,
         })
     }
 

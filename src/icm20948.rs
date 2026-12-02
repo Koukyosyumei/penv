@@ -105,6 +105,12 @@ impl Sensor {
         self.register = 0;
     }
 
+    pub(crate) fn irq(&self) -> bool {
+        let bank = &self.banks[0];
+        (bank[0x10] & bank[0x19] & 0xf != 0)
+            || (0x11..=0x13).any(|enable| bank[enable] & bank[enable + 9] & 1 != 0)
+    }
+
     pub(crate) fn select(&mut self, register: u8) {
         self.register = register & 0x7f;
     }
