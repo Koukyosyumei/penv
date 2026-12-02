@@ -240,7 +240,6 @@ pub struct Hart {
     slot: usize,
     csr: Csr,
     translations: TranslationCache,
-    external_mmu: Option<Box<external_mmu::ExternalMmu>>,
     thumb: Option<Thumb>,
     zfh: bool,
     zfhmin: bool,
@@ -377,6 +376,7 @@ impl Fault {
                     *address,
                 ),
                 BusError::Output(_)
+                | BusError::ExternalMmuAbort
                 | BusError::AudioOutput(_)
                 | BusError::CommandError(_)
                 | BusError::Python(_) => {
@@ -448,7 +448,6 @@ impl Machine {
                 slot: 0,
                 csr: Csr::default(),
                 translations: TranslationCache::default(),
-                external_mmu: None,
                 thumb: None,
                 zfh: false,
                 zfhmin: false,
@@ -1949,6 +1948,7 @@ impl Machine {
     pub(crate) fn supports_rv32_reverse_execution(&self) -> bool {
         self.gdb_architecture(&[0]) == Some(crate::gdb_remote::Architecture::Rv32)
             && self.secondary.is_empty() && self.bus.supports_rv32_reverse_execution()
+            && self.bus.external_mmu_devices.is_empty()
             && self.inputs.is_empty() && self.replay.is_empty() && self.recorder.is_none()
             && self.profile.is_none() && self.pc_trace.is_none() && self.reset_steps.is_empty()
             && (self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) && self.halt_hooks.is_empty() && self.primary.monitor_hooks.is_empty()
@@ -2173,16 +2173,12 @@ impl Machine {
     pub(crate) fn monitor_external_mmu(
         &mut self, cpu: &str, command: external_mmu::Command,
     ) -> Result<Option<u64>, String> {
-        let hart = self.named_hart(cpu)?;
-        if hart.rv64.is_some() || hart.arm32.is_some() || hart.arm64.is_some()
-            || hart.thumb.is_some() || hart.legacy_cpu.is_some()
-        {
-            return Err("external MMU windows currently require an RV32 CPU".into());
-        }
-        if hart.external_mmu.is_none() && matches!(command, external_mmu::Command::Count) {
+        let slot = self.external_mmu_cpu(cpu)?;
+        let mmu = &mut self.bus.external_mmus[slot];
+        if mmu.is_none() && matches!(command, external_mmu::Command::Count) {
             return Ok(Some(0));
         }
-        if hart.external_mmu.is_none()
+        if mmu.is_none()
             && !matches!(command, external_mmu::Command::Enable(position) if position != external_mmu::Position::None)
         {
             return match command {
@@ -2190,7 +2186,24 @@ impl Machine {
                 _ => Err("External MMU not enabled".into()),
             };
         }
-        hart.external_mmu.get_or_insert_with(Box::default).command(command)
+        mmu.get_or_insert_with(Box::default).command(command)
+    }
+
+    fn external_mmu_cpu(&mut self, cpu: &str) -> Result<usize, String> {
+        let hart = self.named_hart(cpu)?;
+        if hart.rv64.is_some() || hart.arm32.is_some() || hart.arm64.is_some()
+            || hart.thumb.is_some() || hart.legacy_cpu.is_some()
+        {
+            return Err("external MMU windows currently require an RV32 CPU".into());
+        }
+        Ok(hart.slot)
+    }
+
+    pub(crate) fn map_external_mmu(
+        &mut self, name: &str, cpu: &str, base: u32, count: u32,
+    ) -> Result<(), String> {
+        let slot = self.external_mmu_cpu(cpu)?;
+        self.bus.map_external_mmu(name, slot, base, count)
     }
 
     pub(crate) fn monitor_translate_address(
@@ -2211,8 +2224,16 @@ impl Machine {
         }
         if hart.arm64.is_none() && hart.arm32.is_none() && hart.thumb.is_none() {
             let address = u32::try_from(address).map_err(|_| "RV32 address exceeds 32 bits")?;
+            let external = self.bus.external_mmus[slot].as_ref()
+                .is_some_and(|mmu| mmu.position != external_mmu::Position::None);
             return hart.translate(&mut self.bus, address, 1, access).map(|physical| Some(u64::from(physical)))
-                .map_err(|error| error.to_string());
+                .map_err(|error| {
+                    if external && matches!(error, BusError::Page(_)) {
+                        format!("KeywordException: Failed to translate address {address:#x}")
+                    } else {
+                        error.to_string()
+                    }
+                });
         }
         Ok(None)
     }
@@ -2518,6 +2539,15 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for device in &mut self.bus.external_mmu_devices {
+                if !skip.contains(&device.name) {
+                    device.irq.set(false);
+                    device.windows.clear();
+                    if let Some(mmu) = &mut self.bus.external_mmus[device.slot] {
+                        mmu.reset_device(&device.name);
+                    }
+                }
+            }
             self.bus.reset_opentitan_timers(skip);
             self.bus.reset_opentitan_clocks(skip);
             self.bus.reset_opentitan_test_status(skip);
@@ -2795,7 +2825,7 @@ impl Machine {
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !self.python_hooks.is_empty() || !self.rtt_hooks.is_empty() || !self.halt_hooks.is_empty()
             || !self.primary.monitor_hooks.is_empty() || self.pc_trace.is_some() || self.profile.is_some()
-            || self.primary.external_mmu.is_some()
+            || self.bus.external_mmus.iter().any(Option::is_some)
             || !self.reset_steps.is_empty() || !self.button_events.is_empty() || !self.adc_events.is_empty()
             || !self.external_cpus.is_empty() || !self.uart_device_events.is_empty()
             || !self.queued_frame_waits.is_empty() || self.monitor_wall_clock.is_some()
@@ -5046,7 +5076,7 @@ impl Hart {
         }
         use external_mmu::Position;
         let mut translated = address;
-        if let Some(mmu) = &self.external_mmu {
+        if let Some(mmu) = &bus.external_mmus[self.slot] {
             match mmu.position {
                 Position::Replace => return mmu.translate(bus, address, width, permissions),
                 Position::Before => translated = mmu.translate(bus, address, width, permissions)?,
@@ -5065,7 +5095,7 @@ impl Hart {
             )
             .then_some(())
             .ok_or(BusError::Denied(address))?;
-        match self.external_mmu.as_deref() {
+        match bus.external_mmus[self.slot].as_deref() {
             Some(mmu) if mmu.position == Position::After => mmu.translate(bus, physical, width, permissions),
             _ => Ok(physical),
         }
@@ -5714,6 +5744,14 @@ impl Hart {
                 }
             }
             Ok(step) => Ok(step),
+            Err(Fault::Bus(_, BusError::ExternalMmuAbort)) => {
+                self.monitor_halted = true;
+                if bus.suppress_cpu_abort {
+                    Ok(Step::Trap)
+                } else {
+                    Err(BusError::ExternalMmuAbort.to_string())
+                }
+            }
             Err(Fault::Abort(error)) => {
                 self.monitor_halted = true;
                 if bus.suppress_cpu_abort {

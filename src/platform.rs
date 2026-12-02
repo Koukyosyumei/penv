@@ -717,6 +717,7 @@ fn load_platform(
     let mut names = HashSet::new();
     let mut cpus = Vec::new();
     let mut scoped_memory = Vec::new();
+    let mut external_mmus = Vec::new();
     let mut external_pmps = HashMap::new();
     let mut clint = None;
     let mut veer_pics = Vec::new();
@@ -811,6 +812,7 @@ fn load_platform(
                 }
                 cpus.push(entry);
             }
+            "Miscellaneous.ExternalWindowMMU" => external_mmus.push(entry),
             "Miscellaneous.RiscVExternalPMP" => {
                 let cpu = entry
                     .registration
@@ -3497,6 +3499,12 @@ fn load_platform(
         let slot = configs.iter().position(|config| config.1.name == cpu)
             .ok_or_else(|| entry.error(&format!("unknown scoped RAM CPU {cpu:?}")))?;
         machine.bus.map_named_monitor_ram(&entry.name, Some(slot), u64::from(address), length)
+            .map_err(|error| entry.error(&error))?;
+    }
+    for entry in external_mmus {
+        let (cpu, count) = crate::machine::external_mmu::device_properties(&entry.body)
+            .map_err(|error| entry.error(&error))?;
+        machine.map_external_mmu(&entry.name, cpu, entry.address()?, count)
             .map_err(|error| entry.error(&error))?;
     }
     let mut cpu_rate = None;

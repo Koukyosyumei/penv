@@ -30,8 +30,8 @@ pub(crate) enum Field {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ExternalMmu {
-    pub(super) position: Position,
+pub(crate) struct ExternalMmu {
+    pub(crate) position: Position,
     next_id: u64,
     windows: Vec<Window>,
 }
@@ -44,10 +44,25 @@ struct Window {
     end: u64,
     addend: u64,
     privileges: u8,
+    owner: Option<String>,
 }
 
 impl ExternalMmu {
-    pub(super) fn command(&mut self, command: Command) -> Result<Option<u64>, String> {
+    pub(crate) fn allocate_device(&mut self, owner: &str, count: u32) -> Result<Vec<u64>, String> {
+        self.next_id.checked_add(u64::from(count)).ok_or("external MMU window IDs exhausted")?;
+        self.position = Position::Replace;
+        (0..count).map(|_| {
+            let id = self.command(Command::Acquire(7))?.expect("acquiring a window returns an ID");
+            self.window_mut(id)?.owner = Some(owner.to_owned());
+            Ok(id)
+        }).collect()
+    }
+
+    pub(crate) fn reset_device(&mut self, owner: &str) {
+        self.windows.retain(|window| window.owner.as_deref() != Some(owner));
+    }
+
+    pub(crate) fn command(&mut self, command: Command) -> Result<Option<u64>, String> {
         if let Command::Enable(position) = command {
             self.position = position;
             return Ok(None);
@@ -110,7 +125,7 @@ impl ExternalMmu {
             .ok_or_else(|| format!("CpuAbortException: Failed to find external MMU window with ID {id}"))
     }
 
-    pub(super) fn translate(
+    pub(crate) fn translate(
         &self, bus: &crate::bus::Bus, address: u32, width: usize, access: u8,
     ) -> Result<u32, BusError> {
         let start = u64::from(address);
@@ -139,6 +154,17 @@ impl ExternalMmu {
                     eprintln!("{message}");
                 }
             }
+            if let Some(owner) = window.and_then(|window| window.owner.as_deref()) {
+                let message = format!("{owner}: MMU fault occured. Setting the IRQ");
+                crate::monitor_log::record(0, &message);
+                if bus.monitor_log_enabled(0) {
+                    eprintln!("{message}");
+                }
+                if let Some(device) = bus.external_mmu_devices.iter().find(|device| device.name == owner) {
+                    device.irq.set(true);
+                }
+                return Err(BusError::ExternalMmuAbort);
+            }
         }
         Err(BusError::Page(address))
     }
@@ -146,10 +172,52 @@ impl ExternalMmu {
 
 fn aligned_address(address: u64, maximum: u64) -> Result<u64, String> {
     if address > maximum {
-        return Err(format!("external MMU window address {address:#x} exceeds the CPU address space"));
+        return Err("KeywordException: Address is outside of the possible range.".into());
     }
     if !address.is_multiple_of(4096) {
         return Err(format!("CpuAbortException: MMU ranges must be aligned to the page size (0x1000), the address {address:#x} is not."));
     }
     Ok(address)
+}
+
+pub(crate) struct Device {
+    pub(crate) name: String,
+    pub(crate) base: u32,
+    pub(crate) slot: usize,
+    pub(crate) windows: Vec<u64>,
+    pub(crate) irq: std::cell::Cell<bool>,
+}
+
+pub(crate) fn device_properties<S>(properties: &[(S, String)]) -> Result<(&str, u32), String> {
+    let mut cpu = None;
+    let mut count = None;
+    for (_, property) in properties {
+        match property.split_once(':').map(|(key, value)| (key.trim(), value.trim())) {
+            Some(("cpu", value)) if cpu.is_none() && !value.is_empty() => cpu = Some(value),
+            Some(("numberOfWindows", value)) if count.is_none() => {
+                count = Some(crate::parse_address(value)?);
+            }
+            _ => return Err(format!("unsupported external MMU property {property:?}")),
+        }
+    }
+    let count = count.filter(|count| *count <= 256).ok_or("expected external MMU window count in 0..=256")?;
+    Ok((cpu.ok_or("missing external MMU CPU")?, count))
+}
+
+impl Device {
+    pub(crate) const SIZE: u32 = 0x1000;
+
+    pub(crate) fn offset(&self, address: u32) -> Option<u32> {
+        address.checked_sub(self.base).filter(|offset| *offset < Self::SIZE)
+    }
+
+    pub(crate) fn register(&self, offset: u32) -> Option<(u64, Field)> {
+        if !offset.is_multiple_of(4) {
+            return None;
+        }
+        let field = [Field::Start, Field::End, Field::Addend, Field::Privileges]
+            .get((offset / 0x400) as usize).copied()?;
+        let id = *self.windows.get(((offset % 0x400) / 4) as usize)?;
+        Some((id, field))
+    }
 }

@@ -10,7 +10,7 @@ mod arm32_snapshot;
 
 use std::{
     alloc::{Layout, alloc_zeroed},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     fs::File,
@@ -119,6 +119,7 @@ pub enum BusError {
     Denied(u32),
     SlaveFault(u32),
     Page(u32),
+    ExternalMmuAbort,
     Misaligned(u32, usize),
     Output(io::Error),
     AudioOutput(io::Error),
@@ -148,6 +149,7 @@ impl fmt::Display for BusError {
                 write!(f, "unmapped RAM access at {address:#010x} ({width} bytes)")
             }
             Self::Command(address, _) => write!(f, "peripheral CommandError at {address:#010x}"),
+            Self::ExternalMmuAbort => write!(f, "Mmu fault occured. This must be handled properly"),
             Self::AddressError(address) => write!(
                 f,
                 "Bus access failed with error: AddressError at {address:#010x}"
@@ -613,6 +615,8 @@ crate::snapshot::device_state!(ArmStm32UartRoute { base, slot, irq, dma, request
 
 #[derive(Default)]
 pub struct Bus {
+    pub(crate) external_mmus: [Option<Box<crate::machine::external_mmu::ExternalMmu>>; crate::machine::MAX_HARTS],
+    pub(crate) external_mmu_devices: Vec<crate::machine::external_mmu::Device>,
     monitor_log_level: Option<i8>,
     pub(crate) guest_access: Option<(usize, u32)>,
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
@@ -4052,6 +4056,11 @@ impl Bus {
     }
 
     fn peripheral_overlaps(&self, start: u64, end: u64) -> bool {
+        if self.external_mmu_devices.iter().any(|device| {
+            overlaps_range(start, end, device.base, crate::machine::external_mmu::Device::SIZE)
+        }) {
+            return true;
+        }
         if self.stm32l0_power.as_ref().is_some_and(|power| {
             overlaps_range(start, end, power.base, crate::stm32l0_power::Stm32l0Power::SIZE)
         }) {
@@ -4781,6 +4790,25 @@ impl Bus {
             return Err("invalid or overlapping Mi-V UART".into());
         }
         self.miv_uart = Some(crate::uart::MiVUart::new(base, name.to_owned()));
+        Ok(())
+    }
+
+    pub(crate) fn map_external_mmu(
+        &mut self, name: &str, slot: usize, base: u32, count: u32,
+    ) -> Result<(), String> {
+        use crate::machine::external_mmu::Device;
+        let start = u64::from(base);
+        let end = start + u64::from(Device::SIZE);
+        if base % 4 != 0 || end > 1 << 32 || self.overlaps(start, end)
+            || self.external_mmu_devices.iter().any(|device| device.name == name)
+        {
+            return Err(format!("invalid or overlapping external MMU device {name:?} at {base:#x}"));
+        }
+        let windows = self.external_mmus[slot].get_or_insert_with(Box::default)
+            .allocate_device(name, count)?;
+        self.external_mmu_devices.push(Device {
+            name: name.to_owned(), base, slot, windows, irq: Cell::new(false),
+        });
         Ok(())
     }
 
@@ -6951,6 +6979,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.external_mmu_devices.iter().find(|device| device.name == bare) {
+            return (offset < crate::machine::external_mmu::Device::SIZE).then(|| device.base + offset);
+        }
         let system_device = self.apollo4_power.iter().map(|(base, name, _)| (base, name, crate::apollo4_power::Power::SIZE))
             .chain(self.apollo4_security.iter().map(|(base, name, _)| (base, name, crate::apollo4_security::Security::SIZE)))
             .chain(self.apollo4_watchdogs.iter().map(|(base, name, _)| (base, name, crate::apollo4_watchdog::Watchdog::SIZE)))
@@ -7498,6 +7529,7 @@ impl Bus {
             return Ok(());
         }
         if self.andes_watchdogs.iter().any(|watchdog| watchdog.name == name)
+            || self.external_mmu_devices.iter().any(|device| device.name == name)
             || self.andes_pit.iter().any(|pit| pit.name == name)
             || self.apollo4_security.iter().any(|(_, target, _)| target == name)
             || self.apollo4_ioms.iter().any(|iom| iom.has_log_target(name))
@@ -12520,6 +12552,16 @@ impl Bus {
     }
 
     fn read_mapped<const N: usize>(&mut self, address: u32) -> Result<u32, BusError> {
+        if N == 4 && let Some((device, offset)) = self.external_mmu_devices.iter()
+            .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return match device.register(offset) {
+                Some((id, field)) => self.external_mmus[device.slot].as_mut().unwrap()
+                    .command(crate::machine::external_mmu::Command::Get(id, field))
+                    .map(|value| value.unwrap_or(0) as u32).map_err(|error| BusError::Output(io::Error::other(error))),
+                None => Ok(0),
+            };
+        }
         if !self.veer_pics.is_empty()
             && let Some((pic, offset)) = self.veer_pics.iter()
                 .filter(|pic| self.guest_access.is_none_or(|(hart, _)| pic.hart == hart))
@@ -14060,6 +14102,16 @@ impl Bus {
         uart: &mut impl Write,
         writer: Option<usize>,
     ) -> Result<(), BusError> {
+        if width == 4 && let Some((device, offset)) = self.external_mmu_devices.iter()
+            .find_map(|device| device.offset(address).map(|offset| (device, offset)))
+        {
+            return match device.register(offset) {
+                Some((id, field)) => self.external_mmus[device.slot].as_mut().unwrap()
+                    .command(crate::machine::external_mmu::Command::Set(id, field, value.into()))
+                    .map(|_| ()).map_err(|error| BusError::Output(io::Error::other(error))),
+                None => Ok(()),
+            };
+        }
         if width == 4 && let Some((index, offset)) = self.virtio_block.iter().enumerate()
             .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset)))
         {

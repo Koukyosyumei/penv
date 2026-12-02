@@ -1105,6 +1105,7 @@ enum Action {
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
     ArmGpioLedOverlay(String, Vec<(String, u8)>),
     RamOverlay(Vec<(String, Option<String>, u64, u32)>),
+    ExternalMmuOverlay(String, String, u32, u32),
     ExternalPmpOverlay(String, String, usize),
     CreateRv64Switch(String),
     ConnectRv64Switch(String, String, Option<String>),
@@ -2691,6 +2692,9 @@ fn run_commands<'a>(
                 session.named_machines.generated.extend(boot.generated_repl);
                 Ok(None)
             }
+            Action::ExternalMmuOverlay(name, cpu, address, count) => {
+                machine.map_external_mmu(name, cpu, *address, *count).map(|()| None)
+            }
             Action::RamOverlay(entries) => {
                 let regions = entries.iter().map(|(name, cpu, address, size)| {
                     let hart = cpu.as_deref().map(|cpu| machine.monitor_bus_hart(cpu)).transpose()?;
@@ -2865,6 +2869,8 @@ fn run_commands<'a>(
                 let name = target.trim_start_matches("sysbus.");
                 let value = machine.bus.veer_pics.iter().find(|pic| pic.name == name).map(|pic| pic.interrupt())
                     .or_else(|| machine.bus.andes_watchdog_irq(target))
+                    .or_else(|| machine.bus.external_mmu_devices.iter()
+                        .find(|device| device.name == name).map(|device| device.irq.get()))
                     .ok_or_else(|| format!("unknown IRQ output {target:?}"))?;
                 writeln!(output.reply(), "{}", if value { "True" } else { "False" })
                     .map(|()| None).map_err(|error| error.to_string())
@@ -6238,6 +6244,12 @@ fn symbol_context(token: &str) -> Result<String, String> {
 
 fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
     let entries = crate::repl_parser::parse_inline(source, root)?;
+    if let [entry] = entries.as_slice() && entry.model == "Miscellaneous.ExternalWindowMMU" {
+        use crate::machine::external_mmu::{Device, device_properties};
+        let (cpu, count) = device_properties(&entry.body)?;
+        let address = entry.sized_sysbus_address(Device::SIZE)?;
+        return Ok(Action::ExternalMmuOverlay(entry.name.clone(), cpu.to_owned(), address, count));
+    }
     if let [slave] = entries.as_slice() && slave.model == "Mocks.DummySPISlave" && slave.body.is_empty() {
         let (parent, chip) = slave.registration.as_deref().and_then(|registration| registration.split_once(' '))
             .ok_or("SPI slave requires a parent and chip select")?;
