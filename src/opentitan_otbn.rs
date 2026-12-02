@@ -1,3 +1,5 @@
+use crate::pseudorandom::Sequence;
+
 pub(crate) struct Device {
     pub name: String,
     pub base: u32,
@@ -12,6 +14,7 @@ pub(crate) struct Device {
     errors: u32,
     retired: u32,
     command: Option<(Command, u128)>,
+    random: Sequence,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +43,7 @@ impl Device {
             errors: 0,
             retired: 0,
             command: None,
+            random: Sequence::new(1),
         }
     }
 
@@ -145,6 +149,8 @@ impl Device {
     fn execute(&mut self) {
         let mut pc = 0u32;
         let mut regs = [0u32; 32];
+        let mut core = WideCore::default();
+        let mut call_stack = Vec::with_capacity(8);
         self.retired = 0;
         self.errors = 0;
         for _ in 0..1_000_000 {
@@ -156,13 +162,20 @@ impl Device {
                 self.retired += 1;
                 return;
             }
-            match scalar(
-                insn,
-                &mut pc,
-                &mut regs,
-                &mut self.data,
-                &mut self.data_written,
-            ) {
+            let previous_pc = pc;
+            let result = if matches!(insn & 127, 0x0b | 0x2b | 0x3b | 0x7b | 0x73) {
+                core.step(insn, &mut pc, &mut regs, self)
+            } else {
+                scalar(
+                    insn,
+                    &mut pc,
+                    &mut regs,
+                    &mut call_stack,
+                    &mut self.data,
+                    &mut self.data_written,
+                )
+            };
+            match result.and_then(|()| core.finish_iteration(previous_pc, &mut pc)) {
                 Ok(()) => self.retired += 1,
                 Err(error) => {
                     self.errors |= error;
@@ -182,18 +195,34 @@ fn scalar(
     insn: u32,
     pc: &mut u32,
     regs: &mut [u32; 32],
+    call_stack: &mut Vec<u32>,
     data: &mut [u32; 1024],
     data_written: &mut [bool; 1024],
 ) -> Result<(), u32> {
     let opcode = insn & 127;
     let funct = (insn >> 12) & 7;
     let rd = ((insn >> 7) & 31) as usize;
-    let a = regs[((insn >> 15) & 31) as usize];
-    let b = regs[((insn >> 20) & 31) as usize];
+    let rs1 = ((insn >> 15) & 31) as usize;
+    let rs2 = ((insn >> 20) & 31) as usize;
+    let a = if rs1 == 1 && matches!(opcode, 0x03 | 0x13 | 0x23 | 0x33 | 0x63 | 0x67) {
+        call_stack.pop().ok_or(4u32)?
+    } else {
+        regs[rs1]
+    };
+    let b = if rs2 == 1 && matches!(opcode, 0x23 | 0x33 | 0x63) {
+        if rs1 == 1 {
+            a
+        } else {
+            call_stack.pop().ok_or(4u32)?
+        }
+    } else {
+        regs[rs2]
+    };
     let imm = (insn as i32 >> 20) as u32;
     let mut next = pc.wrapping_add(4);
     let result = match opcode {
         0x37 => insn & 0xffff_f000,
+        0x17 => pc.wrapping_add(insn & 0xffff_f000),
         0x13 | 0x33 => {
             let rhs = if opcode == 0x13 { imm } else { b };
             match funct {
@@ -217,8 +246,17 @@ fn scalar(
             *pc = next;
             return Ok(());
         }
-        0x63 if funct == 0 || funct == 1 => {
-            if (a == b) == (funct == 0) {
+        0x63 => {
+            let taken = match funct {
+                0 => a == b,
+                1 => a != b,
+                4 => (a as i32) < (b as i32),
+                5 => (a as i32) >= (b as i32),
+                6 => a < b,
+                7 => a >= b,
+                _ => return Err(8),
+            };
+            if taken {
                 let offset = ((insn >> 31) << 12)
                     | ((insn & 0x80) << 4)
                     | ((insn >> 20) & 0x7e0)
@@ -244,9 +282,320 @@ fn scalar(
         }
         _ => return Err(8),
     };
-    if rd != 0 {
+    if rd == 1 {
+        if call_stack.len() == 8 {
+            return Err(4);
+        }
+        call_stack.push(result);
+    } else if rd != 0 {
         regs[rd] = result;
     }
     *pc = next;
     Ok(())
+}
+
+type Wide = [u64; 4];
+
+#[derive(Default)]
+struct WideCore {
+    registers: [Wide; 32],
+    special: [Wide; 8],
+    flags: [u8; 2],
+    loops: Vec<HardwareLoop>,
+}
+
+struct HardwareLoop {
+    start: u32,
+    end: u32,
+    iterations: u32,
+}
+
+fn arithmetic(a: Wide, b: Wide, subtract: bool, mut carry: bool) -> (Wide, bool) {
+    let result = std::array::from_fn(|i| {
+        let (word, overflow) = if subtract {
+            a[i].borrowing_sub(b[i], carry)
+        } else {
+            a[i].carrying_add(b[i], carry)
+        };
+        carry = overflow;
+        word
+    });
+    (result, carry)
+}
+
+fn shift(value: Wide, bits: u32, right: bool) -> Wide {
+    if bits >= 256 {
+        return [0; 4];
+    }
+    let words = (bits / 64) as usize;
+    let rem = bits % 64;
+    std::array::from_fn(|i| {
+        if right {
+            let lo = value.get(i + words).copied().unwrap_or(0);
+            let hi = value.get(i + words + 1).copied().unwrap_or(0);
+            (lo >> rem) | if rem == 0 { 0 } else { hi << (64 - rem) }
+        } else {
+            let lo = i.checked_sub(words).map_or(0, |j| value[j]);
+            let hi = i.checked_sub(words + 1).map_or(0, |j| value[j]);
+            (lo << rem) | if rem == 0 { 0 } else { hi >> (64 - rem) }
+        }
+    })
+}
+
+fn flags(value: Wide, carry: bool) -> u8 {
+    u8::from(carry)
+        | (((value[3] >> 63) as u8) << 1)
+        | (((value[0] & 1) as u8) << 2)
+        | (u8::from(value == [0; 4] && !carry) << 3)
+}
+
+impl WideCore {
+    fn finish_iteration(&mut self, pc: u32, next: &mut u32) -> Result<(), u32> {
+        let Some(current) = self.loops.last_mut() else {
+            return Ok(());
+        };
+        if current.end == pc {
+            if *next != pc.wrapping_add(4) {
+                return Err(16);
+            }
+            current.iterations -= 1;
+            if current.iterations == 0 {
+                self.loops.pop();
+            } else {
+                *next = current.start;
+            }
+        }
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        insn: u32,
+        pc: &mut u32,
+        regs: &mut [u32; 32],
+        device: &mut Device,
+    ) -> Result<(), u32> {
+        let funct = (insn >> 12) & 7;
+        let rd = ((insn >> 7) & 31) as usize;
+        let rs1 = ((insn >> 15) & 31) as usize;
+        let rs2 = ((insn >> 20) & 31) as usize;
+        let group = (insn >> 31) as usize;
+        let a = self.registers[rs1];
+        let b = self.registers[rs2];
+        let shifted = shift(b, ((insn >> 25) & 31) * 8, insn & (1 << 30) != 0);
+        match (insn & 127, funct) {
+            (0x0b, 0) => {
+                let mask = 1 << ((insn >> 25) & 3);
+                self.registers[rd] = if self.flags[group] & mask != 0 { a } else { b };
+            }
+            (0x0b, 1 | 3) => {
+                let (value, borrow) =
+                    arithmetic(a, b, true, funct == 3 && self.flags[group] & 1 != 0);
+                self.flags[group] = flags(value, borrow);
+            }
+            (0x0b, 4 | 5) => {
+                let register = regs[rs2] as usize;
+                let postincrement = (insn >> 7) & 3;
+                if register >= 32 || postincrement == 3 {
+                    return Err(8);
+                }
+                let offset = (((insn as i32 >> 25) << 3) | ((insn >> 9) & 7) as i32) * 32;
+                let address = regs[rs1].wrapping_add_signed(offset);
+                if address & 31 != 0 {
+                    return Err(1);
+                }
+                let index = word_index(address).ok_or(1u32)?;
+                let data = &mut device.data[index..index + 8];
+                if funct == 4 {
+                    self.registers[register] = std::array::from_fn(|i| {
+                        u64::from(data[i * 2]) | u64::from(data[i * 2 + 1]) << 32
+                    });
+                } else {
+                    for (part, word) in data.chunks_exact_mut(2).zip(self.registers[register]) {
+                        part[0] = word as u32;
+                        part[1] = (word >> 32) as u32;
+                    }
+                    device.data_written[index..index + 8].fill(true);
+                }
+                if postincrement == 1 && rs2 != 0 {
+                    regs[rs2] += 1;
+                } else if postincrement == 2 && rs1 != 0 {
+                    regs[rs1] = regs[rs1].wrapping_add(32);
+                }
+            }
+            (0x0b, 6) if group == 0 => self.registers[rd] = a,
+            (0x0b, 6) => {
+                let source = regs[rs1] as usize;
+                let target = regs[rs2] as usize;
+                let postincrement = (insn >> 9) & 1 | ((insn >> 7) & 1) << 1;
+                if source >= 32 || target >= 32 || postincrement == 3 {
+                    return Err(8);
+                }
+                self.registers[target] = self.registers[source];
+                if postincrement == 1 && rs1 != 0 {
+                    regs[rs1] += 1;
+                } else if postincrement == 2 && rs2 != 0 {
+                    regs[rs2] += 1;
+                }
+            }
+            (0x0b, 7) => {
+                let index = ((insn >> 20) & 255) as usize;
+                if index >= self.special.len() {
+                    return Err(8);
+                }
+                if group == 0 {
+                    self.registers[rd] = if matches!(index, 1 | 2) {
+                        std::array::from_fn(|_| {
+                            u64::from_le_bytes(std::array::from_fn(|_| device.random.next() as u8))
+                        })
+                    } else {
+                        self.special[index]
+                    };
+                } else if matches!(index, 0 | 3) {
+                    self.special[index] = a;
+                }
+            }
+            (0x2b, 0..=5) => {
+                let subtract = match funct {
+                    4 | 5 => insn & (1 << 30) != 0,
+                    _ => funct & 1 != 0,
+                };
+                let rhs = if funct == 4 {
+                    [u64::from((insn >> 20) & 1023), 0, 0, 0]
+                } else {
+                    shifted
+                };
+                let (mut value, carry) = arithmetic(
+                    a,
+                    rhs,
+                    subtract,
+                    matches!(funct, 2 | 3) && self.flags[group] & 1 != 0,
+                );
+                if funct == 5 {
+                    let modulus = self.special[0];
+                    if subtract && carry {
+                        value = arithmetic(value, modulus, false, false).0;
+                    } else if !subtract {
+                        let (reduced, borrow) = arithmetic(value, modulus, true, false);
+                        if carry || !borrow {
+                            value = reduced;
+                        }
+                    }
+                } else {
+                    self.flags[group] = flags(value, carry);
+                }
+                self.registers[rd] = value;
+            }
+            (0x7b, 0 | 1) => {
+                let iterations = if funct == 0 {
+                    regs[rs1]
+                } else {
+                    ((rs1 as u32) << 5) | rd as u32
+                };
+                if iterations == 0
+                    || self.loops.len() == 8
+                    || self.loops.last().is_some_and(|current| current.end == *pc)
+                {
+                    return Err(16);
+                }
+                self.loops.push(HardwareLoop {
+                    start: *pc + 4,
+                    end: *pc + ((insn >> 20) + 1) * 4,
+                    iterations,
+                });
+            }
+            (0x7b, 3 | 7) => {
+                let amount = ((insn >> 25) << 1) | ((insn >> 14) & 1);
+                let upper = shift(a, 256 - amount, false);
+                let lower = shift(b, amount, true);
+                self.registers[rd] = std::array::from_fn(|i| upper[i] | lower[i]);
+            }
+            (0x7b, 2 | 4..=6) => {
+                let value = std::array::from_fn(|i| match funct {
+                    2 => a[i] & shifted[i],
+                    4 => a[i] | shifted[i],
+                    5 => !shifted[i],
+                    _ => a[i] ^ shifted[i],
+                });
+                self.registers[rd] = value;
+                self.flags[group] = flags(value, funct == 5);
+            }
+            (0x3b, _) => self.multiply(insn, rd, a, b, group),
+            (0x73, 1 | 2) => {
+                let address = insn >> 20;
+                let old = match address {
+                    0x7c0 | 0x7c1 => u32::from(self.flags[(address & 1) as usize]),
+                    0x7c8 => u32::from(self.flags[0] | self.flags[1] << 4),
+                    0x7d0..=0x7d7 => {
+                        (self.special[0][((address & 7) / 2) as usize] >> ((address & 1) * 32))
+                            as u32
+                    }
+                    0x7d8 => 0,
+                    0xfc0 | 0xfc1 => device.random.next() as u32,
+                    _ => return Err(8),
+                };
+                let value = if funct == 1 {
+                    regs[rs1]
+                } else {
+                    old | regs[rs1]
+                };
+                if funct == 1 || rs1 != 0 {
+                    match address {
+                        0x7c0 | 0x7c1 => self.flags[(address & 1) as usize] = value as u8 & 15,
+                        0x7c8 => self.flags = [value as u8 & 15, (value >> 4) as u8 & 15],
+                        0x7d0..=0x7d7 => {
+                            let word = &mut self.special[0][((address & 7) / 2) as usize];
+                            let shift = (address & 1) * 32;
+                            *word = (*word & !(u64::from(u32::MAX) << shift))
+                                | (u64::from(value) << shift);
+                        }
+                        _ => {}
+                    }
+                }
+                if rd != 0 {
+                    regs[rd] = old;
+                }
+            }
+            _ => return Err(8),
+        }
+        *pc += 4;
+        Ok(())
+    }
+
+    fn multiply(&mut self, insn: u32, rd: usize, a: Wide, b: Wide, group: usize) {
+        let product =
+            u128::from(a[((insn >> 25) & 3) as usize]) * u128::from(b[((insn >> 27) & 3) as usize]);
+        let shifted = shift(
+            [product as u64, (product >> 64) as u64, 0, 0],
+            ((insn >> 13) & 3) * 64,
+            false,
+        );
+        let accumulator = if insn & (1 << 12) != 0 {
+            [0; 4]
+        } else {
+            self.special[3]
+        };
+        let (value, carry) = arithmetic(shifted, accumulator, false, false);
+        match (insn >> 29) & 3 {
+            0 => self.special[3] = value,
+            1 => {
+                self.special[3] = value;
+                self.registers[rd] = value;
+                self.flags[group] = flags(value, carry);
+            }
+            half => {
+                let upper = half == 3;
+                let index = usize::from(upper) * 2;
+                self.registers[rd][index..index + 2].copy_from_slice(&value[..2]);
+                self.special[3] = [value[2], value[3], 0, 0];
+                let old = self.flags[group];
+                let zero = u8::from(value[..2] == [0, 0]) << 3;
+                self.flags[group] = if upper {
+                    (old & 5) | (((value[1] >> 63) as u8) << 1) | (old & zero)
+                } else {
+                    (old & 3) | (((value[0] & 1) as u8) << 2) | zero
+                };
+            }
+        }
+    }
 }
