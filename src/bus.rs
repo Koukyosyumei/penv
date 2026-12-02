@@ -534,6 +534,7 @@ pub struct Bus {
     pub(crate) rv64_plic_name: Option<String>,
     rv64_reservations: [Option<Reservation64>; crate::machine::MAX_HARTS],
     constant_mmio: Vec<ConstantMmio>,
+    pub(crate) opentitan_flash: Vec<crate::opentitan_flash::Controller>,
     opentitan_sram: Vec<crate::opentitan_sram::Controller>,
     pub(crate) opentitan_rom: Vec<crate::opentitan_rom::Controller>,
     translated_peripherals: Vec<crate::bus_translation::Registration>,
@@ -2077,6 +2078,23 @@ impl Bus {
         self.translated_peripherals.iter_mut().find_map(|device| {
             device.write(address, width, value, self.translations_enabled)
         })
+    }
+
+    pub(crate) fn map_opentitan_flash(&mut self, device: crate::opentitan_flash::Controller) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_flash::Controller::SIZE)?;
+        self.opentitan_flash.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_flash_interrupts(&mut self, index: usize) {
+        let flash = &self.opentitan_flash[index];
+        let active = flash.active_interrupts();
+        for (bit, route) in flash.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, active & (1 << bit) != 0);
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_sram(&mut self, device: crate::opentitan_sram::Controller) -> Result<(), String> {
@@ -4309,6 +4327,7 @@ impl Bus {
                 .command_error_peripherals
                 .iter()
                 .any(|device| overlaps_range(start, end, device.base, device.size))
+            || self.opentitan_flash.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_flash::Controller::SIZE))
             || self.opentitan_sram.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_sram::Controller::SIZE))
             || self.opentitan_rom.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_rom::Controller::SIZE))
             || self.constant_mmio.iter().any(|peripheral| {
@@ -6082,6 +6101,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_flash.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_flash::Controller::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_sram.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_sram::Controller::SIZE).then(|| device.base + offset);
         }
@@ -11784,6 +11806,19 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((index, offset)) = self.opentitan_flash.iter().enumerate()
+            .find_map(|(index, flash)| flash.offset(address, N).map(|offset| (index, offset))) {
+            let result = self.opentitan_flash[index].read(offset);
+            if offset == 0x1b4 {
+                self.sync_opentitan_flash_interrupts(index);
+            }
+            return match result {
+                crate::opentitan_flash::Read::Register(value) => Ok(value),
+                crate::opentitan_flash::Read::Data(address) => self.ram64(u64::from(address), 4)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .ok_or(BusError::Unmapped(address, 4)),
+            };
+        }
         if let Some(offset) = self.opentitan_sram.iter().find_map(|sram| sram.offset(address, N)) {
             return Ok(crate::opentitan_sram::Controller::read(offset));
         }
@@ -13672,6 +13707,23 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_flash.iter().enumerate()
+            .find_map(|(index, flash)| flash.offset(address, width).map(|offset| (index, offset))) {
+            use crate::opentitan_flash::Transfer;
+            match self.opentitan_flash[index].write(offset, value) {
+                Some(Transfer::Program(address, incoming)) => {
+                    for (old, new) in self.memory(address, 4)?.iter_mut().zip(incoming.to_le_bytes()) {
+                        *old &= new;
+                    }
+                }
+                Some(Transfer::Erase(address, length)) => {
+                    self.memory(address, length as usize)?.fill(0xff);
+                }
+                None => {}
+            }
+            self.sync_opentitan_flash_interrupts(index);
             return Ok(());
         }
         if let Some((sram, offset)) = self.opentitan_sram.iter()

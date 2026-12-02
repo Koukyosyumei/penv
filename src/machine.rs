@@ -2439,6 +2439,10 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for index in 0..self.bus.opentitan_flash.len() {
+                self.bus.opentitan_flash[index].reset();
+                self.bus.sync_opentitan_flash_interrupts(index);
+            }
             for rom in &mut self.bus.opentitan_rom {
                 rom.reset();
             }

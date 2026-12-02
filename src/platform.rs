@@ -731,6 +731,7 @@ fn load_platform(
     let mut ram = false;
     let mut memory_bases = HashMap::new();
     let mut opentitan_roms = Vec::new();
+    let mut opentitan_flashes = Vec::new();
     let mut stm32l0_flash = None;
     let mut stm32l0_rcc = None;
     let mut stm32l0_power = None;
@@ -890,6 +891,7 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "MTD.OpenTitan_FlashController" => opentitan_flashes.push(entry),
             "MemoryControllers.OpenTitan_SRAMController" => {
                 let mut fatal_error = None;
                 for (_, text) in &entry.body {
@@ -1506,6 +1508,43 @@ fn load_platform(
                 entry.model == "SD.LiteSDCard_CSR32",
             ))
             .map_err(|e| entry.error(&e))?;
+    }
+    for entry in opentitan_flashes {
+        let mut flash = None;
+        let mut interrupts = [const { None }; 6];
+        let mut alerts = [const { None }; 5];
+        let interrupt_names = ["ProgramEmptyIRQ", "ProgramLevelIRQ", "ReadFullIRQ", "ReadLevelIRQ", "OperationDoneIRQ", "CorrectableErrorIRQ"];
+        let alert_names = ["RecoverableAlert", "FatalStandardAlert", "FatalAlert", "FatalPrimitiveFlashAlert", "RecoverablePrimitiveFlashAlert"];
+        for (_, line) in &entry.body {
+            if let Some(memory) = line.strip_prefix("flash:") {
+                if flash.replace(memory.trim()).is_some() {
+                    return Err(entry.error("duplicate flash backing"));
+                }
+                continue;
+            }
+            let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected flash output route"))?;
+            let signal = signal.trim();
+            let route = opentitan_alert_route(entry, target.trim())?;
+            let slot = if let Some(index) = interrupt_names.iter().position(|&name| name == signal) {
+                &mut interrupts[index]
+            } else if let Some(index) = alert_names.iter().position(|&name| name == signal) {
+                &mut alerts[index]
+            } else {
+                return Err(entry.error("unknown flash controller output"));
+            };
+            if slot.replace(route).is_some() {
+                return Err(entry.error("duplicate flash output route"));
+            }
+        }
+        let (memory, size) = flash.and_then(|name| memory_bases.get(name)).copied()
+            .ok_or_else(|| entry.error("expected mapped flash backing memory"))?;
+        if !size.is_power_of_two() || size < 0x800 || size > 0x10_0000 {
+            return Err(entry.error("invalid flash backing memory size"));
+        }
+        let mut device = crate::opentitan_flash::Controller::new(entry.name.clone(), entry.address()?, memory, size);
+        device.interrupts = interrupts;
+        device.alerts = alerts;
+        machine.bus.map_opentitan_flash(device).map_err(|error| entry.error(&error))?;
     }
     for entry in opentitan_roms {
         let mut route = None;
