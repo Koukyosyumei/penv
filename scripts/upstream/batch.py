@@ -67,7 +67,8 @@ def assess(test, endpoint):
     if issue:
         status, category, reason = "unsupported", issue["category"], issue["message"]
     elif test.status == "SKIP":
-        status, category, reason = "skipped", "skip", test.message
+        status, category = "not_run", "environment"
+        reason = test.message or "Robot skipped the selected case during execution"
     elif failures:
         issue = failures[-1]
         category, reason = issue["category"], issue["message"]
