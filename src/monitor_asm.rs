@@ -58,6 +58,7 @@ pub(crate) fn assemble_source(
         return Err("oversized assembly source".into());
     }
     let (hart, triple, features) = machine.monitor_assembly_target(cpu)?;
+    let compressed = if triple == "riscv32" { Some(machine.named_hart(cpu)?.bitmanip) } else { None };
     let thumb = triple.starts_with("thumb");
     let arm = thumb || triple.starts_with("arm");
     let aarch64 = triple.starts_with("aarch64");
@@ -137,6 +138,9 @@ pub(crate) fn assemble_source(
             } else {
                 line
             };
+            if let Some(extensions) = compressed && let Some(line) = lower_rv32_compressed(&line, extensions)? {
+                return Ok(line);
+            }
             lower_andes_instruction(&line, triple)
         })
         .collect::<Result<Vec<_>, _>>()?
@@ -155,7 +159,7 @@ pub(crate) fn assemble_source(
     }
     let output_text = String::from_utf8_lossy(&output.stdout);
     let image = match inline_encoding(&output_text)? {
-        Some(image) if !has_data && !instructions.contains(".4byte ") && !instructions.contains(".insn ") && !output_text.contains("fixup ") => image,
+        Some(image) if !has_data && !instructions.contains(".4byte ") && !instructions.contains(".2byte ") && !instructions.contains(".insn ") && !output_text.contains("fixup ") => image,
         _ => link_instructions(triple, &features, address, &instructions)?,
     };
     if image.is_empty() {
@@ -253,6 +257,88 @@ fn lower_zicond_instruction(line: &str) -> String {
         _ => return line.to_owned(),
     };
     format!("{label} .insn r 0x33, {funct3}, 7, {operands}")
+}
+
+fn lower_rv32_compressed(line: &str, extensions: crate::bitmanip::BitManip) -> Result<Option<String>, String> {
+    let (label, instruction) = line.split_once(':').map_or(("", line), |(label, rest)| {
+        (&line[..label.len() + 1], rest.trim_start())
+    });
+    let Some((name, args)) = instruction.split_once(char::is_whitespace) else { return Ok(None); };
+    let invalid = || format!("invalid operands or unavailable extension for {instruction}");
+    let prime = |reg: &str| andes_register(reg.trim()).ok()
+        .and_then(|index| index.checked_sub(8).filter(|&index| index < 8)).ok_or_else(invalid);
+    let saved = |reg: &str| reg.trim().strip_prefix('s').and_then(|index| index.parse::<u32>().ok())
+        .filter(|&index| index < 8).ok_or_else(invalid);
+    let binary = || args.split_once(',').ok_or_else(invalid);
+    let opcode = match name {
+        "cm.jt" | "cm.jalt" if extensions.zcmt => {
+            let index = crate::parse_address(args.trim()).map_err(|_| invalid())?;
+            if index > 255 || (index < 32) != (name == "cm.jt") {
+                return Err(invalid());
+            }
+            0xa002 | index << 2
+        }
+        "cm.push" | "cm.pop" | "cm.popret" | "cm.popretz" if extensions.zcmp => {
+            let (registers, adjustment) = args.trim().strip_prefix('{').and_then(|list| list.split_once('}'))
+                .ok_or_else(invalid)?;
+            let mut registers = registers.split(',').map(str::trim);
+            if registers.next() != Some("ra") {
+                return Err(invalid());
+            }
+            let count = match registers.next() {
+                None => 0,
+                Some("s0") => 1,
+                Some(range) => range.strip_prefix("s0-s").and_then(|index| index.parse::<u32>().ok())
+                    .filter(|&index| (1..=9).contains(&index) || index == 11)
+                    .map(|index| index + 1).ok_or_else(invalid)?,
+            };
+            if registers.next().is_some() {
+                return Err(invalid());
+            }
+            let adjustment = adjustment.trim().strip_prefix(',').and_then(|value| value.trim().parse::<i32>().ok())
+                .ok_or_else(invalid)?;
+            if (adjustment < 0) != (name == "cm.push") {
+                return Err(invalid());
+            }
+            let base = ((count + 1) * 4).next_multiple_of(16);
+            let extra = adjustment.unsigned_abs().checked_sub(base).filter(|&value| value <= 48 && value % 16 == 0)
+                .ok_or_else(invalid)?;
+            let rlist = if count == 12 { 15 } else { count + 4 };
+            let kind = match name { "cm.push" => 0xb802, "cm.pop" => 0xba02, "cm.popretz" => 0xbc02, _ => 0xbe02 };
+            kind | rlist << 4 | (extra / 16) << 2
+        }
+        "cm.mvsa01" | "cm.mva01s" if extensions.zcmp => {
+            let (first, second) = binary()?;
+            let (first, second) = (saved(first)?, saved(second)?);
+            if name == "cm.mvsa01" && first == second {
+                return Err(invalid());
+            }
+            let direction = if name == "cm.mvsa01" { 1 } else { 3 };
+            0xac02 | first << 7 | direction << 5 | second << 2
+        }
+        "c.lbu" | "c.lhu" | "c.lh" | "c.sb" | "c.sh" if extensions.zcb => {
+            let (register, memory) = binary()?;
+            let (offset, base) = memory.trim().strip_suffix(')').and_then(|memory| memory.split_once('('))
+                .ok_or_else(invalid)?;
+            let offset = crate::parse_address(offset.trim()).map_err(|_| invalid())?;
+            let half = matches!(name, "c.lhu" | "c.lh" | "c.sh");
+            if offset > 3 || (half && offset % 2 != 0) {
+                return Err(invalid());
+            }
+            let kind = match name { "c.lbu" => 0x8000, "c.lhu" => 0x8400, "c.lh" => 0x8440, "c.sb" => 0x8800, _ => 0x8c00 };
+            kind | prime(base)? << 7 | prime(register)? << 2 | (offset & 2) << 4 | (offset & 1) << 6
+        }
+        "c.mul" if extensions.zcb => {
+            let (rd, rs) = binary()?;
+            0x9c41 | prime(rd)? << 7 | prime(rs)? << 2
+        }
+        "c.zext.b" | "c.sext.b" | "c.zext.h" | "c.sext.h" | "c.not" if extensions.zcb => {
+            let kind = match name { "c.zext.b" => 0, "c.sext.b" => 1, "c.zext.h" => 2, "c.sext.h" => 3, _ => 5 };
+            0x9c61 | prime(args)? << 7 | kind << 2
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(format!("{label} .2byte {opcode:#06x}")))
 }
 
 fn lower_andes_instruction(line: &str, triple: &str) -> Result<String, String> {

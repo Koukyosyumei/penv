@@ -142,6 +142,7 @@ pub struct Csr {
     pub c_extension: bool,
     pub compressed_single: bool,
     pub compressed_double: bool,
+    pub(crate) jump_vector_table: Option<u32>,
     pub embedded_base: bool,
     pub sscofpmf: bool,
     pub(crate) renode_non_leaf_ptes: bool,
@@ -189,6 +190,7 @@ impl Default for Csr {
             c_extension: false,
             compressed_single: true,
             compressed_double: true,
+            jump_vector_table: None,
             embedded_base: false,
             sscofpmf: false,
             renode_non_leaf_ptes: false,
@@ -649,11 +651,16 @@ impl Csr {
         })
     }
 
+    pub(crate) fn set_jump_vector_table(&mut self, value: u32) {
+        self.jump_vector_table = Some(value & !63);
+    }
+
     fn read(&self, address: u32) -> Option<u32> {
         Some(match address {
             0x008..=0x00a | 0x00f | 0xc20..=0xc22 if self.status & VS != 0 => {
                 return self.vector_bootstrap.as_ref()?.csrs.read(address);
             }
+            0x017 => self.jump_vector_table?,
             0x001 if self.floating_enabled() => u32::from(self.fcsr & 31),
             0x002 if self.floating_enabled() => u32::from(self.fcsr >> 5),
             0x003 if self.floating_enabled() => u32::from(self.fcsr),
@@ -768,6 +775,7 @@ impl Csr {
             {
                 self.status |= VS;
             }
+            0x017 if self.jump_vector_table.is_some() => self.set_jump_vector_table(value),
             0x001..=0x003 if self.floating_enabled() => {
                 let value = value as u8;
                 self.fcsr = match address {

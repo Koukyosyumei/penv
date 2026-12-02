@@ -261,7 +261,7 @@ pub struct Hart {
     zabha: bool,
     zaamo: bool,
     zalrsc: bool,
-    bitmanip: BitManip,
+    pub(crate) bitmanip: BitManip,
     cpu_wait_asserted: bool,
     wfi_as_nop: bool,
     waiting_for_interrupt: bool,
@@ -1193,6 +1193,13 @@ impl Machine {
                 None => None,
             };
             return result.map(Some).ok_or_else(|| format!("unsupported monitor register {register}"));
+        }
+        if register == "jvt" && let Some(current) = hart.csr.jump_vector_table {
+            if let Some(value) = value {
+                hart.csr.set_jump_vector_table(value as u32);
+                return Ok(None);
+            }
+            return Ok(Some(u64::from(current)));
         }
         if matches!(register.as_str(), "fflags" | "frm" | "fcsr") {
             let fcsr = if let Some(cpu) = &mut hart.rv64 {
@@ -4530,6 +4537,7 @@ impl Hart {
 
     pub fn set_bitmanip(&mut self, extensions: BitManip) {
         self.bitmanip = extensions;
+        self.csr.jump_vector_table = extensions.zcmt.then_some(0);
         self.csr.andes = (extensions.xandesperf || extensions.xandesbfhcvt || extensions.xandesvbfhcvt || extensions.xandesvqmac).then(|| {
             let mut csrs = crate::andes_csr::AndesCsrs::default();
             csrs.bfloat16 = extensions.xandesbfhcvt;
@@ -5407,6 +5415,11 @@ impl Hart {
                 eprintln!("{message}");
             }
         }
+        if width == 2 && encoded & 0xe003 == 0xa002 && (self.bitmanip.zcmp || self.bitmanip.zcmt) {
+            let next = self.compressed_control(encoded, pc, bus, output)?;
+            self.pc = next;
+            return Ok(Step::Retired);
+        }
         let illegal = || Fault::Illegal(encoded);
         let insn = if width == 2 {
             let expanded =
@@ -5845,6 +5858,76 @@ impl Hart {
         }
         self.pc = next;
         Ok(Step::Retired)
+    }
+
+    fn compressed_control(
+        &mut self, insn: u32, pc: u32, bus: &mut Bus, output: &mut impl Write,
+    ) -> Result<u32, Fault> {
+        let next = pc.wrapping_add(2);
+        let illegal = || Fault::Illegal(insn);
+        if insn & 0x1c00 == 0 && let Some(base) = self.csr.jump_vector_table {
+            let index = (insn >> 2) & 0xff;
+            let target = self.load::<4>(bus, base.wrapping_add(index * 4))?;
+            if index >= 32 {
+                self.registers[1] = next;
+            }
+            return Ok(target & !1);
+        }
+        if !self.bitmanip.zcmp {
+            return Err(illegal());
+        }
+        let saved = [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+        let operation = (insn >> 8) & 31;
+        if matches!(operation, 0x18 | 0x1a | 0x1c | 0x1e) {
+            let rlist = ((insn >> 4) & 15) as usize;
+            if rlist < 4 || (self.csr.embedded_base && rlist > 6) {
+                return Err(illegal());
+            }
+            let count = if rlist == 15 { 12 } else { rlist - 4 };
+            let adjustment = ((count as u32 + 1) * 4).next_multiple_of(16) + ((insn >> 2) & 3) * 16;
+            let push = operation == 0x18;
+            let sp = self.registers[2];
+            let top = if push { sp } else { sp.wrapping_add(adjustment) };
+            let registers = saved[..count].iter().rev().copied().chain(std::iter::once(1));
+            let mut restored = [0; 13];
+            for (i, register) in registers.clone().enumerate() {
+                let address = top.wrapping_sub((i as u32 + 1) * 4);
+                if push {
+                    self.store(bus, address, 4, self.registers[register], output)?;
+                } else {
+                    restored[i] = self.load::<4>(bus, address)?;
+                }
+            }
+            if push {
+                self.registers[2] = sp.wrapping_sub(adjustment);
+            } else {
+                for (register, value) in registers.zip(restored) {
+                    self.registers[register] = value;
+                }
+                self.registers[2] = top;
+            }
+            if operation == 0x1c {
+                self.registers[10] = 0;
+            }
+            return Ok(if matches!(operation, 0x1c | 0x1e) { self.registers[1] & !1 } else { next });
+        }
+        let direction = (insn >> 5) & 3;
+        if ((insn >> 10) & 7) != 3 || !matches!(direction, 1 | 3) {
+            return Err(illegal());
+        }
+        let first = ((insn >> 7) & 7) as usize;
+        let second = ((insn >> 2) & 7) as usize;
+        if (self.csr.embedded_base && (first > 1 || second > 1)) || (direction == 1 && first == second) {
+            return Err(illegal());
+        }
+        if direction == 1 {
+            self.registers[saved[first]] = self.registers[10];
+            self.registers[saved[second]] = self.registers[11];
+        } else {
+            self.registers[10] = self.registers[saved[first]];
+            self.registers[11] = self.registers[saved[second]];
+        }
+        Ok(next)
     }
 
     fn environment_trap(&mut self, cause: u32, stop: Stop) -> Step {

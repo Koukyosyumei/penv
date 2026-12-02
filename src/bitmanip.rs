@@ -13,6 +13,8 @@ pub struct BitManip {
     pub zbkb: bool,
     pub zbkx: bool,
     pub zcb: bool,
+    pub zcmp: bool,
+    pub zcmt: bool,
     pub xandesperf: bool,
     pub xandesbfhcvt: bool,
     pub xandesvsintload: bool,

@@ -788,7 +788,7 @@ fn load_platform(
             return Err(entry.error("duplicate declarations and overrides are unsupported"));
         }
         match entry.model.as_str() {
-            "CPU.RiscV32" | "CPU.VexRiscv" | "CPU.IbexRiscV32" | "CPU.Minerva" | "CPU.CortexM" => {
+            "CPU.RiscV32" | "CPU.VexRiscv" | "CPU.IbexRiscV32" | "CPU.Minerva" | "CPU.CortexM" | "CPU.CV32E40P" => {
                 if entry.sysbus()?.is_some() {
                     return Err(entry.error("expected CPU registered on sysbus without an address"));
                 }
@@ -4609,6 +4609,8 @@ fn unsupported_rv32_isa(value: &str, architecture: &str) -> String {
                     | "zcf"
                     | "zcd"
                     | "zcb"
+                    | "zcmp"
+                    | "zcmt"
                     | "xandes"
                     | "xandesperf"
                     | "v"

@@ -143,6 +143,8 @@ pub(crate) fn parse_rv32_cpu<'a>(
                         "zcf" if !zcf => zcf = true,
                         "zcd" if !zcd => zcd = true,
                         "zcb" if !bitmanip.zcb => bitmanip.zcb = true,
+                        "zcmp" if !bitmanip.zcmp => bitmanip.zcmp = true,
+                        "zcmt" if !bitmanip.zcmt => bitmanip.zcmt = true,
                         "zbkx" if !bitmanip.zbkx => bitmanip.zbkx = true,
                         "zbkb" if !bitmanip.zbkb => bitmanip.zbkb = true,
                         "zbs" if !bitmanip.zbs => bitmanip.zbs = true,
@@ -180,6 +182,9 @@ pub(crate) fn parse_rv32_cpu<'a>(
                 if zcd && (!(legacy_compressed || zca) || !double) {
                     return Err(entry.error("Zcd requires RV32 Zca and D"));
                 }
+                if (bitmanip.zcmp || bitmanip.zcmt) && (!(legacy_compressed || zca) || zcd || (compressed && double)) {
+                    return Err(entry.error("Zcmp and Zcmt require Zca and cannot coexist with Zcd"));
+                }
                 compressed_float = (legacy_compressed || zcf, legacy_compressed || zcd);
                 floating = (single, double, zfh, zfbfmin, zfhmin);
                 if letters.contains('b') {
@@ -203,7 +208,7 @@ pub(crate) fn parse_rv32_cpu<'a>(
             ("privilegedArchitecture", "PrivilegedArchitecture.Priv1_10") => {}
             ("privilegedArchitecture", "PrivilegedArchitecture.PrivUnratified")
             | ("timeProvider", "empty")
-                if clic.is_some() => {}
+                if clic.is_some() || entry.model == "CPU.CV32E40P" => {}
             ("privilegedArchitecture", "PrivilegedArchitecture.Priv1_11")
             | ("timeProvider", "empty")
                 if ibex => {}
