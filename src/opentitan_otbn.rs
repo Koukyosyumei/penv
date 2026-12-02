@@ -9,6 +9,15 @@ pub(crate) struct Device {
     control: u32,
     errors: u32,
     retired: u32,
+    command: Option<(Command, u128)>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Command {
+    Execute = 1,
+    WipeData = 2,
+    WipeInstructions = 3,
 }
 
 impl Device {
@@ -26,6 +35,7 @@ impl Device {
             control: 0,
             errors: 0,
             retired: 0,
+            command: None,
         }
     }
 
@@ -37,6 +47,7 @@ impl Device {
         self.control = 0;
         self.errors = 0;
         self.retired = 0;
+        self.command = None;
     }
 
     pub fn offset(&self, address: u32, width: usize) -> Option<u32> {
@@ -53,6 +64,7 @@ impl Device {
             0 => u32::from(self.pending),
             4 => u32::from(self.enabled),
             0x14 => self.control,
+            0x18 => self.command.map_or(0, |(command, _)| command as u32),
             0x1c => self.errors,
             0x24 => self.retired,
             0x4000..=0x4ffc => self.instructions[((offset - 0x4000) / 4) as usize],
@@ -61,25 +73,45 @@ impl Device {
         }
     }
 
-    pub fn write(&mut self, offset: u32, value: u32) {
+    pub fn write(&mut self, offset: u32, value: u32, now: u128) {
         match offset {
             0 => self.pending &= value & 1 == 0,
             4 => self.enabled = value & 1 != 0,
             8 => self.pending |= value & 1 != 0,
-            0x10 => {
-                match value & 255 {
-                    0xd8 => self.execute(),
-                    0xc3 => self.data.fill(0),
-                    0x1e => self.instructions.fill(0),
+            0x10 if self.command.is_none() => {
+                let command = match value & 255 {
+                    0xd8 => Command::Execute,
+                    0xc3 => Command::WipeData,
+                    0x1e => Command::WipeInstructions,
                     _ => return,
-                }
-                self.pending = true;
+                };
+                // Complete at the next 100 µs synchronization point, as Renode
+                // does when it queues a command on the machine time source.
+                const SYNC_NS: u128 = 100_000;
+                self.command = Some((command, now - now % SYNC_NS + SYNC_NS));
             }
-            0x14 => self.control = value & 1,
+            0x14 if self.command.is_none() => self.control = value & 1,
             0x4000..=0x4ffc => self.instructions[((offset - 0x4000) / 4) as usize] = value,
             0x8000..=0x8ffc => self.data[((offset - 0x8000) / 4) as usize] = value,
             _ => {}
         }
+    }
+
+    pub fn advance(&mut self, now: u128) -> bool {
+        let Some((command, deadline)) = self.command else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        match command {
+            Command::Execute => self.execute(),
+            Command::WipeData => self.data.fill(0),
+            Command::WipeInstructions => self.instructions.fill(0),
+        }
+        self.command = None;
+        self.pending = true;
+        true
     }
 
     fn execute(&mut self) {

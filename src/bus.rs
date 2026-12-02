@@ -10118,6 +10118,14 @@ impl Bus {
                 self.advance_opentitan_aon(index, now);
             }
         }
+        if !self.opentitan_otbns.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.opentitan_otbns.len() {
+                if self.opentitan_otbns[index].advance(now) {
+                    self.sync_opentitan_otbn_interrupt(index);
+                }
+            }
+        }
         let gpio = self.miv_gpios.iter().filter_map(|device| Some((device.irq?, device.interrupt())));
         let timers = self.miv_timers.iter().filter_map(|device| Some((device.irq?, device.interrupt())));
         for ((controller, source), level) in gpio.chain(timers) {
@@ -14635,7 +14643,8 @@ impl Bus {
         }
         if let Some((index, offset)) = self.opentitan_otbns.iter().enumerate()
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
-            self.opentitan_otbns[index].write(offset, value);
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.opentitan_otbns[index].write(offset, value, now);
             if offset == 0xc && value != 0 {
                 let routes = self.opentitan_otbns[index].routes[1..].to_vec();
                 self.pulse_opentitan_alerts(value, routes);
