@@ -6,7 +6,7 @@ pub(crate) struct Device {
     pub alert: Option<(String, u32)>,
     regs: [u32; 35],
     button: bool,
-    deadline: Option<u128>,
+    deadline: Option<(u128, bool)>,
 }
 
 impl Device {
@@ -65,10 +65,10 @@ impl Device {
         if id == 0 {
             self.button = active;
         }
-        self.refresh(now);
+        self.refresh(now, true);
     }
 
-    fn refresh(&mut self, now: u128) {
+    fn refresh(&mut self, now: u128, cpu_context: bool) {
         let invert = self.read(0x30);
         let inputs = u32::from(invert & 5 != 0)
             | (u32::from(invert & 0x10 != 0) << 2)
@@ -77,19 +77,24 @@ impl Device {
         self.deadline = (0..4)
             .find(|&index| self.read(0x54 + 4 * index) == inputs)
             .filter(|&index| self.read(0x74 + 4 * index) == 8)
-            .map(|index| now.saturating_add(u128::from(self.read(0x64 + 4 * index)) * 5000));
+            .map(|index| {
+                (
+                    now.saturating_add(u128::from(self.read(0x64 + 4 * index)) * 5000),
+                    cpu_context,
+                )
+            });
     }
 
-    pub fn expired(&mut self, now: u128) -> bool {
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
-            self.deadline = None;
-            true
-        } else {
-            false
+    pub fn expired(&mut self, now: u128) -> Option<bool> {
+        let (deadline, cpu_context) = self.deadline?;
+        if now < deadline {
+            return None;
         }
+        self.deadline = None;
+        Some(cpu_context)
     }
 
-    pub fn write(&mut self, offset: u32, value: u32, now: u128) {
+    pub fn write(&mut self, offset: u32, value: u32, now: u128, cpu_context: bool) {
         let index = offset as usize / 4;
         match offset {
             0 => self.regs[0] &= !value,
@@ -99,7 +104,7 @@ impl Device {
                 let old = self.regs[index];
                 self.regs[index] = value & 0x17f;
                 if old != self.regs[index] {
-                    self.refresh(now);
+                    self.refresh(now, cpu_context);
                 }
             }
             0x54..=0x60 => self.regs[index] = value & 31,

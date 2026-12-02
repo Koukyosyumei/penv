@@ -4867,9 +4867,17 @@ impl Bus {
         if self.opentitan_sysrsts.is_empty() { return; }
         let now = self.monitor_time_ns(self.uart_clock_step);
         for device in &mut self.opentitan_sysrsts {
-            if device.expired(now)
-                && let Some(manager) = self.opentitan_reset_managers.iter_mut().find(|manager| manager.name == device.reset_manager) {
-                manager.pending = Some(crate::opentitan_reset::Cause::LifeCycle);
+            match device.expired(now) {
+                Some(true) => {
+                    if let Some(manager) = self.opentitan_reset_managers.iter_mut().find(|manager| manager.name == device.reset_manager) {
+                        manager.pending = Some(crate::opentitan_reset::Cause::LifeCycle);
+                    }
+                }
+                Some(false) => {
+                    crate::monitor_log::record(3, "Couldn't find the CPU requesting translation block restart.");
+                    crate::monitor_log::record(3, "Software reset failed.");
+                }
+                None => {}
             }
         }
     }
@@ -14569,7 +14577,7 @@ impl Bus {
             .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
             let now = self.monitor_time_ns(self.uart_clock_step);
             let device = &mut self.opentitan_sysrsts[index];
-            device.write(offset, value, now);
+            device.write(offset, value, now, writer.is_some());
             if let Some((name, irq)) = &device.irq
                 && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
                 plic.set_line(*irq, device.interrupt());
@@ -14577,6 +14585,7 @@ impl Bus {
             if offset == 0xc && value & 1 != 0 && let Some((name, pin)) = device.alert.clone() {
                 self.drive_opentitan_alert(&name, pin, true);
             }
+            self.advance_opentitan_sysrst();
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_otbns.iter().enumerate()
