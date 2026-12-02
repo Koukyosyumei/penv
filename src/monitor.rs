@@ -4282,8 +4282,9 @@ pub fn serve(
                         }
                         ((Stop::Limit, _), _) => {
                             let buffered = machine.bus.uart_tester_buffered_tail(watch).unwrap_or_default();
+                            let kind = if regex.is_some() { " regex" } else { "" };
                             Ok(("FAIL", format!(
-                                "InvalidOperationException: Terminal tester failed! UART line containing {expected:?} was not received (Limit)\nVirtual time: {} to {}\nBuffered UART tail: {buffered:?}",
+                                "InvalidOperationException: Terminal tester failed! UART line containing {expected:?} was not received (Limit)\nLine containing{kind} >>{expected}<< event: failure\nVirtual time: {} to {}\nBuffered UART tail: {buffered:?}",
                                 monitor_timestamp(started_at), monitor_timestamp(machine.monitor_elapsed_ns()),
                             )))
                         }
