@@ -334,8 +334,9 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         return Ok(((!metadata.selected.is_empty()).then_some(metadata.selected), Some(SnapshotPlatform::Inline(repl))));
     }
     let rv64_version = crate::snapshot::rv64_version(header);
+    let arm32_version = crate::snapshot::arm32_version(header);
     if rv64_version.is_some() || header.starts_with(crate::snapshot::IBEX_MAGIC)
-        || crate::snapshot::arm32_version(header).is_some()
+        || arm32_version.is_some()
         || crate::snapshot::arm64_version(header).is_some()
     {
         let metadata = metadata.ok_or("native CPU snapshot requires monitor metadata")?;
@@ -349,7 +350,7 @@ fn restore_snapshot_platform(path: &Path) -> Result<(Option<String>, Option<Snap
         }
         let platform = if repl.is_file() {
             SnapshotPlatform::File(repl)
-        } else if rv64_version.is_some_and(|version| version >= 7) {
+        } else if rv64_version.is_some_and(|version| version >= 7) || arm32_version.is_some_and(|version| version >= 28) {
             SnapshotPlatform::Embedded(crate::snapshot::read_text(&mut input).map_err(|error| error.to_string())?)
         } else {
             return Err("unsupported snapshot platform path".into());
@@ -2653,8 +2654,27 @@ fn run_commands<'a>(
                     let hart = cpu.as_deref().map(|cpu| machine.monitor_bus_hart(cpu)).transpose()?;
                     Ok((name.as_str(), hart, *address, *size))
                 }).collect::<Result<Vec<_>, String>>()?;
+                let mut platform = Boot::default();
+                if machine.primary.arm32.is_some() && entries.iter().all(|(_, cpu, _, _)| cpu.is_none())
+                    && let Some(path) = machine.monitor_platform.as_deref()
+                {
+                    use std::fmt::Write as _;
+                    let original = fs::read_to_string(path).map_err(|error| error.to_string())?;
+                    let origin = path.parent().unwrap_or(Path::new("."));
+                    let mut overlay = String::new();
+                    for (name, _, address, size) in entries {
+                        writeln!(overlay, "{name}: Memory.MappedMemory @ sysbus {address:#x}\n    size: {size:#x}").unwrap();
+                    }
+                    platform.inline_repl.push((origin.to_owned(), original));
+                    platform.inline_repl.push((origin.to_owned(), overlay));
+                    platform.materialize_platform()?;
+                }
                 machine.bus.map_monitor_ram_overlay(&regions)
                     .map_err(|error| format!("KeywordException: Error E39: Exception was thrown during registration: {error}"))?;
+                if let Some(path) = platform.platform {
+                    machine.monitor_platform = Some(path);
+                    session.named_machines.generated.extend(platform.generated_repl);
+                }
                 Ok(None)
             }
             Action::SubobjectTester(name, address) => machine.bus.map_subobject_tester(*address, name).map(|()| None),

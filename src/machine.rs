@@ -3077,7 +3077,10 @@ impl Machine {
 
     pub(crate) fn arm32_snapshot_platform(&self) -> Result<&std::path::Path, String> {
         if self.primary.arm32.is_none()
-            || !self.secondary.is_empty() || !self.bus.supports_arm_snapshot()
+            || !self.bus.supports_arm_snapshot()
+            || std::iter::once(&self.primary).chain(&self.secondary).any(|hart|
+                hart.arm32.is_none() || hart.busy_wait.is_some() || hart.reset_release.is_some()
+                || !hart.monitor_hooks.is_empty() || hart.arm_function_log.is_some())
             || self.recorder.is_some() || !self.replay.is_empty() || !self.inputs.is_empty()
             || !(self.python_hooks.is_empty() && self.rtt_hooks.is_empty()) || !self.halt_hooks.is_empty() || self.pc_trace.is_some()
             || self.profile.is_some() || !self.uart_device_events.is_empty() || !self.reset_steps.is_empty()
@@ -3088,11 +3091,12 @@ impl Machine {
     }
 
     fn write_arm32_snapshot(&self, output: &mut impl Write) -> Result<(), String> {
-        use crate::snapshot::{ARM32_MAGIC, write_text, write_words};
+        use crate::snapshot::{ARM32_MAGIC, DeviceState, write_text, write_words};
         let platform = self.arm32_snapshot_platform()?;
         let mut write = || -> std::io::Result<()> {
             output.write_all(ARM32_MAGIC)?;
             write_text(output, &platform.to_string_lossy())?;
+            write_text(output, &std::fs::read_to_string(platform)?)?;
             write_text(output, self.primary.name.as_deref().unwrap_or_default())?;
             let nanos = self.monitor_elapsed_ns();
             write_words(output, &[self.elapsed_steps(), nanos as u64, (nanos >> 64) as u64,
@@ -3103,18 +3107,38 @@ impl Machine {
                 u64::from(self.primary.pc_written), u64::from(self.primary.pc)])?;
             write_words(output, &self.primary.registers.map(u64::from))?;
             self.primary.arm32.as_ref().unwrap().save_snapshot(output)?;
+            self.hart_count().save_state(output)?;
+            self.next_hart.save_state(output)?;
+            for hart in std::iter::once(&self.primary).chain(&self.secondary) {
+                write_text(output, hart.name.as_deref().unwrap_or_default())?;
+                [hart.monitor_paused, hart.monitor_halted, hart.monitor_single_step, hart.pc_written,
+                    hart.cpu_wait_asserted, hart.reset_held, hart.reset_pc_written].save_state(output)?;
+                hart.scoped_reset_vector.save_state(output)?;
+                hart.reset_vector.save_state(output)?;
+            }
+            for hart in &self.secondary {
+                hart.pc.save_state(output)?;
+                hart.registers.save_state(output)?;
+                hart.arm32.as_ref().unwrap().save_snapshot(output)?;
+            }
+            self.bus.save_arm_reservations(output)?;
             self.bus.save_arm_snapshot(output, false)
         };
         write().map_err(|error| error.to_string())
     }
 
     fn read_arm32_snapshot(&mut self, input: &mut impl Read, version: u8) -> Result<(), String> {
-        use crate::snapshot::{invalid, read_bool, read_text, read_words};
+        use crate::snapshot::{DeviceState, invalid, read_bool, read_text, read_words};
         let platform = self.arm32_snapshot_platform()?.to_owned();
         let mut read = || -> std::io::Result<()> {
-            if std::path::Path::new(&read_text(input)?) != platform
-                || read_text(input)? != self.primary.name.as_deref().unwrap_or_default()
-            {
+            let snapshot_path = read_text(input)?;
+            let platform_matches = if version >= 28 {
+                let definition = read_text(input)?;
+                std::fs::read_to_string(&platform)? == definition
+            } else {
+                std::path::Path::new(&snapshot_path) == platform
+            };
+            if !platform_matches || read_text(input)? != self.primary.name.as_deref().unwrap_or_default() {
                 return Err(invalid("AArch32 snapshot platform is different"));
             }
             let [steps, ns_low, ns_high, active, halted, stop_when_halted, paused, hart_halted,
@@ -3135,7 +3159,40 @@ impl Machine {
             }
             let mut arm32 = self.primary.arm32.as_ref().unwrap().clone();
             arm32.load_snapshot(input, version)?;
+            let mut primary = self.primary.clone();
+            let mut secondary = self.secondary.clone();
+            let (next_hart, reservations) = if version >= 28 {
+                let count = usize::load_state(input)?;
+                let next = usize::load_state(input)?;
+                if count != self.hart_count() || next >= count {
+                    return Err(invalid("AArch32 snapshot CPU layout differs"));
+                }
+                for hart in std::iter::once(&mut primary).chain(&mut secondary) {
+                    if read_text(input)? != hart.name.as_deref().unwrap_or_default() {
+                        return Err(invalid("AArch32 snapshot CPU name differs"));
+                    }
+                    [hart.monitor_paused, hart.monitor_halted, hart.monitor_single_step, hart.pc_written,
+                        hart.cpu_wait_asserted, hart.reset_held, hart.reset_pc_written] = DeviceState::load_state(input)?;
+                    hart.scoped_reset_vector = DeviceState::load_state(input)?;
+                    hart.reset_vector = DeviceState::load_state(input)?;
+                }
+                for hart in &mut secondary {
+                    hart.pc = DeviceState::load_state(input)?;
+                    hart.registers = DeviceState::load_state(input)?;
+                    hart.arm32.as_mut().unwrap().load_snapshot(input, version)?;
+                }
+                (next, self.bus.read_arm_reservations(input, count)?)
+            } else {
+                if !secondary.is_empty() {
+                    return Err(invalid("single-CPU snapshot cannot restore a multiprocessor platform"));
+                }
+                (0, [None; MAX_HARTS])
+            };
             self.bus.load_arm_snapshot(input, version, false)?;
+            self.bus.restore_arm_reservations(reservations);
+            self.primary = primary;
+            self.secondary = secondary;
+            self.next_hart = next_hart;
             self.reset_monitor_time(steps, self.monitor_quantum);
             self.bus.monitor_clock_step = steps;
             self.bus.monitor_clock_ns = u128::from(ns_low) | (u128::from(ns_high) << 64);

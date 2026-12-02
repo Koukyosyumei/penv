@@ -10536,7 +10536,35 @@ impl Bus {
 
     pub(crate) fn supports_arm_snapshot(&self) -> bool {
         self.supports_arm32_device_snapshot()
-            && self.arm_gic.as_ref().map_or(!self.versatile_vics.is_empty(), crate::arm_gic::Gic::supports_snapshot)
+            && self.arm_gic.as_ref().is_none_or(crate::arm_gic::Gic::supports_snapshot)
+    }
+
+    pub(crate) fn save_arm_reservations(&self, output: &mut impl Write) -> io::Result<()> {
+        use crate::snapshot::DeviceState;
+        self.rv64_reservations.save_state(output)
+    }
+
+    pub(crate) fn read_arm_reservations(
+        &self, input: &mut impl Read, harts: usize,
+    ) -> io::Result<[Option<Reservation64>; crate::machine::MAX_HARTS]> {
+        use crate::snapshot::{DeviceState, invalid};
+        let reservations: [Option<Reservation64>; crate::machine::MAX_HARTS] = DeviceState::load_state(input)?;
+        for (slot, reservation) in reservations.iter().enumerate() {
+            if let Some(r) = reservation
+                && (slot >= harts || !matches!(r.width, 1 | 2 | 4 | 8)
+                    || self.regions.get(r.backing).is_none_or(|region|
+                        r.offset.checked_add(r.width).is_none_or(|end| end > region.bytes.len())))
+            {
+                return Err(invalid("invalid AArch32 snapshot reservation"));
+            }
+        }
+        Ok(reservations)
+    }
+
+    pub(crate) fn restore_arm_reservations(
+        &mut self, reservations: [Option<Reservation64>; crate::machine::MAX_HARTS],
+    ) {
+        self.rv64_reservations = reservations;
     }
 
     pub(crate) fn supports_arm64_snapshot(&self) -> bool {
