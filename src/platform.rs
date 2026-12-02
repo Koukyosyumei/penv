@@ -5728,7 +5728,8 @@ fn map_renesas_ra_agt(entry: &Entry, entries: &[Entry], bus: &mut crate::bus::Bu
     if clocks.contains(&0) {
         return Err(entry.error("AGT requires all three clock frequencies"));
     }
-    let timer = crate::renesas_ra_agt::Agt::new(entry.address()?, clocks, routes);
+    let mut timer = crate::renesas_ra_agt::Agt::new(entry.address()?, clocks, routes);
+    timer.name = Some(entry.name.clone());
     bus.map_renesas_ra_agt(timer).map_err(|error| entry.error(&error))
 }
 

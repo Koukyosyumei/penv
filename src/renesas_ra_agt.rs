@@ -1,5 +1,6 @@
 pub(crate) struct Agt {
     pub(crate) base: u32,
+    pub(crate) name: Option<String>,
     clocks: [u32; 3],
     routes: [Option<usize>; 3],
     count: u16,
@@ -19,6 +20,7 @@ impl Agt {
     pub(crate) fn new(base: u32, clocks: [u32; 3], routes: [Option<usize>; 3]) -> Self {
         Self {
             base,
+            name: None,
             clocks,
             routes,
             count: u16::MAX,
@@ -42,12 +44,14 @@ impl Agt {
     }
 
     pub(crate) fn reset(&mut self) {
+        let name = self.name.take();
         *self = Self::new(self.base, self.clocks, self.routes);
+        self.name = name;
     }
 
-    pub(crate) fn tick(&mut self, step_hz: u32, mut pulse: impl FnMut(usize)) {
+    pub(crate) fn tick(&mut self, step_hz: u32, mut pulse: impl FnMut(usize)) -> u8 {
         if !self.running {
-            return;
+            return 0;
         }
         let [peripheral, low_speed, sub] = self.clocks;
         let (frequency, divisor) = match self.mode >> 4 {
@@ -62,9 +66,10 @@ impl Agt {
         let ticks = self.phase / denominator;
         self.phase %= denominator;
         if ticks == 0 {
-            return;
+            return 0;
         }
 
+        let mut outputs = 0;
         let period = u64::from(self.reload).max(1);
         let distance = u64::from(self.count).max(1);
         for (channel, &compare) in self.compare.iter().enumerate() {
@@ -74,12 +79,14 @@ impl Agt {
                 && ticks - distance >= u64::from(self.reload - compare);
             if self.compare_enable & (1 << (channel * 4)) != 0 && (before_wrap || after_wrap) {
                 self.flags |= 1 << (6 + channel);
+                outputs |= 1 << (channel + 1);
                 if let Some(event) = self.routes[channel + 1] {
                     pulse(event);
                 }
             }
         }
         if ticks >= distance {
+            outputs |= 1;
             self.flags |= 0x20;
             self.count = self
                 .reload
@@ -90,6 +97,7 @@ impl Agt {
         } else {
             self.count -= ticks as u16;
         }
+        outputs
     }
 
     pub(crate) fn read(&self, address: u32, width: usize) -> u32 {

@@ -91,6 +91,8 @@ for name in ('Antmicro', 'Antmicro.Renode', 'Antmicro.Renode.Peripherals',
              'System', 'System.Runtime'):
     add_namespace(name)
 add_namespace('Antmicro.Renode').Emulator = SimpleNamespace(InCIMode=os.environ.get('RENODE_CI_MODE') == 'YES')
+add_namespace('Antmicro.Renode.Logging').Logger = SimpleNamespace(
+    Log=lambda level, message: rpc(f'log {int(level)} ' + str(message).encode().hex()))
 add_namespace('Antmicro.Renode.Peripherals.Bus').BusRangeRegistration = BusRangeRegistration
 add_namespace('Antmicro.Renode.Peripherals.Bus').Access = SimpleNamespace(Read=1, Write=2, ReadWrite=3)
 add_namespace('Antmicro.Renode.Peripherals.Bus').SysbusAccessWidth = SimpleNamespace(Byte=1, Word=2, DoubleWord=4, QuadWord=8)
@@ -270,6 +272,8 @@ for line in sys.stdin:
         scope.update(pc=int(fields[1]), executed=int(fields[2]))
     elif fields[0] == 'thumb-block':
         scope.update(pc=int(fields[1]), itstate=int(fields[2]))
+    elif fields[0] == 'gpio-state':
+        scope['state'] = fields[1] == '1'
     elif is_instruction:
         scope.update(pc=int(fields[1]), instruction=int(fields[2]))
     elif not is_monitor:
@@ -517,6 +521,10 @@ impl Hook {
 
     pub(crate) fn execute_arm_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
         self.invoke(bus, format_args!("arm-hook {pc} {count}")).map(|_| ())
+    }
+
+    pub(crate) fn execute_gpio_hook(&mut self, bus: &mut Bus, state: bool) -> Result<(), String> {
+        self.invoke(bus, format_args!("gpio-state {}", u8::from(state))).map(|_| ())
     }
 
     pub(crate) fn execute_thumb_block(&mut self, bus: &mut Bus, pc: u32, it: u8) -> Result<(), String> {

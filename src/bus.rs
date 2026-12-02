@@ -882,6 +882,7 @@ pub struct Bus {
     renesas_ra_icu: Option<crate::renesas_ra_icu::Icu>,
     renesas_ra_gpt: Vec<crate::renesas_ra_gpt::Gpt>,
     renesas_ra_agt: Vec<crate::renesas_ra_agt::Agt>,
+    renesas_agt_hooks: Vec<(u32, u8, crate::cpu_python_hook::Hook)>,
     renesas_ra_sci: Vec<crate::renesas_ra_sci::Sci>,
     renesas_ra_iic: Vec<crate::renesas_ra_iic::Iic>,
     renesas_sci_input: usize,
@@ -8059,6 +8060,37 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn add_renesas_agt_hook(&mut self, name: &str, output: u8, source: &str) -> Result<(), String> {
+        let name = name.strip_prefix("sysbus.").unwrap_or(name);
+        let base = self.renesas_ra_agt.iter().find(|timer| timer.name.as_deref() == Some(name))
+            .ok_or_else(|| format!("unknown GPIO signal target {name:?}"))?.base;
+        let hook = crate::cpu_python_hook::Hook::new(source, None, None)?;
+        self.renesas_agt_hooks.push((base, output, hook));
+        Ok(())
+    }
+
+    fn fire_renesas_agt_hooks(&mut self, events: &[(u32, u8)]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut hooks = std::mem::take(&mut self.renesas_agt_hooks);
+        for &(base, outputs) in events {
+            for output in 0..3 {
+                if outputs & (1 << output) == 0 {
+                    continue;
+                }
+                for state in [true, false] {
+                    for (_, _, hook) in hooks.iter_mut().filter(|(timer, pin, _)| *timer == base && *pin == output) {
+                        if let Err(error) = hook.execute_gpio_hook(self, state) {
+                            crate::monitor_log::record(3, &format!("GPIO state change hook failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        self.renesas_agt_hooks = hooks;
+    }
+
     pub(crate) fn map_renesas_ra_gpt(&mut self, timer: crate::renesas_ra_gpt::Gpt) -> Result<(), String> {
         let start = u64::from(timer.base);
         let end = start + u64::from(timer.size);
@@ -8130,8 +8162,12 @@ impl Bus {
         for timer in &mut self.renesas_ra_gpt {
             timer.tick(adc_step_rate, &mut pulse);
         }
+        let mut agt_events = Vec::new();
         for timer in &mut self.renesas_ra_agt {
-            timer.tick(adc_step_rate, &mut pulse);
+            let outputs = timer.tick(adc_step_rate, &mut pulse);
+            if outputs != 0 && !self.renesas_agt_hooks.is_empty() {
+                agt_events.push((timer.base, outputs));
+            }
         }
         for uart in &mut self.renesas_ra_sci {
             uart.tick(&mut pulse);
@@ -8145,6 +8181,7 @@ impl Bus {
                 device.tick(|_, _| {});
             }
         }
+        self.fire_renesas_agt_hooks(&agt_events);
         if let Some(nvic) = self.nvic.as_mut() {
             for uart in &self.samd5_uarts {
                 if let Some(line) = uart.irq {

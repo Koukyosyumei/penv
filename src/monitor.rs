@@ -1313,6 +1313,7 @@ enum Action {
     PeripheralRead(String, u32, u32),
     TimerQuadWord(String, u32, Option<u64>),
     WatchdogIrq(String),
+    GpioStateHook(String, u8, String),
     Apollo4AdcScan(String),
     Apollo4SpiSlave(String, String, u8),
     Apollo4SpiEnqueue(String, u8),
@@ -1667,6 +1668,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
+                    | Action::GpioStateHook(..)
                     | Action::CreateRv64Switch(..) | Action::ConnectRv64Switch(..)
                     | Action::PythonAssignment(..) | Action::ExecutePython(..)
                     | Action::InvalidPythonSource(..) | Action::RegisterPyDev(..) | Action::RegisterPyDevFile(..)
@@ -2999,6 +3001,9 @@ fn run_commands<'a>(
                     .ok_or_else(|| format!("unknown IRQ output {target:?}"))?;
                 writeln!(output.reply(), "{}", if value { "True" } else { "False" })
                     .map(|()| None).map_err(|error| error.to_string())
+            }
+            Action::GpioStateHook(target, output_index, source) => {
+                machine.bus.add_renesas_agt_hook(target, *output_index, source).map(|()| None)
             }
             Action::TimerQuadWord(target, offset, value) => {
                 let address = machine.bus.machine_timer_register(target, *offset)
@@ -8630,6 +8635,11 @@ fn execute(
             Some(Action::VeerPicSignal(resolve(target)?.into(), *signal == "MaxPriorityIRQ", false)),
         [target, "MaxPriorityIRQ", "IsSet"] => Some(Action::VeerPicSignal(resolve(target)?.into(), true, true)),
         [target, "RemoveAllHooks"] => Some(Action::RemoveAllCpuHooks(resolve(target)?.into())),
+        [target, signal @ ("IRQ" | "CompareMatchA" | "CompareMatchB"), "AddStateChangedHook", source] => {
+            let index = match *signal { "IRQ" => 0, "CompareMatchA" => 1, _ => 2 };
+            let source = monitor_string(resolve(source)?).ok_or("expected a quoted GPIO state hook")?;
+            Some(Action::GpioStateHook(resolve(target)?.into(), index, source))
+        }
         [target, "IRQ", "IsSet"] => Some(Action::WatchdogIrq(resolve(target)?.into())),
         ["emulation", "SynchroniseQuantum"] => Some(Action::SynchroniseQuantum),
         [target, operation @ ("Pause" | "Resume" | "IsPaused")] => {
