@@ -3318,7 +3318,8 @@ fn load_platform(
             cpu_rate = Some(rate);
         }
     }
-    if let Some(rate) = cpu_rate {
+    if let Some(rate) = cpu_rate.or_else(|| configs.iter()
+        .any(|config| config.1.model == "CPU.VeeR_EL2").then_some(100)) {
         machine.set_monitor_cpu_rate(rate)?;
     }
     let cpu = configs[0].1;
