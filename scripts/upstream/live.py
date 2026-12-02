@@ -430,7 +430,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
                 or re.match(r"sysbus\s+GetSymbolAddress\s+", command)
                 or re.fullmatch(r"[\w.]+\s+(?:AccelerationX|AccelerationY|AccelerationZ|HighPercentage|LowPercentage|Pressure)", command)
                 or re.fullmatch(r"[\w.]+ (?:Config|Address)CSRRead \S+", command)
-                or re.fullmatch(r"[\w.]+\s+(?:PC|SP|CPSR|ExceptionLevel|SecurityState|MSTATUS|MEPC|MCAUSE|MTVAL|SEPC|ExecutionMode|Frequency|PerformanceInMips|CSRValidation)", command)
+                or re.fullmatch(r"[\w.]+\s+(?:PC|SP|CPSR|ExceptionLevel|SecurityState|MSTATUS|MEPC|MCAUSE|MTVAL|SEPC|ExecutionMode|Frequency|PerformanceInMips|CSRValidation|DiskId|JVT)", command)
             )
             if self.proc is None:
                 if select:
@@ -871,7 +871,7 @@ class LiveEndpoint(MemoryKeywords, Endpoint):
         return value
 
     @staticmethod
-    def duration(value, maximum=120):
+    def duration(value, maximum=18_446_744_073):
         try:
             duration = Decimal(str(value))
             if duration.is_finite() and 0 <= duration <= maximum:
