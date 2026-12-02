@@ -895,6 +895,33 @@ fn load_platform(
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
+            "Miscellaneous.OpenTitan_PowerManager" => {
+                let mut reset = None;
+                let mut irq = None;
+                let mut alert = None;
+                for (_, line) in &entry.body {
+                    if let Some(name) = line.strip_prefix("resetManager:") {
+                        if reset.replace(name.trim()).is_some() {
+                            return Err(entry.error("duplicate reset manager"));
+                        }
+                        continue;
+                    }
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected power manager output route"))?;
+                    let slot = match signal.trim() {
+                        "IRQ" => &mut irq,
+                        "FatalAlert" => &mut alert,
+                        _ => return Err(entry.error("unknown power manager output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate power manager output"));
+                    }
+                }
+                let reset = reset.ok_or_else(|| entry.error("missing power manager resetManager"))?;
+                let mut manager = crate::opentitan_power::Manager::new(entry.name.clone(), entry.address()?, reset.into());
+                manager.irq = irq;
+                manager.fatal_alert = alert;
+                machine.bus.map_opentitan_power(manager).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_KMAC" => {
                 let mut device = crate::opentitan_kmac::Device::new(entry.name.clone(), entry.address()?);
                 let signals = ["KmacDoneIRQ", "FifoEmptyIRQ", "KmacErrorIRQ", "RecoverableAlert", "FatalAlert"];

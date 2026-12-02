@@ -41,6 +41,7 @@ pub(crate) struct Timer {
     pending: u32,
     previous: u32,
     bite_pending: bool,
+    sleeping: bool,
 }
 
 impl Timer {
@@ -70,6 +71,7 @@ impl Timer {
             pending: 0,
             previous: 0,
             bite_pending: false,
+            sleeping: false,
         }
     }
 
@@ -96,15 +98,33 @@ impl Timer {
     }
 
     fn watchdog_count(&self, now: u128) -> u32 {
-        self.watchdog.read(now, self.frequency, 1)
+        if self.sleeping && self.watchdog.control & 2 != 0 {
+            self.watchdog.value
+        } else {
+            self.watchdog.read(now, self.frequency, 1)
+        }
+    }
+
+    pub fn set_sleeping(&mut self, sleeping: bool, now: u128) {
+        if self.sleeping != sleeping {
+            let count = self.watchdog_count(now);
+            self.watchdog.set(now, count);
+            self.sleeping = sleeping;
+        }
+    }
+
+    pub fn wakeup_active(&self) -> bool {
+        self.previous & 1 != 0
     }
 
     pub fn advance(&mut self, now: u128) {
         let wakeup =
             self.wakeup.control & 1 != 0 && self.wakeup_count(now) >= self.wakeup_threshold;
         let watchdog = self.watchdog_count(now);
-        let bark = self.watchdog.control & 1 != 0 && watchdog >= self.bark_threshold;
-        let bite = self.watchdog.control & 1 != 0 && watchdog >= self.bite_threshold;
+        let watchdog_running =
+            self.watchdog.control & 1 != 0 && !(self.sleeping && self.watchdog.control & 2 != 0);
+        let bark = watchdog_running && watchdog >= self.bark_threshold;
+        let bite = watchdog_running && watchdog >= self.bite_threshold;
         let levels = u32::from(wakeup) | (u32::from(bark) << 1) | (u32::from(bite) << 2);
         let changed = self.previous ^ levels;
         self.pending = (self.pending & !changed) | (levels & changed & 3);

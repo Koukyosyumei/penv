@@ -2440,6 +2440,10 @@ impl Machine {
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
             self.bus.reset_opentitan_timers();
+            for index in 0..self.bus.opentitan_power_managers.len() {
+                self.bus.opentitan_power_managers[index].reset();
+                self.bus.sync_opentitan_power_interrupt(index);
+            }
             for index in 0..self.bus.opentitan_aon_timers.len() {
                 self.bus.opentitan_aon_timers[index].reset();
                 self.bus.sync_opentitan_aon_interrupts(index);
