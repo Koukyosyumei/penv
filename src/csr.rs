@@ -178,6 +178,9 @@ pub struct Csr {
     exception_pc: u32,
     cause: u32,
     trap_value: u32,
+    nmi_address: Option<u32>,
+    nmi_length: Option<u32>,
+    nmi_pending: Option<Box<[Option<u32>; 32]>>,
 }
 
 impl Default for Csr {
@@ -226,6 +229,9 @@ impl Default for Csr {
             exception_pc: 0,
             cause: 0,
             trap_value: 0,
+            nmi_address: None,
+            nmi_length: None,
+            nmi_pending: None,
         }
     }
 }
@@ -1013,6 +1019,57 @@ impl Csr {
         self.vector = Some(self.correct_vector("MTVEC", value, false));
     }
 
+    pub(crate) fn nmi_vector(&mut self, length: bool, value: Option<u32>) -> Result<Option<u32>, String> {
+        let address = if length { self.nmi_address } else { value.or(self.nmi_address) };
+        let size = if length { value.or(self.nmi_length) } else { self.nmi_length };
+        if size.is_some_and(|size| size > 32) {
+            return Err("NMI vector accepts at most 32 entries".into());
+        }
+        if let Some((address, size)) = address.zip(size)
+            && size > 0 && address.checked_add((size - 1) * 4).is_none()
+        {
+            return Err("NMI vector does not fit the RV32 address space".into());
+        }
+        let field = if length { &mut self.nmi_length } else { &mut self.nmi_address };
+        if let Some(value) = value {
+            *field = Some(value);
+            if length && let Some(pending) = self.nmi_pending.as_mut() {
+                pending[value as usize..].fill(None);
+            }
+            Ok(None)
+        } else {
+            Ok(*field)
+        }
+    }
+
+    pub(crate) fn set_nmi(&mut self, line: u32, high: bool, cause: Option<u32>) -> Result<(), String> {
+        if self.nmi_address.is_none() || self.nmi_length.is_none() {
+            crate::monitor_log::record(2, "Non maskable interrupt not supported on this CPU. NMIVectorAddress or NMIVectorLength not set");
+            return Ok(());
+        }
+        if line >= self.nmi_length.unwrap() {
+            return Err(format!("NMI line {line} is outside the configured vector"));
+        }
+        if high {
+            self.nmi_pending.get_or_insert_with(|| Box::new([None; 32]))[line as usize] = Some(cause.unwrap_or(line));
+        } else if let Some(lines) = self.nmi_pending.as_mut() {
+            lines[line as usize] = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_nmi(&mut self, pc: u32) -> Option<u32> {
+        let address = self.nmi_address?;
+        let pending = self.nmi_pending.as_mut()?;
+        let (line, cause) = pending.iter_mut().enumerate().find(|(_, cause)| cause.is_some())?;
+        self.exception_pc = pc;
+        self.cause = cause.take().unwrap();
+        self.status = (self.status & !(MPP | MPIE | MIE))
+            | ((self.privilege as u32) << 11) | ((self.status & MIE) << 4);
+        self.privilege = Privilege::Machine;
+        Some(address + line as u32 * 4)
+    }
+
     pub fn trap(&mut self, pc: u32, cause: u32, value: u32) -> Option<u32> {
         let code = cause & !INTERRUPT;
         let clic = self.clic_mode();
@@ -1179,6 +1236,21 @@ fn vector_target(vector: u32, cause: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nmi_uses_its_own_vector_and_preserves_interrupted_pc_with_mie_clear() {
+        let mut csr = Csr::default();
+        csr.nmi_vector(false, Some(0x8000)).unwrap();
+        csr.nmi_vector(true, Some(3)).unwrap();
+        csr.set_nmi(2, true, Some(0x8000_0042)).unwrap();
+        csr.set_nmi(1, true, None).unwrap();
+        csr.set_nmi(1, false, None).unwrap();
+        assert_eq!(csr.take_nmi(0x1000), Some(0x8008));
+        assert_eq!(csr.monitor_trap_register("mcause"), Some(0x8000_0042));
+        assert_eq!(csr.monitor_trap_register("mepc"), Some(0x1000));
+        assert_eq!(csr.take_nmi(0x8008), None);
+        assert!(csr.set_nmi(3, true, None).is_err());
+    }
 
     #[test]
     fn hpm_counter_access_uses_each_counter_enable_bit() {

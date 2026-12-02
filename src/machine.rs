@@ -1017,6 +1017,14 @@ impl Machine {
         Some(hart.arm32.as_mut()?.drive_interrupt(input, asserted))
     }
 
+    pub(crate) fn riscv_nmi_csr(&mut self, name: &str) -> Result<&mut Csr, String> {
+        let hart = self.named_hart(name)?;
+        if hart.arm32.is_some() || hart.arm64.is_some() || hart.thumb.is_some() || hart.rv64.is_some() || hart.legacy_cpu.is_some() {
+            return Err("NMI vector configuration requires an RV32 CPU".into());
+        }
+        Ok(&mut hart.csr)
+    }
+
     pub(crate) fn monitor_named_register(
         &mut self, name: &str, register: &str, value: Option<u64>,
     ) -> Result<Option<u64>, String> {
@@ -5161,6 +5169,11 @@ impl Hart {
         let machine_timer_irq = bus.riscv_machine_timer.as_ref()
             .is_some_and(|timer| self.slot == timer.hart && timer.interrupt_pending());
         let mut pending = clint | (u32::from(machine_timer_irq) * crate::clint::TIMER);
+        if let Some(target) = self.csr.take_nmi(self.pc) {
+            self.pc = target;
+            self.waiting_for_interrupt = false;
+            return Ok(Step::Trap);
+        }
         if let Some(clic) = bus.clic.as_mut() {
             clic.sample_clint(clint);
             if self.csr.clic_mode() {

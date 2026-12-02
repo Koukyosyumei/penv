@@ -1200,6 +1200,8 @@ enum Action {
     ReadCpuPc(String),
     AssertCpuValue(String, Option<String>, u64),
     CpuRegister(String, String, Option<u64>),
+    RiscvNmiVector(String, bool, Option<u32>),
+    RiscvNmi(String, u32, bool, Option<u32>),
     CreateExecutionTrace(String, String, PathBuf, String, bool),
     TrackExecutionTrace(String, crate::thumb::trace::Tracking),
     FinishExecutionTrace(String),
@@ -2840,6 +2842,14 @@ fn run_commands<'a>(
                 writeln!(output.reply(), "{count}").map_err(|error| error.to_string())?;
                 Ok(None)
             }
+            Action::RiscvNmiVector(cpu, length, value) => {
+                if let Some(value) = machine.riscv_nmi_csr(cpu)?.nmi_vector(*length, *value)? {
+                    session.number_mode.print(u64::from(value), 4, &mut output.reply())?;
+                }
+                Ok(None)
+            }
+            Action::RiscvNmi(cpu, line, high, cause) =>
+                machine.riscv_nmi_csr(cpu)?.set_nmi(*line, *high, *cause).map(|()| None),
             Action::CpuRegister(cpu, register, value) => {
                 machine.monitor_named_register(cpu, register, *value).and_then(|value| {
                     if let Some(value) = value {
@@ -8019,6 +8029,14 @@ fn execute(
                 resolve(target)?.trim_start_matches("sysbus.").into(), (*register).into(), value,
             ))
         }
+        [target, property @ ("NMIVectorAddress" | "NMIVectorLength"), value @ ..] if value.len() <= 1 =>
+            Some(Action::RiscvNmiVector(resolve(target)?.trim_start_matches("sysbus.").into(),
+                *property == "NMIVectorLength",
+                value.first().map(|value| crate::parse_address(resolve(value)?)).transpose()?)),
+        [target, "OnNMI", line, high, cause @ ..] if cause.len() <= 1 =>
+            Some(Action::RiscvNmi(resolve(target)?.trim_start_matches("sysbus.").into(),
+                crate::parse_address(resolve(line)?)?, parse_tester_bool(resolve(high)?)?,
+                cause.first().map(|value| crate::parse_address(resolve(value)?)).transpose()?)),
         [target, "JVT", value @ ..] if value.len() <= 1 => {
             let value = value.first().map(|value| crate::parse_address64(resolve(value)?)).transpose()?;
             Some(Action::CpuRegister(
@@ -8356,7 +8374,7 @@ fn execute(
                         | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::SetDisassemblyLog(..)
                     | Action::EnableOpcodeCatalog(..) | Action::OpcodeCatalogNames | Action::ListOpcodeCounters(..)
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
-                        | Action::CpuRegister(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
+                        | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
                         | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
