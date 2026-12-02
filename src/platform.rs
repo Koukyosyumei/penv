@@ -891,6 +891,23 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "GPIOPort.OpenTitan_GPIO" => {
+                let mut gpio = crate::opentitan_gpio::Gpio::default();
+                gpio.name = entry.name.clone();
+                gpio.base = entry.address()?;
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected GPIO output route"))?;
+                    let slot = match signal.trim() {
+                        "IRQ" => &mut gpio.irq,
+                        "FatalAlert" => &mut gpio.fatal_alert,
+                        _ => return Err(entry.error("unknown OpenTitan GPIO output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate GPIO output route"));
+                    }
+                }
+                machine.bus.map_opentitan_gpio(gpio).map_err(|error| entry.error(&error))?;
+            }
             "SPI.OpenTitan_SpiDevice" => {
                 let mut device = crate::bus::OpenTitanSpiDeviceMapping {
                     name: entry.name.clone(), base: entry.address()?, model: Default::default(),

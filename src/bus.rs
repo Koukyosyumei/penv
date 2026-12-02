@@ -638,6 +638,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_gpios: Vec<crate::opentitan_gpio::Gpio>,
     pub(crate) opentitan_spi_devices: Vec<OpenTitanSpiDeviceMapping>,
     pub(crate) opentitan_spi_hosts: Vec<crate::opentitan_spi_host::Host>,
     pub(crate) opentitan_i2cs: Vec<OpenTitanI2cMapping>,
@@ -4088,6 +4089,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::opentitan_gpio::Gpio::SIZE))
             || self.opentitan_spi_devices.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanSpiDeviceMapping::SIZE))
             || self.opentitan_spi_hosts.iter().any(|host| overlaps_range(start, end, host.base, crate::opentitan_spi_host::Host::SIZE))
             || self.opentitan_i2cs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_i2c::OpenTitanI2c::SIZE))
@@ -4571,6 +4573,34 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_gpio(&mut self, gpio: crate::opentitan_gpio::Gpio) -> Result<(), String> {
+        self.check_peripheral_range(gpio.base, crate::opentitan_gpio::Gpio::SIZE)?;
+        self.opentitan_gpios.push(gpio);
+        Ok(())
+    }
+
+    pub(crate) fn drive_opentitan_gpio(&mut self, target: &str, pin: u32, active: bool) -> Option<Result<(), String>> {
+        let name = target.trim_start_matches("sysbus.");
+        let index = self.opentitan_gpios.iter().position(|gpio| gpio.name == name)?;
+        if pin >= 32 {
+            return Some(Err("OpenTitan GPIO pin is outside 0 through 31".into()));
+        }
+        self.opentitan_gpios[index].set_input(pin as u8, active);
+        self.refresh_opentitan_gpio(index);
+        Some(Ok(()))
+    }
+
+    pub(crate) fn refresh_opentitan_gpio(&mut self, index: usize) {
+        let gpio = &self.opentitan_gpios[index];
+        if let Some((name, source)) = &gpio.irq
+            && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+            plic.set_line(*source, gpio.interrupt());
+        }
+        for (_, led) in self.gpio_leds.iter_mut().filter(|(base, _)| *base == gpio.base) {
+            led.sample_level(gpio.level(led.pin), self.led_events);
+        }
     }
 
     pub(crate) fn map_opentitan_spi_device(&mut self, device: OpenTitanSpiDeviceMapping) -> Result<(), String> {
@@ -5764,10 +5794,12 @@ impl Bus {
             (gpio.base, gpio.output_level(usize::from(pin)))
         } else if let Some(gpio) = self.rzg_gpios.iter().find(|gpio| gpio.name == parent) {
             (gpio.windows.first().ok_or("RZ/G GPIO requires a bus registration")?.base, gpio.output(usize::from(pin)))
+        } else if let Some(gpio) = self.opentitan_gpios.iter().find(|gpio| gpio.name == parent) {
+            (gpio.base, (pin < 32).then(|| gpio.level(pin)))
         } else {
-            return Err(format!("unknown ARM GPIO {parent:?}"));
+            return Err(format!("unknown GPIO {parent:?}"));
         };
-        let level = level.ok_or("ARM GPIO LED pin is outside the controller")?;
+        let level = level.ok_or("LED pin is outside the GPIO controller")?;
         if self.gpio_leds.iter().any(|(_, led)| led.name == name && led.parent.as_deref() == Some(parent)) {
             return Err(format!("duplicate LED {parent}.{name}"));
         }
@@ -6237,6 +6269,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(gpio) = self.opentitan_gpios.iter().find(|gpio| gpio.name == bare) {
+            return (offset < crate::opentitan_gpio::Gpio::SIZE).then(|| gpio.base + offset);
+        }
         if let Some(device) = self.opentitan_spi_devices.iter().find(|device| device.name == bare) {
             return (offset < OpenTitanSpiDeviceMapping::SIZE).then(|| device.base + offset);
         }
@@ -11963,6 +11998,9 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_gpios.iter().find_map(|gpio| gpio.offset(address, N).map(|offset| gpio.read(offset))) {
+            return Ok(value);
+        }
         if let Some((device, offset, width)) = self.opentitan_spi_devices.iter_mut().find_map(|device| {
             device.offset(address, N).map(|(offset, width)| (device, offset, width))
         }) {
@@ -13881,6 +13919,12 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_gpios.iter().enumerate()
+            .find_map(|(index, gpio)| gpio.offset(address, width).map(|offset| (index, offset))) {
+            self.opentitan_gpios[index].write(offset, value);
+            self.refresh_opentitan_gpio(index);
             return Ok(());
         }
         if let Some((index, offset, access)) = self.opentitan_spi_devices.iter().enumerate().find_map(|(index, device)| {

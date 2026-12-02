@@ -1086,7 +1086,7 @@ enum Action {
     XadcVoltage(String, String, f64),
     ArmStm32UartOverlay(crate::bus::ArmStm32Uart),
     SpiFlashOverlay(String, usize, crate::arm32::spi_nor::Model, u32),
-    ArmGpioLedOverlay(String, String, u8),
+    ArmGpioLedOverlay(String, Vec<(String, u8)>),
     RamOverlay(Vec<(String, Option<String>, u64, u32)>),
     ExternalPmpOverlay(String, String, usize),
     CreateRv64Switch(String),
@@ -2503,7 +2503,8 @@ fn run_commands<'a>(
                 }
             }
             Action::ClicGpio(name, id, asserted) => {
-                if let Some(result) = machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted)
+                if let Some(result) = machine.bus.drive_opentitan_gpio(name, *id, *asserted)
+                    .or_else(|| machine.bus.drive_xilinx_gpio(name, *id as usize, *asserted))
                     .or_else(|| machine.bus.drive_rzg_gpio(name, *id as usize, *asserted))
                 {
                     result.map(|()| None)
@@ -2550,8 +2551,11 @@ fn run_commands<'a>(
             }
             Action::ExternalPmpOverlay(cpu, name, entries) =>
                 session.attach_external_pmp(machine, cpu, name, *entries).map(|()| None),
-            Action::ArmGpioLedOverlay(parent, name, pin) => {
-                machine.bus.add_arm_gpio_led(parent, name, *pin, false).map(|()| None)
+            Action::ArmGpioLedOverlay(parent, leds) => {
+                for (name, pin) in leds {
+                    machine.bus.add_arm_gpio_led(parent, name, *pin, false)?;
+                }
+                Ok(None)
             }
             Action::SpiFlashOverlay(parent, chip_select, model, size) => {
                 machine.bus.attach_monitor_spi_flash(parent, *chip_select, *model, *size).map(|()| None)
@@ -6087,16 +6091,26 @@ fn parse_live_overlay(source: &str, root: &Path) -> Result<Action, String> {
         };
         return Ok(Action::SpiFlashOverlay(parent.into(), chip_select, model, size));
     }
-    if let [first, second] = entries.as_slice()
-        && let (gpio, led) = if first.model.is_empty() { (first, second) } else { (second, first) }
-        && gpio.model.is_empty() && led.model == "Miscellaneous.LED" && led.body.is_empty()
-        && let Some((parent, _)) = led.registration.as_deref().and_then(|value| value.split_once(' '))
-        && gpio.name == parent && let [(_, wire)] = gpio.body.as_slice()
-        && let Some((output, input)) = wire.split_once("->")
-        && input.trim() == format!("{}@0", led.name)
+    if let Some(gpio) = entries.iter().find(|entry| entry.model.is_empty() && entry.registration.is_none())
+        && !gpio.body.is_empty() && entries.len() == gpio.body.len() + 1
+        && entries.iter().filter(|entry| entry.name != gpio.name)
+            .all(|entry| entry.model == "Miscellaneous.LED" && entry.body.is_empty())
     {
-        let pin = u8::try_from(crate::parse_address(output.trim())?).map_err(|_| "LED pin exceeds byte width")?;
-        return Ok(Action::ArmGpioLedOverlay(parent.into(), led.name.clone(), pin));
+        let mut leds = Vec::new();
+        for (_, wire) in &gpio.body {
+            let (pin, input) = wire.split_once("->").ok_or("expected a GPIO LED route")?;
+            let name = input.trim().strip_suffix("@0").ok_or("expected LED input 0")?;
+            let pin = u8::try_from(crate::parse_address(pin.trim())?).map_err(|_| "LED pin exceeds byte width")?;
+            let led = entries.iter().find(|entry| entry.name == name).ok_or("unknown LED in GPIO route")?;
+            if !led.registration.as_deref().and_then(|value| value.split_once(' '))
+                .is_some_and(|(parent, _)| parent == gpio.name)
+                || leds.iter().any(|(existing, _)| existing == name)
+            {
+                return Err("invalid or duplicate LED registration".into());
+            }
+            leds.push((name.to_owned(), pin));
+        }
+        return Ok(Action::ArmGpioLedOverlay(gpio.name.clone(), leds));
     }
     if let [button] = entries.as_slice() && button.model == "Miscellaneous.Button"
         && let Some((parent, _)) = button.registration.as_deref().and_then(|value| value.split_once(' '))

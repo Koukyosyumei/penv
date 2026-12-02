@@ -2439,6 +2439,10 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for index in 0..self.bus.opentitan_gpios.len() {
+                self.bus.opentitan_gpios[index].reset();
+                self.bus.refresh_opentitan_gpio(index);
+            }
             for index in 0..self.bus.opentitan_spi_devices.len() {
                 self.bus.opentitan_spi_devices[index].model.reset();
                 self.bus.sync_opentitan_spi_device_interrupts(index);
