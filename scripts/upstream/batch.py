@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
 from threading import Thread
 import xml.etree.ElementTree as ET
 
@@ -124,9 +125,10 @@ def gdb_observations(node, record):
 class SuiteListener:
     ROBOT_LISTENER_API_VERSION = 3
 
-    def __init__(self, endpoint, active, out, xml, case_timeouts, gdb_suite=False):
+    def __init__(self, endpoint, active, out, xml, host_case_timeout, case_timeouts, gdb_suite=False):
         self.endpoint, self.active, self.out, self.xml = endpoint, active, out, xml
         self.results = {}
+        self.host_case_timeout = host_case_timeout
         self.case_timeouts = case_timeouts
         self.gdb_suite = gdb_suite
         self.endpoint.states = {}
@@ -144,7 +146,12 @@ class SuiteListener:
         log = log_dir / f"{Path(case['path']).stem}.renode_stderr.log"
         log.unlink(missing_ok=True)
         os.link(stderr, log)
-        self.endpoint.response_timeout = max(120, self.case_timeouts.get(case["id"], 120))
+        from robot.utils import timestr_to_secs
+
+        limit = self.case_timeouts.get(case["id"], self.host_case_timeout)
+        if data.timeout:
+            limit = min(limit, timestr_to_secs(str(data.timeout)))
+        self.endpoint.response_timeout = max(0.1, limit - min(10, limit / 10))
         missing = [state for state in keyword_states(data, "Requires")
                    if state not in self.endpoint.states]
         if missing:
@@ -167,6 +174,15 @@ class SuiteListener:
         write_case(case, dict(record, provisional=True), directory)
         if self.gdb_suite:
             self.reap_gdb()
+
+    def end_suite(self, data, result):
+        from robot.libraries.BuiltIn import BuiltIn
+
+        try:
+            processes = BuiltIn().get_library_instance("Process")
+        except RuntimeError:
+            return
+        processes.terminate_all_processes(kill=True)
 
     @staticmethod
     def reap_gdb():
@@ -264,14 +280,14 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
             xml = out / "robot.xml"
             endpoint = LiveEndpoint(renode, binary, out, assets, False)
             endpoint.rust_monitor = rust_monitor
-            listener = SuiteListener(endpoint, active, out, xml, case_timeouts,
+            listener = SuiteListener(endpoint, active, out, xml, host_case_timeout, case_timeouts,
                                      path.startswith("tests/unit-tests/gdb/"))
             # This suite sleeps while a GPIO button is held. Advance its single
             # Cortex-M machine during the same keyword before releasing the button.
             virtual_sleep = (VirtualSleepListener(endpoint)
                              if not rust_monitor and path == "tests/platforms/STM32F072b.robot" else None)
             listeners = [listener, virtual_sleep] if virtual_sleep else [listener]
-            with endpoint.server() as server:
+            with TemporaryDirectory(prefix="penv-robot-") as temp, endpoint.server() as server:
                 worker = Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 try:
@@ -282,6 +298,7 @@ def run_suite(task, *, options, renode, binary, assets, host_case_timeout, rust_
                               variable=["SKIP_RUNNING_SERVER:True", "SAVE_LOGS:False",
                                         "CREATE_SNAPSHOT_ON_FAIL:False",
                                         f"PORT_NUMBER:{server.server_address[1]}",
+                                        f"TEMPDIR:{temp}",
                                         f"HOTSPOT_ACTION:{hotspot or 'None'}",
                                         f"RESULTS_DIRECTORY:{out}", f"RENODETOOLS:{renode / 'tools'}",
                                         f"RENODEKEYWORDS:{renode / 'tests/renode-keywords.robot'}"])
