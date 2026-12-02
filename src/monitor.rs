@@ -1558,7 +1558,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::AssembleBlock(..) | Action::AddStackAccessHook(..) | Action::AddCsrHook(..) | Action::VectorRegisterLength(..) | Action::BusScalar(_)
                     | Action::MonitorCreateMachine(..) | Action::MonitorSelectMachine(..) | Action::PlatformFragment(..) | Action::ReadLogLevels | Action::ExportPeripherals(..)
                     | Action::LoadScopedHex(..) | Action::LoadMonitorElf(..) | Action::LoadAtags(..) | Action::RegisterCfiFlash(..) | Action::LoadMonitorBinary(..) | Action::ZeroMemoryRange(..) | Action::CpuBlockSize(..) | Action::CpuDebugMode(..) | Action::CpuBlockHook(..) | Action::CpuWfiHook(..) | Action::CpuExecutedInstructions(..) | Action::CpuWillExecuteIt(..) | Action::CpuCondition(..) | Action::NvicPriorityBoost(..)
-                    | Action::Frequency(..) | Action::NvicPending(..) | Action::MachineReset(..) | Action::CpuReset(..)
+                    | Action::Frequency(..) | Action::NvicPending(..) | Action::NvicGpio(..) | Action::MachineReset(..) | Action::CpuReset(..)
                     | Action::CpuMips(..) | Action::ReadCpuMips(..) | Action::RequireFullCsrValidation(..) | Action::ReadCsrValidation(..)
                     | Action::CpuStep(..) | Action::ClearTranslationCache(..) | Action::CpuPc(..) | Action::ReadCpuPc(_) | Action::SymbolAddress(..) | Action::ExecutionMode(..)
                     | Action::CreateExecutionTrace(..) | Action::FinishExecutionTrace(..) | Action::TrackExecutionTrace(..) | Action::TrackArmRegisters(..) | Action::SetDisassemblyLog(..)
@@ -2514,7 +2514,9 @@ fn run_commands<'a>(
                 machine.add_monitor_cpu_hook(cpu, *address, hook.clone()).map(|()| None)
             }
             Action::ClicGpio(name, id, asserted) if machine.is_cortex_m() => {
-                if machine.bus.drive_renesas_ra_event(name, *id as usize, *asserted)
+                if let Some(result) = machine.bus.drive_apollo4_gpio(name, *id, *asserted) {
+                    result.map(|()| None)
+                } else if machine.bus.drive_renesas_ra_event(name, *id as usize, *asserted)
                     || machine.bus.drive_renesas_gpio(name, *id as usize, *asserted)
                 {
                     Ok(None)
@@ -3261,6 +3263,8 @@ fn run_commands<'a>(
             Action::NvicGpio(target, line, high) => {
                 let name = target.trim_start_matches("sysbus.");
                 if let Some(result) = machine.bus.drive_veer_pic(name, *line, *high) {
+                    result.map(|()| None)
+                } else if let Some(result) = machine.bus.drive_apollo4_gpio(name, *line, *high) {
                     result.map(|()| None)
                 } else if *line >= 32 {
                     Err("expected NVIC IRQ line 0 through 31".into())

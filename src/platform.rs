@@ -498,7 +498,7 @@ fn apply_repl_overrides(entries: &mut Vec<Entry>) -> Result<(), String> {
             && let Some(&index) = declarations.get(&entry.name)
             && matches!(
                 merged[index].model.as_str(),
-                "Timers.STM32_Timer" | "GPIOPort.STM32_GPIOPort" | "GPIOPort.STM32F1GPIOPort"
+                "Timers.STM32_Timer" | "GPIOPort.STM32_GPIOPort" | "GPIOPort.STM32F1GPIOPort" | "GPIOPort.AmbiqApollo4_GPIO"
             )
             && entry.body.iter().all(|(_, text)| {
                 text.split_once("->").is_some_and(|(source, _)| {
@@ -754,6 +754,7 @@ fn load_platform(
     let mut stm32_gpios = Vec::new();
     let mut stm32f1_afio = None;
     let mut gpio_leds = Vec::new();
+    let mut apollo4_led_inputs = Vec::new();
     let mut gpio_pwm_testers = Vec::new();
     let mut gpio_buttons = Vec::new();
     let mut stm32_i2cs = Vec::new();
@@ -1647,6 +1648,37 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "GPIOPort.AmbiqApollo4_GPIO" if cortex_m => {
+                let mut routes = [None; 8];
+                let base = entry.address()?;
+                for (_, wire) in &entry.body {
+                    let (source, destination) = wire.split_once("->")
+                        .ok_or_else(|| entry.error("expected Apollo4 GPIO output route"))?;
+                    let (target, pin) = destination.trim().split_once('@')
+                        .ok_or_else(|| entry.error("expected GPIO destination pin"))?;
+                    let source = source.trim();
+                    if let Ok(output) = irq_index(source, 128) {
+                        if pin != "0" || !entries.iter().any(|led| led.name == target
+                            && led.model == "Miscellaneous.LED")
+                        {
+                            return Err(entry.error("expected Apollo4 GPIO output connected to an LED"));
+                        }
+                        apollo4_led_inputs.push((target, (entry.name.as_str(), base, output)));
+                        continue;
+                    }
+                    let output = (0..8).find(|index| source == format!("McuN{}IrqBank{}", index / 4, index % 4))
+                        .ok_or_else(|| entry.error("unknown Apollo4 GPIO interrupt output"))?;
+                    if !entries.iter().any(|controller| controller.name == target && controller.model == "IRQControllers.NVIC") {
+                        return Err(entry.error("expected Apollo4 GPIO interrupt connected to an NVIC"));
+                    }
+                    let pin = irq_index(pin, 256).map_err(|error| entry.error(&error))?;
+                    if routes[output].replace(pin).is_some() {
+                        return Err(entry.error("duplicate Apollo4 GPIO interrupt output"));
+                    }
+                }
+                let gpio = crate::apollo4_gpio::Gpio::new(base, entry.name.clone(), routes);
+                machine.bus.map_apollo4_gpio(gpio).map_err(|error| entry.error(&error))?;
+            }
             "Analog.AmbiqApollo4_ADC" if cortex_m => {
                 let [(_, wire)] = entry.body.as_slice() else {
                     return Err(entry.error("Apollo4 ADC requires an NVIC interrupt route"));
@@ -2374,6 +2406,11 @@ fn load_platform(
         };
         let mut gpio_ports = HashMap::new();
         let mut led_inputs = HashMap::new();
+        for (name, input) in apollo4_led_inputs {
+            if led_inputs.insert(name, input).is_some() {
+                return Err(entry.error("duplicate Apollo4 GPIO LED connection"));
+            }
+        }
         let mut pwm_inputs = HashMap::new();
         let mut flash_selects = HashMap::new();
         for &entry in &stm32_gpios {
@@ -3220,7 +3257,8 @@ fn load_platform(
             nvic.configure_mpu(mpu_regions.unwrap_or(if cortex_m7 { 16 } else { 8 }));
         }
         let nvic_lines = (irq_lines as usize).max(machine.bus.renesas_icu_output_count())
-            .max(machine.bus.samd5_uart_nvic_lines());
+            .max(machine.bus.samd5_uart_nvic_lines())
+            .max(machine.bus.apollo4_gpio_nvic_lines());
         machine.bus.nvic.as_mut().unwrap().set_external_lines(nvic_lines);
         if let Some(controller) = nvic.filter(|controller| controller.registration.is_some()) {
             machine.bus.set_nvic_name(controller.name.clone());
