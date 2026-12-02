@@ -416,6 +416,9 @@ pub(crate) fn configure_rv32_cpu(
             hart.set_mtvec(DEFAULT_MTVEC);
         }
     }
+    if entry.model == "CPU.VeeR_EL2" && default_vector_mapped {
+        hart.set_mtvec(DEFAULT_MTVEC);
+    }
     if let Some((external, count)) = external_pmp {
         if smepmp {
             return Err(external.error("Smepmp requires internal PMP"));
