@@ -671,6 +671,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_aon_timers: Vec<crate::opentitan_aon_timer::Timer>,
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
@@ -4128,6 +4129,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_aon_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_aon_timer::Timer::SIZE))
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
@@ -4618,6 +4620,26 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_aon_timer(&mut self, timer: crate::opentitan_aon_timer::Timer) -> Result<(), String> {
+        self.check_peripheral_range(timer.base, crate::opentitan_aon_timer::Timer::SIZE)?;
+        self.opentitan_aon_timers.push(timer);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_aon_interrupts(&mut self, index: usize) {
+        let timer = &self.opentitan_aon_timers[index];
+        let pending = timer.interrupts();
+        for (bit, route) in timer.routes[..2].iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                let active = pending & (1 << bit) != 0;
+                if plic.line_is_asserted(*source) != active {
+                    plic.set_line(*source, active);
+                }
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_timer(&mut self, device: crate::opentitan_timer::Timer) -> Result<(), String> {
@@ -6404,6 +6426,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(timer) = self.opentitan_aon_timers.iter().find(|timer| timer.name == bare) {
+            return (offset < crate::opentitan_aon_timer::Timer::SIZE).then(|| timer.base + offset);
+        }
         if let Some(timer) = self.opentitan_timers.iter().find(|timer| timer.name == bare) {
             return (offset < crate::opentitan_timer::Timer::SIZE).then(|| timer.base + offset);
         }
@@ -9770,6 +9795,13 @@ impl Bus {
     }
 
     pub fn tick_plic(&mut self) -> u32 {
+        if !self.opentitan_aon_timers.is_empty() {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.opentitan_aon_timers.len() {
+                self.opentitan_aon_timers[index].advance(now);
+                self.sync_opentitan_aon_interrupts(index);
+            }
+        }
         let gpio = self.miv_gpios.iter().filter_map(|device| Some((device.irq?, device.interrupt())));
         let timers = self.miv_timers.iter().filter_map(|device| Some((device.irq?, device.interrupt())));
         for ((controller, source), level) in gpio.chain(timers) {
@@ -12151,6 +12183,13 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((index, offset)) = self.opentitan_aon_timers.iter().enumerate()
+            .find_map(|(index, timer)| timer.offset(address, N).map(|offset| (index, offset))) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.opentitan_aon_timers[index].advance(now);
+            self.sync_opentitan_aon_interrupts(index);
+            return Ok(self.opentitan_aon_timers[index].read(offset, now));
+        }
         if matches!(N, 1 | 4) && address.is_multiple_of(N as u32)
             && let Some((timer, offset)) = self.opentitan_timers.iter().find_map(|timer| timer.offset(address).map(|offset| (timer, offset))) {
             let value = timer.read(offset & !3, self.monitor_time_ns(self.uart_clock_step));
@@ -14097,6 +14136,13 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_aon_timers.iter().enumerate()
+            .find_map(|(index, timer)| timer.offset(address, width).map(|offset| (index, offset))) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.opentitan_aon_timers[index].write(offset, value, now);
+            self.sync_opentitan_aon_interrupts(index);
             return Ok(());
         }
         if matches!(width, 1 | 4) && address.is_multiple_of(width as u32)

@@ -894,6 +894,7 @@ fn load_platform(
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
+            "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_KMAC" => {
                 let mut device = crate::opentitan_kmac::Device::new(entry.name.clone(), entry.address()?);
                 let signals = ["KmacDoneIRQ", "FifoEmptyIRQ", "KmacErrorIRQ", "RecoverableAlert", "FatalAlert"];
@@ -5276,6 +5277,39 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
         }
         _ => Err(entry.error(&format!("expected direct interrupt wiring {expected}"))),
     }
+}
+
+fn map_opentitan_aon_timer(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut properties = HashMap::new();
+    let mut routes = [const { None }; 3];
+    for (_, line) in &entry.body {
+        if let Some((signal, target)) = line.split_once("->") {
+            let index = match signal.trim() {
+                "WakeupTimerExpired" => 0,
+                "WatchdogTimerBark" => 1,
+                "FatalAlert" => 2,
+                _ => return Err(entry.error("unknown AON timer output")),
+            };
+            if routes[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                return Err(entry.error("duplicate AON timer output"));
+            }
+        } else {
+            let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected AON timer property"))?;
+            let name = name.trim();
+            if !matches!(name, "powerManager" | "resetManager" | "frequency")
+                || properties.insert(name, value.trim()).is_some() {
+                return Err(entry.error("unknown or duplicate AON timer property"));
+            }
+        }
+    }
+    let property = |name| properties.get(name).copied().ok_or_else(|| entry.error(&format!("missing AON timer property {name}")));
+    let frequency = properties.get("frequency").map_or(Ok(200_000), |s| number(s))
+        .map_err(|error| entry.error(&error))?;
+    if frequency == 0 { return Err(entry.error("expected positive AON timer frequency")); }
+    let mut timer = crate::opentitan_aon_timer::Timer::new(entry.name.clone(), entry.address()?, frequency.into(),
+        property("powerManager")?.into(), property("resetManager")?.into());
+    timer.routes = routes;
+    bus.map_opentitan_aon_timer(timer).map_err(|error| entry.error(&error))
 }
 
 fn map_opentitan_key_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
