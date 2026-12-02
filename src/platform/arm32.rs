@@ -504,6 +504,9 @@ pub(super) fn construct(
                 let (base, _) = super::sysbus_range(entry, crate::arm32::sp804::Sp804::SIZE)?;
                 machine.bus.map_sp804(crate::arm32::sp804::Sp804::new(base, u64::from(frequency), routes))?;
             }
+            "Timers.SunxiTimer" | "Timers.SunxiHighSpeedTimer" => {
+                map_sunxi_timer(entry, &cpu_controllers, &mut machine.bus)?;
+            }
             "SD.SunxiMMC" => {
                 use crate::arm32::sunxi_mmc::SunxiMmc;
                 let (base, _) = super::sysbus_range(entry, SunxiMmc::SIZE)?;
@@ -1236,6 +1239,52 @@ fn map_zynqmp_dma(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::
     bus.map_zynqmp_dma(crate::arm32::zynqmp_dma::ZynqmpDma::new(
         entry.name.clone(), entry.address()?, channels, routes,
     )).map_err(|error| entry.error(&error))
+}
+
+fn map_sunxi_timer(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let high_speed = entry.model == "Timers.SunxiHighSpeedTimer";
+    let (wires, properties): (Vec<_>, Vec<_>) =
+        entry.body.iter().cloned().partition(|(_, line)| line.contains("->"));
+    let allowed: &[_] = if high_speed { &["frequency"] } else { &[] };
+    let fields = keys_in(entry, &properties, allowed)?;
+    let frequency = if high_speed {
+        let value = fields.first().ok_or_else(|| entry.error("Sunxi high-speed timer requires a frequency"))?.1;
+        let value = crate::parse_address64(value).map_err(|error| entry.error(&error))?;
+        if value == 0 {
+            return Err(entry.error("Sunxi high-speed timer frequency must be positive"));
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let mut routes = Vec::new();
+    for (_, line) in &wires {
+        let (source, destinations) = line.split_once("->").unwrap();
+        let channels = if high_speed {
+            interrupt_range(source, 4).map_err(|error| entry.error(error))?
+        } else {
+            match source.trim() {
+                "Timer0Irq" => 0..1,
+                "Timer1Irq" => 1..2,
+                _ => return Err(entry.error("unknown Sunxi timer output")),
+            }
+        };
+        for destination in destinations.split('|') {
+            let (name, pins) = destination.trim().split_once('@')
+                .ok_or_else(|| entry.error("Sunxi timer output requires a GIC interrupt"))?;
+            let slot = controllers.iter().position(|&controller| controller == Some(name.trim()))
+                .ok_or_else(|| entry.error("unknown Sunxi timer interrupt controller"))?;
+            let pins = interrupt_range(pins, 988).map_err(|error| entry.error(error))?;
+            if channels.len() != pins.len() {
+                return Err(entry.error("Sunxi timer interrupt ranges differ in length"));
+            }
+            routes.extend(channels.clone().zip(pins).map(|(channel, pin)| (channel, slot, pin)));
+        }
+    }
+    let default_size = if high_speed { 0x2000 } else { 0x400 };
+    let (base, _) = super::sysbus_range(entry, default_size)?;
+    bus.map_sunxi_timer(crate::arm32::sunxi_timer::SunxiTimer::new(base, frequency, routes))
+        .map_err(|error| entry.error(&error))
 }
 
 fn map_cadence_ttc(entry: &Entry, controllers: &[Option<&str>], bus: &mut crate::bus::Bus) -> Result<(), String> {

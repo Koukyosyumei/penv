@@ -801,6 +801,7 @@ pub struct Bus {
     pub(crate) rzg_cpu_actions: std::collections::VecDeque<crate::arm32::rzg_cpg::CpuAction>,
     virtual_consoles: Vec<VirtualConsole>,
     rzg_scifas: Vec<crate::arm32::rzg_scifa::Scifa>,
+    arm_sunxi_timers: Vec<crate::arm32::sunxi_timer::SunxiTimer>,
     arm_sunxi_mmc: Vec<crate::arm32::sunxi_mmc::SunxiMmc>,
     arm_ehci: Vec<crate::arm32::ehci::Ehci>,
     arm_pl031: Vec<crate::arm32::pl031::Pl031>,
@@ -4176,6 +4177,7 @@ impl Bus {
             || self.xilinx_qspis.iter().any(|device| overlaps_range(start, end, device.base, device.aperture))
             || self.arm_global_timers.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::global_timer::GlobalTimer::SIZE))
             || self.arm_sp804.iter().any(|device| overlaps_range(start, end, device.base, crate::arm32::sp804::Sp804::SIZE))
+            || self.arm_sunxi_timers.iter().any(|device| overlaps_range(start, end, device.base, device.size))
             || self.arm_sunxi_mmc.iter().any(|device| {
                 overlaps_range(start, end, device.base, crate::arm32::sunxi_mmc::SunxiMmc::SIZE)
             })
@@ -6210,6 +6212,22 @@ impl Bus {
         }
     }
 
+    pub(crate) fn map_sunxi_timer(&mut self, timer: crate::arm32::sunxi_timer::SunxiTimer) -> Result<(), String> {
+        self.check_peripheral_range(timer.base, timer.size)?;
+        self.arm_sunxi_timers.push(timer);
+        Ok(())
+    }
+
+    fn refresh_sunxi_timer_irq(&mut self, index: usize) {
+        for route in 0..self.arm_sunxi_timers[index].routes.len() {
+            let (channel, slot, pin) = self.arm_sunxi_timers[index].routes[route];
+            let level = self.arm_sunxi_timers[index].irq(channel);
+            if let Some((gic, _)) = self.arm_gic_for_cpu_mut(slot) {
+                gic.set_shared(pin, level);
+            }
+        }
+    }
+
     pub(crate) fn map_sunxi_mmc(&mut self, device: crate::arm32::sunxi_mmc::SunxiMmc) -> Result<(), String> {
         self.check_peripheral_range(device.base, crate::arm32::sunxi_mmc::SunxiMmc::SIZE)?;
         self.arm_sunxi_mmc.push(device);
@@ -6509,6 +6527,7 @@ impl Bus {
             || self.cadence_watchdogs.iter().any(crate::arm32::cadence_wdt::Watchdog::active)
             || self.arm_global_timers.iter().any(crate::arm32::global_timer::GlobalTimer::active)
             || self.arm_sp804.iter().any(crate::arm32::sp804::Sp804::active)
+            || self.arm_sunxi_timers.iter().any(crate::arm32::sunxi_timer::SunxiTimer::active)
             || self.arm_pl031.iter().any(crate::arm32::pl031::Pl031::active)
             || self.zynq_rtcs.iter().any(crate::arm32::zynqmp_rtc::Rtc::active)
     }
@@ -6540,6 +6559,13 @@ impl Bus {
             let now = self.monitor_time_ns(self.uart_clock_step);
             for index in 0..self.cadence_watchdogs.len() {
                 self.advance_cadence_watchdog(index, now);
+            }
+        }
+        if self.arm_sunxi_timers.iter().any(crate::arm32::sunxi_timer::SunxiTimer::active) {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            for index in 0..self.arm_sunxi_timers.len() {
+                self.arm_sunxi_timers[index].advance(now);
+                self.refresh_sunxi_timer_irq(index);
             }
         }
         if self.arm_sp804.iter().any(crate::arm32::sp804::Sp804::active) {
@@ -12384,6 +12410,16 @@ impl Bus {
             return Ok(value);
         }
         if N == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_sunxi_timers.iter().enumerate()
+                .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.arm_sunxi_timers[index].advance(now);
+            let value = self.arm_sunxi_timers[index].read(offset);
+            self.refresh_sunxi_timer_irq(index);
+            return Ok(value);
+        }
+        if N == 4 && address.is_multiple_of(4)
             && let Some((device, offset)) = self.arm_sunxi_mmc.iter()
                 .find_map(|device| device.offset(address).map(|offset| (device, offset)))
         {
@@ -13964,6 +14000,16 @@ impl Bus {
             let now = self.monitor_time_ns(self.uart_clock_step);
             self.arm_sp804[index].write(offset, value, now);
             self.refresh_sp804_irq(index);
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((index, offset)) = self.arm_sunxi_timers.iter().enumerate()
+                .find_map(|(index, timer)| timer.offset(address).map(|offset| (index, offset)))
+        {
+            let now = self.monitor_time_ns(self.uart_clock_step);
+            self.arm_sunxi_timers[index].advance(now);
+            self.arm_sunxi_timers[index].write(offset, value);
+            self.refresh_sunxi_timer_irq(index);
             return Ok(());
         }
         if width == 4 && address.is_multiple_of(4)

@@ -92,7 +92,7 @@ impl Bus {
             && self.rzg_dmacs.is_empty() && self.rzg_scifas.is_empty() && self.virtual_consoles.is_empty()
             && self.arm_gems.iter().all(|gem| !gem.connected())
             && self.uart_file_backends.is_empty() && self.ethernet.is_empty()
-            && self.arm_sunxi_mmc.is_empty()
+            && self.arm_sunxi_mmc.is_empty() && self.arm_sunxi_timers.is_empty()
             && self.arm_ns16550_routes.is_empty() && self.arm_semihosting_slot.is_none()
     }
 
