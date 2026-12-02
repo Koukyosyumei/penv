@@ -278,6 +278,22 @@ pub(super) fn construct(
                     machine.bus.assign_uart_gic(entry.address()?, slot);
                 }
             }
+            "UART.NS16550" => {
+                let (wires, properties): (Vec<_>, Vec<_>) =
+                    entry.body.iter().cloned().partition(|(_, text)| text.contains("->"));
+                let fields = keys_in(entry, &properties, &["wideRegisters"])?;
+                let wide = match fields.as_slice() {
+                    [] => false,
+                    [(_, value)] => super::boolean_value(value)
+                        .ok_or_else(|| entry.error("invalid NS16550 wideRegisters"))?,
+                    _ => return Err(entry.error("duplicate NS16550 wideRegisters")),
+                };
+                let routes = arm_irq_routes_from(
+                    entry, &cpu_controllers, wires.iter().map(|(_, text)| text.as_str()),
+                )?;
+                machine.bus.map_arm_ns16550(&entry.name, entry.address()?, wide, routes)
+                    .map_err(|error| entry.error(&error))?;
+            }
             "UART.Cadence_UART" => map_cadence_uart(entry, &cpu_controllers, &mut machine.bus)?,
             "Miscellaneous.ArmPerformanceMonitoringUnit" => {
                 let cpu = entry.registration.as_deref().and_then(|name| cpus.iter().position(|cpu| cpu.name == name))
@@ -475,8 +491,22 @@ pub(super) fn construct(
             }
             "USBDeprecated.EHCIHostController" => {
                 let (base, aperture) = super::sysbus_range(entry, 0x1000)?;
-                let routes = arm_irq_routes(entry, &cpu_controllers)?;
-                machine.bus.map_ehci(crate::arm32::ehci::Ehci::new(base, aperture, 0x100, 0x40, 1, routes)?)?;
+                let (wires, properties): (Vec<_>, Vec<_>) =
+                    entry.body.iter().cloned().partition(|(_, text)| text.contains("->"));
+                let fields = keys_in(entry, &properties, &[
+                    "ehciBaseAddress", "capabilityRegistersLength", "numberOfPorts",
+                ])?;
+                let field = |key, default| fields.iter().find(|(name, _)| *name == key)
+                    .map_or(Ok(default), |(_, value)| number(value).map_err(|error| entry.error(&error)));
+                let routes = arm_irq_routes_from(
+                    entry, &cpu_controllers, wires.iter().map(|(_, text)| text.as_str()),
+                )?;
+                let device = crate::arm32::ehci::Ehci::new(
+                    base, aperture, field("ehciBaseAddress", 0x100)?,
+                    field("capabilityRegistersLength", 0x40)?, field("numberOfPorts", 1)? as usize,
+                    routes,
+                ).map_err(|error| entry.error(&error))?;
+                machine.bus.map_ehci(device).map_err(|error| entry.error(&error))?;
             }
             "Miscellaneous.Zynq7000_SystemLevelControlRegisters" => {
                 use crate::arm32::zynq7000_slcr::Slcr;
@@ -1316,7 +1346,7 @@ fn map_timer(
             let input = number(input.trim()).map_err(|error| entry.error(&error))?;
             if controllers[slot] != Some(name.trim())
                 || affinities.get(slot) != Some(&affinity)
-                || !(16..32).contains(&input)
+                || input >= 32
                 || interrupts[channel].replace(input as usize).is_some()
             {
                 return Err(entry.error("invalid generic timer interrupt connection"));
@@ -1335,6 +1365,8 @@ fn map_timer(
             _ => return Err(entry.error("unsupported or duplicate generic timer property")),
         }
     }
+    // Local GIC inputs outside the PPI range accept wiring but never assert an interrupt.
+    let interrupts = interrupts.map(|input| input.filter(|id| *id >= 16));
     let frequency =
         frequency.ok_or_else(|| entry.error("generic timer requires a positive frequency"))?;
     if let Some(cpu) = machine.hart_mut(slot).arm64.as_mut() {

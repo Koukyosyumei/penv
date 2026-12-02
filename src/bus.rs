@@ -757,6 +757,7 @@ pub struct Bus {
     arm_gic_window_scopes: BTreeMap<u32, u64>,
     arm_gic_slots: Vec<usize>,
     arm_r5_tcm: std::collections::BTreeMap<(usize, usize), u32>,
+    arm_ns16550_routes: Vec<(usize, Vec<(usize, usize)>)>,
     arm_uart_gic_cpu: std::collections::BTreeMap<u32, usize>,
     arm_extra_gics: Vec<(crate::arm_gic::Gic, Vec<crate::arm_gic::Window>, Vec<usize>)>,
     cadence_timers: Vec<crate::arm32::cadence_ttc::CadenceTtc>,
@@ -4459,6 +4460,11 @@ impl Bus {
                 let other = u64::from(uart.base);
                 start < other + u64::from(uart.size()) && other < end
             })
+            || self.arm_ns16550_routes.iter().any(|(index, _)| {
+                let uart = &self.rv64_devices.uarts[*index];
+                let other = u64::from(uart.base);
+                start < other + uart.size() && other < end
+            })
             || self.ns16550.as_ref().is_some_and(|uart| {
                 let other = u64::from(uart.base);
                 start < other + uart.size() && other < end
@@ -6487,6 +6493,17 @@ impl Bus {
         self.arm_uart_gic_cpu.insert(base, cpu);
     }
 
+    pub(crate) fn map_arm_ns16550(
+        &mut self, name: &str, base: u32, wide: bool, routes: Vec<(usize, usize)>,
+    ) -> Result<(), String> {
+        let uart = crate::rv64_devices::Uart::new(name.to_owned(), base, 0, Vec::new(), false, wide);
+        self.check_peripheral_range(base, uart.size() as u32)?;
+        self.register_traceable_memory(name, &[base], uart.size() as u32);
+        self.arm_ns16550_routes.push((self.rv64_devices.uarts.len(), routes));
+        self.rv64_devices.uarts.push(uart);
+        Ok(())
+    }
+
     pub(crate) fn refresh_arm_gic_inputs(&mut self) {
         if self.arm_global_timers.iter().any(crate::arm32::global_timer::GlobalTimer::active) {
             let now = self.monitor_time_ns(self.uart_clock_step);
@@ -6530,7 +6547,9 @@ impl Bus {
                 }
             }
         }
-        if self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty() {
+        if self.arm_private_timers.is_empty() && self.cadence_timers.is_empty() && self.cadence_uarts.is_empty() && self.pl011_uarts.is_empty()
+            && self.arm_ns16550_routes.is_empty()
+        {
             return;
         }
         let now = self.monitor_time_ns(self.uart_clock_step);
@@ -6550,6 +6569,13 @@ impl Bus {
                 for &(channel, cpu, input) in &timer.routes {
                     if slots.contains(&cpu) {
                         gic.set_shared(input, timer.irq(channel));
+                    }
+                }
+            }
+            for (uart, routes) in &self.arm_ns16550_routes {
+                for &(cpu, input) in routes {
+                    if slots.contains(&cpu) {
+                        gic.set_shared(input, self.rv64_devices.uarts[*uart].pending());
                     }
                 }
             }
