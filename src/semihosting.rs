@@ -179,6 +179,7 @@ impl Semihosting {
         operation: u32,
         argument: u32,
         output: &mut impl Write,
+        error_output: &mut impl Write,
     ) -> Result<(u32, Option<Exit>), String> {
         let field = |offset| {
             let address = argument
@@ -271,7 +272,7 @@ impl Semihosting {
                                 .memory_slice(address, length as usize)
                                 .map_err(|error| format!("semihosting: {error}"))?;
                             if self.split_error && *mode >= 8 {
-                                write(&mut std::io::stderr().lock(), bytes)?;
+                                write(error_output, bytes)?;
                             } else {
                                 write(output, bytes)?;
                             }

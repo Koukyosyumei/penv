@@ -278,6 +278,21 @@ pub(super) fn construct(
                     machine.bus.assign_uart_gic(entry.address()?, slot);
                 }
             }
+            "CPU.SemihostingHandler" => {
+                keys_in(entry, &entry.body, &[])?;
+                let slot = entry.registration.as_deref()
+                    .and_then(|name| cpus.iter().position(|cpu| cpu.name == name))
+                    .ok_or_else(|| entry.error("semihosting handler requires a CPU"))?;
+                if machine.hart_mut(slot).arm32.is_none() || machine.bus.semihosting.is_some() {
+                    return Err(entry.error("expected a single AArch32 semihosting handler"));
+                }
+                machine.bus.arm_semihosting_slot = Some(slot);
+                machine.bus.arm_semihosting_name = Some(format!("{}.{}", cpus[slot].name, entry.name));
+                machine.bus.semihosting = Some(crate::semihosting::Semihosting::default());
+            }
+            "UART.SemihostingUart" => {
+                keys_in(entry, &entry.body, &[])?;
+            }
             "UART.NS16550" => {
                 let (wires, properties): (Vec<_>, Vec<_>) =
                     entry.body.iter().cloned().partition(|(_, text)| text.contains("->"));
@@ -695,6 +710,39 @@ pub(super) fn construct(
             }
             _ => return Err(entry.error("unsupported ARMv7 platform peripheral")),
         }
+    }
+    let handler = entries.iter().find(|entry| entry.model == "CPU.SemihostingHandler");
+    let mut combined = false;
+    for uart in entries.iter().filter(|entry| entry.model == "UART.SemihostingUart") {
+        let mut registration = uart.registration.as_deref().unwrap_or_default().split_whitespace();
+        let parent = registration.next();
+        let port = registration.next();
+        let Some(model) = machine.bus.semihosting.as_mut().filter(|_| {
+            handler.is_some_and(|handler| parent == Some(handler.name.as_str()))
+                && registration.next().is_none()
+        }) else {
+            return Err(uart.error("semihosting UART requires a handler"));
+        };
+        let stream = match port {
+            None | Some(".InputOutputError") if !model.console && !model.split_error => {
+                model.console = true;
+                combined = true;
+                0
+            }
+            Some(".InputOutput") if !model.console => {
+                model.console = true;
+                0
+            }
+            Some(".Error") if !combined && !model.split_error => {
+                model.split_error = true;
+                1
+            }
+            _ => return Err(uart.error("invalid or duplicate semihosting UART registration")),
+        };
+        let handler = handler.unwrap();
+        let cpu = handler.registration.as_deref().unwrap();
+        machine.bus.arm_semihosting_uarts[stream] =
+            Some(format!("{cpu}.{}.{}", handler.name, uart.name));
     }
     let mut hubs = std::collections::BTreeMap::new();
     let usb_registration = |entry: &Entry| -> Result<(String, u8), String> {

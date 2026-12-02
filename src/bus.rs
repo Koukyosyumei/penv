@@ -352,6 +352,7 @@ enum TesterPort {
     NxpFlexcomm(usize),
     RzgScifa(usize),
     VirtualConsole(usize),
+    Semihosting(usize),
 }
 
 #[derive(Clone)]
@@ -696,6 +697,9 @@ pub struct Bus {
     pub thumb_opcode_hooks: crate::thumb::opcode_counter::OpcodeLogHooks,
     pub(crate) thumb_python_opcodes: Vec<(usize, crate::thumb::opcode_counter::HookPhase, u32, u32, usize)>,
     pub(crate) thumb_opcode_worker: Option<crate::cpu_python_hook::SharedHook>,
+    pub(crate) arm_semihosting_uarts: [Option<String>; 2],
+    pub(crate) arm_semihosting_name: Option<String>,
+    pub(crate) arm_semihosting_slot: Option<usize>,
     pub semihosting: Option<crate::semihosting::Semihosting>,
     ram_io_pages: BTreeSet<u32>,
     ram_io_logs: Vec<RamIoRead>,
@@ -9601,8 +9605,21 @@ impl Bus {
         }
     }
 
+    pub(crate) fn observe_semihosting_output(&mut self, stream: usize, bytes: &[u8]) {
+        if self.arm_semihosting_uarts[stream].is_some() {
+            self.observe_uart_output(TesterPort::Semihosting(stream), bytes, self.monitor_log_enabled(1));
+        }
+    }
+
     fn write_uart_input(&mut self, name: &str, bytes: impl Iterator<Item = u8>, tester: bool) -> Result<(), String> {
         let port = self.tester_port(name)?;
+        if let TesterPort::Semihosting(stream) = port {
+            if stream != 0 {
+                return Err("semihosting error UART is output-only".into());
+            }
+            self.semihosting.as_mut().ok_or("missing semihosting handler")?.queue_input(bytes.collect());
+            return Ok(());
+        }
         if let TesterPort::VirtualConsole(index) = port {
             if self.virtual_consoles[index].echo {
                 let bytes = bytes.collect::<Vec<_>>();
@@ -9813,6 +9830,12 @@ impl Bus {
         let name = target.strip_prefix("sysbus.").unwrap_or(target);
         if let Ok(index) = self.virtual_console_index(name) {
             Ok(TesterPort::VirtualConsole(index))
+        } else if let Some(index) = self.arm_semihosting_uarts.iter().position(|uart| {
+            uart.as_deref().is_some_and(|path| {
+                path == name || path.rsplit('.').next() == Some(name)
+            })
+        }) {
+            Ok(TesterPort::Semihosting(index))
         } else if self.is_trivial_uart(target) {
             Ok(TesterPort::Trivial)
         } else if self.potato_uart.as_ref().is_some_and(|uart| uart.name == name) {

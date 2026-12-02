@@ -2488,6 +2488,29 @@ impl Cpu {
         result
     }
 
+    fn semihosting_call(
+        bus: &mut Bus, slot: usize, registers: &mut [u32; 32], output: &mut impl Write,
+    ) -> Result<Step, String> {
+        if bus.arm_semihosting_slot == Some(slot) && let Some(mut handler) = bus.semihosting.take() {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result = handler.call(bus, registers[0], registers[1], &mut stdout, &mut stderr);
+            bus.semihosting = Some(handler);
+            let (value, exit) = result?;
+            output.write_all(&stdout).map_err(|error| error.to_string())?;
+            std::io::stderr().lock().write_all(&stderr).map_err(|error| error.to_string())?;
+            bus.observe_semihosting_output(0, &stdout);
+            bus.observe_semihosting_output(1, &stderr);
+            registers[0] = value;
+            return Ok(exit.map_or(Step::Retired, |exit| Step::Stop(Stop::Semihosting(exit))));
+        }
+        crate::monitor_log::record(2, &format!(
+            "Semihosting handler is not registered; R0=0x{:X} R1=0x{:X}", registers[0], registers[1]
+        ));
+        registers[0] = u32::MAX;
+        Ok(Step::Retired)
+    }
+
     fn step_guest(
         &mut self, pc: &mut u32, registers: &mut [u32; 32],
         bus: &mut Bus, slot: usize, output: &mut impl Write,
@@ -2568,6 +2591,18 @@ impl Cpu {
                 }
                 *pc = pc.wrapping_add(2);
                 return Ok(Step::Retired);
+            }
+            if matches!(raw, 0xbeab | 0xdfab) && self.cpsr & 31 != 0x10 {
+                if bus.trace_instructions() {
+                    bus.trace_instruction(slot, u64::from(*pc), u64::from(raw), 2, true)?;
+                }
+                self.thumb.set_apsr(self.cpsr);
+                *pc = pc.wrapping_add(2);
+                return if self.thumb.instruction_condition() {
+                    Self::semihosting_call(bus, slot, registers, output)
+                } else {
+                    Ok(Step::Retired)
+                };
             }
             if raw & 0xff00 == 0xdf00 {
                 if bus.trace_instructions() {
@@ -3077,6 +3112,10 @@ impl Cpu {
                                 | (u32::from(product == 0) * Z);
                         }
                     }
+                }
+                _ if instruction & 0x0fff_ffff == 0x0f12_3456 && self.cpsr & 31 != 0x10 => {
+                    *pc = next;
+                    return Self::semihosting_call(bus, slot, registers, output);
                 }
                 _ if instruction & 0x0f00_0000 == 0x0f00_0000 => {
                     if self.is_v8r() && self.cpsr & 31 == 0x1a {

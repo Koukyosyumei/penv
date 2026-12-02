@@ -2465,7 +2465,7 @@ impl Thumb {
             }
             0xbeab => {
                 if let Some(mut handler) = bus.semihosting.take() {
-                    let result = handler.call(bus, r[0], r[1], output);
+                    let result = handler.call(bus, r[0], r[1], output, &mut std::io::stderr().lock());
                     bus.semihosting = Some(handler);
                     let (value, exit) = result?;
                     r[0] = value;

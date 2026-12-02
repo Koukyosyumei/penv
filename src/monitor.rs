@@ -1048,6 +1048,7 @@ enum AssemblyAddress {
 }
 
 enum Action {
+    SemihostingWorkingDirectory(String, PathBuf),
     SetEmulationPaused(bool),
     MonitorLog(String),
     Stm32SupplyVoltage(String, f64),
@@ -2937,6 +2938,19 @@ fn run_commands<'a>(
             }
             Action::RiscvNmi(cpu, line, high, cause) =>
                 machine.riscv_nmi_csr(cpu)?.set_nmi(*line, *high, *cause).map(|()| None),
+            Action::SemihostingWorkingDirectory(target, path) => {
+                if machine.bus.arm_semihosting_name.as_deref() != Some(target.as_str()) {
+                    return Err(format!("unknown semihosting handler {target:?}"));
+                }
+                let directory = path.canonicalize()
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if !directory.is_dir() {
+                    return Err(format!("{} is not a directory", directory.display()));
+                }
+                let handler = machine.bus.semihosting.as_mut().ok_or("missing semihosting handler")?;
+                handler.working_directory = Some(directory);
+                Ok(None)
+            }
             Action::CpuRegister(cpu, register, value) => {
                 machine.monitor_named_register(cpu, register, *value).and_then(|value| {
                     if let Some(value) = value {
@@ -8097,13 +8111,24 @@ fn execute(
             resolve(target)?.into(),
             unquote(resolve(name)?).into(),
         )),
+        [target, "WorkingDirectory", path] if target.ends_with(".semihosting") => {
+            Some(Action::SemihostingWorkingDirectory(
+                resolve(target)?.trim_start_matches("sysbus.").into(),
+                snapshot_path(resolve(path)?, script.parent().unwrap_or(Path::new(".")), variables)?,
+            ))
+        }
+        [target, "GetRegister", register] if unquote(resolve(register)?).eq_ignore_ascii_case("cpsr") => {
+            Some(Action::CpuRegister(
+                resolve(target)?.trim_start_matches("sysbus.").into(), "CPSR".into(), None,
+            ))
+        }
         [target, "GetRegister", register]
             if matches!(
                 resolve(register)?
                     .trim_matches('"')
                     .to_ascii_lowercase()
                     .as_str(),
-                "cpsr" | "xpsr"
+                "xpsr"
             ) =>
         {
             let cpu = resolve(target)?;
