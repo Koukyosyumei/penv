@@ -3328,6 +3328,9 @@ fn load_platform(
         machine.set_monitor_cpu_rate(rate)?;
     }
     let cpu = configs[0].1;
+    if configs.iter().any(|config| config.1.model == "CPU.VeeR_EL2") {
+        machine.bus.guest_cpu_names = configs.iter().map(|config| config.1.name.clone()).collect();
+    }
     if configs.iter().all(|config| config.1.model == "CPU.RiscV32") {
         // Renode's system bus returns zero for an unmapped data read
         // and discards an unmapped data write.

@@ -23,6 +23,7 @@ def rpc(request):
     return value
 
 opcode_callbacks = []
+watchpoint_callbacks = []
 
 class Credential:
     def _register_opcode_hook(self, phase, mask, opcode, callback):
@@ -37,6 +38,10 @@ class Credential:
         self._register_opcode_hook('post', mask, opcode, callback)
     def __init__(self, path):
         self.path = path
+    def DisplayChar(self, value):
+        rpc(f'console-char {self.path.encode().hex()} {int(value)}')
+    def DebugLog(self, message):
+        rpc('log 0 ' + (self.path + ': ' + str(message)).encode().hex())
     @property
     def Size(self):
         return int(rpc('size ' + self.path.encode().hex()))
@@ -87,6 +92,8 @@ for name in ('Antmicro', 'Antmicro.Renode', 'Antmicro.Renode.Peripherals',
     add_namespace(name)
 add_namespace('Antmicro.Renode').Emulator = SimpleNamespace(InCIMode=os.environ.get('RENODE_CI_MODE') == 'YES')
 add_namespace('Antmicro.Renode.Peripherals.Bus').BusRangeRegistration = BusRangeRegistration
+add_namespace('Antmicro.Renode.Peripherals.Bus').Access = SimpleNamespace(Read=1, Write=2, ReadWrite=3)
+add_namespace('Antmicro.Renode.Peripherals.Bus').SysbusAccessWidth = SimpleNamespace(Byte=1, Word=2, DoubleWord=4, QuadWord=8)
 add_namespace('Antmicro.Renode.Peripherals.CPU').RegisterValue = RegisterValue
 add_namespace('System.IO').FileInfo = FileInfo
 add_namespace('System.Runtime.CompilerServices').RuntimeHelpers = RuntimeHelpers
@@ -99,6 +106,12 @@ def monitor_hex(value):
     return result + 'L' if isinstance(value, UnsignedAddress) else result
 
 class Bus:
+    def AddWatchpointHook(self, address, width, access, callback):
+        if not callable(callback):
+            raise TypeError('watchpoint hook requires a callable')
+        index = len(watchpoint_callbacks)
+        rpc(f'add-monitor-watchpoint {int(address)} {int(width)} {int(access)} {index}')
+        watchpoint_callbacks.append(callback)
     def GetCPUs(self):
         return [
             ARMv8A(bytes.fromhex(name).decode(), int(affinity))
@@ -139,6 +152,8 @@ class Machine:
         if args:
             message = message.format(*args)
         rpc('log 1 ' + message.encode().hex())
+    def Pause(self):
+        rpc('pause-arm-hook')
     def __getitem__(self, path):
         if path == 'sysbus':
             return self.SystemBus
@@ -220,7 +235,7 @@ def compatible_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 level = SimpleNamespace(Noisy=-1, Debug=0, Info=1, Warning=2, Error=3)
 cpu = CPU(sys.argv[2])
-scope = dict(machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
+scope = dict(monitor=SimpleNamespace(Machine=cpu.Machine), machine=cpu.Machine, cpu=cpu, self=cpu, LogLevel=level, hex=monitor_hex,
              System=sys.modules['System'], Antmicro=sys.modules['Antmicro'],
              emulationManager=SimpleNamespace(Instance=SimpleNamespace(CurrentEmulation=
                  SimpleNamespace(Machines=[cpu.Machine]))),
@@ -234,6 +249,7 @@ for line in sys.stdin:
     is_value = fields[0] == 'monitor-value'
     is_monitor = fields[0] == 'monitor' or is_value
     is_opcode = fields[0] == 'opcode-callback'
+    is_watchpoint = fields[0] == 'watchpoint-callback'
     is_instruction = fields[0] == 'instruction' or is_opcode
     if is_csr:
         request.Csr = int(fields[1])
@@ -243,6 +259,8 @@ for line in sys.stdin:
         if request.IsWrite:
             request.Value = int(fields[3])
         scope['request'] = request
+    elif is_watchpoint:
+        cpu.path = bytes.fromhex(fields[5]).decode()
     elif fields[0] == 'bus-hook':
         cpu.path = bytes.fromhex(fields[5]).decode()
         scope.update(pc=int(fields[1]), address=int(fields[2]), value=UnsignedAddress(fields[3]), width=int(fields[4]), self=cpu.Bus)
@@ -274,6 +292,8 @@ for line in sys.stdin:
                     capture = json.dumps(value, allow_nan=False)
                 else:
                     exec(compile(code, '<monitor>', 'exec'), scope)
+            elif is_watchpoint:
+                watchpoint_callbacks[int(fields[1])](cpu, int(fields[2]), int(fields[3]), int(fields[4]))
             elif is_opcode:
                 opcode_callbacks[int(fields[3])](scope['pc'], scope['instruction'])
             else:
@@ -301,6 +321,13 @@ pub(crate) struct BusWatchpoint {
     pub(crate) width: usize,
     pub(crate) access: u8,
     pub(crate) hook: Hook,
+}
+
+pub(crate) struct MonitorWatchpoint {
+    pub(crate) address: u64,
+    pub(crate) width: usize,
+    pub(crate) access: u8,
+    pub(crate) callback: usize,
 }
 
 pub(crate) type SharedHook = std::sync::Arc<std::sync::Mutex<Hook>>;
@@ -479,6 +506,13 @@ impl Hook {
             .map(|_| ())
     }
 
+    pub(crate) fn execute_monitor_watchpoint(
+        &mut self, bus: &mut Bus, index: usize, address: u64, width: usize, value: u64, cpu: &str,
+    ) -> Result<(), String> {
+        self.invoke(bus, format_args!("watchpoint-callback {index} {address} {width} {value} {}", encode(cpu)))
+            .map(|_| ())
+    }
+
     pub(crate) fn execute_arm_hook(&mut self, bus: &mut Bus, pc: u64, count: u64) -> Result<(), String> {
         self.invoke(bus, format_args!("arm-hook {pc} {count}")).map(|_| ())
     }
@@ -610,6 +644,27 @@ impl Hook {
                     let offset = offset.parse().map_err(|_| "invalid peripheral register offset")?;
                     let address = bus.named_word_register(&path, offset).ok_or("unknown peripheral register")?;
                     bus.read_scalar::<4>(address, true).map(|word| word.to_string()).map_err(|error| error.to_string())
+                })(),
+                "console-char" => (|| {
+                    let (name, value) = argument.split_once(' ').ok_or("invalid virtual console write")?;
+                    let console = bus.virtual_console_index(&decode(name)?)?;
+                    let value = value.parse::<u8>().map_err(|_| "virtual console character exceeds one byte")?;
+                    bus.virtual_console_output(console, &[value]);
+                    Ok(String::new())
+                })(),
+                "add-monitor-watchpoint" => (|| {
+                    let fields = argument.split_ascii_whitespace().collect::<Vec<_>>();
+                    let [address, width, access, callback] = fields.as_slice() else {
+                        return Err("invalid monitor watchpoint".into());
+                    };
+                    let address = address.parse().map_err(|_| "invalid watchpoint address")?;
+                    let width = width.parse().ok().filter(|width| matches!(width, 1 | 2 | 4 | 8))
+                        .ok_or("invalid watchpoint width")?;
+                    let access = access.parse().ok().filter(|access| matches!(access, 1..=3))
+                        .ok_or("invalid watchpoint access")?;
+                    let callback = callback.parse().map_err(|_| "invalid watchpoint callback")?;
+                    bus.monitor_watchpoints.push(MonitorWatchpoint { address, width, access, callback });
+                    Ok(String::new())
                 })(),
                 "add-opcode-hook" => (|| {
                     let mut fields = argument.split_ascii_whitespace();

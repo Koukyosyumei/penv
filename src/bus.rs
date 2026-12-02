@@ -750,6 +750,7 @@ pub struct Bus {
     pub(crate) aarch64_affinities: [Option<u32>; crate::machine::MAX_HARTS],
     pub(crate) aarch64_hook_pc: u64,
     pub(crate) bus_watchpoints: Vec<crate::cpu_python_hook::BusWatchpoint>,
+    pub(crate) monitor_watchpoints: Vec<crate::cpu_python_hook::MonitorWatchpoint>,
     pub(crate) bus_hook_cpu_updates: std::collections::VecDeque<crate::cpu_python_hook::CpuUpdate>,
     pub(crate) arm64_tlb_generation: u64,
     arm_gic_windows: Vec<crate::arm_gic::Window>,
@@ -4890,7 +4891,7 @@ impl Bus {
     pub(crate) fn supports_veer_snapshot(&self) -> bool {
         self.veer_pics.len() == 1 && self.aliases.is_empty() && self.pydevs.is_empty()
             && self.scoped_pydevs.is_empty() && self.virtual_consoles.is_empty()
-            && self.bus_watchpoints.is_empty() && self.instruction_hooks.is_empty()
+            && self.bus_watchpoints.is_empty() && self.monitor_watchpoints.is_empty() && self.instruction_hooks.is_empty()
             && !self.has_redirects()
     }
 
@@ -10902,6 +10903,25 @@ impl Bus {
                 .find(|watchpoint| watchpoint.matches(address, width, write))
                 .map(|watchpoint| (watchpoint.address, watchpoint.kind));
         }
+    }
+
+    pub(crate) fn run_monitor_watchpoints(
+        &mut self, slot: usize, address: u64, width: usize, value: u64, write: bool,
+    ) -> Result<(), String> {
+        let access = if write { 2 } else { 1 };
+        let callbacks = self.monitor_watchpoints.iter()
+            .filter(|entry| entry.address == address && entry.width == width && entry.access & access != 0)
+            .map(|entry| entry.callback).collect::<Vec<_>>();
+        if callbacks.is_empty() {
+            return Ok(());
+        }
+        let cpu = self.guest_cpu_names.get(slot).cloned().ok_or("watchpoint requires a named CPU")?;
+        let worker = self.thumb_opcode_worker.clone().ok_or("monitor Python worker is unavailable")?;
+        let mut worker = worker.lock().map_err(|_| "monitor Python worker is unavailable")?;
+        for callback in callbacks {
+            worker.execute_monitor_watchpoint(self, callback, address, width, value, &cpu)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_bus_watchpoints(

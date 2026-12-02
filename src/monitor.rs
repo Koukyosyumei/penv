@@ -7037,7 +7037,8 @@ fn execute(
                 || boot.runtime.iter().any(|entry| matches!(entry.action,
                     Action::ExecutionMode(..) | Action::ArmSystemRegister(..) | Action::CpuStep(..)
                     | Action::RiscvNmiVector(..) | Action::LoadMonitorElf(..)
-                    | Action::RegisterCfiFlash(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)))) =>
+                    | Action::RegisterCfiFlash(..) | Action::Frequency(..) | Action::UartClearInterruptStatusOnRead(..)
+                    | Action::CreateVirtualConsole(..)))) =>
         {
             let file = monitor_path_token(resolve(value)?).ok_or("expected @firmware-path")?;
             let (virtual_addresses, cpu) = monitor_elf_options(options, variables)?;

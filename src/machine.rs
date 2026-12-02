@@ -5080,6 +5080,10 @@ impl Hart {
         } else {
             bus.read::<N>(physical).map_err(|error| Fault::Bus(Access::Load, error.at_virtual(address)))?
         };
+        if !bus.monitor_watchpoints.is_empty() {
+            bus.run_monitor_watchpoints(self.slot, u64::from(physical), N, u64::from(value), false)
+                .map_err(Fault::Abort)?;
+        }
         bus.observe_gdb_access(address.into(), N, false);
         if !bus.execution_traces.is_empty() {
             let ram = bus.cpu_ram64(self.slot, u64::from(physical), N).is_some();
@@ -5122,6 +5126,11 @@ impl Hart {
         } else {
             bus.write_with_origin(physical, width, value, output, Some(self.slot))
                 .map_err(|error| Fault::Bus(Access::Store, error.at_virtual(address)))?;
+        }
+        if !bus.monitor_watchpoints.is_empty() {
+            let value = value & (u32::MAX >> ((4 - width) * 8));
+            bus.run_monitor_watchpoints(self.slot, u64::from(physical), width, u64::from(value), true)
+                .map_err(Fault::Abort)?;
         }
         bus.observe_gdb_access(address.into(), width, true);
         if !bus.execution_traces.is_empty() {
@@ -5630,7 +5639,12 @@ impl Hart {
         match self.step(bus, output, symbols) {
             Ok(Step::Retired) => {
                 self.csr.retire(count_retired);
-                Ok(Step::Retired)
+                if std::mem::take(&mut bus.arm_hook_pause_requested) {
+                    self.monitor_paused = true;
+                    Ok(Step::RetiredAndPaused)
+                } else {
+                    Ok(Step::Retired)
+                }
             }
             Ok(step) => Ok(step),
             Err(Fault::Abort(error)) => {
