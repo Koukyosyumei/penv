@@ -2714,6 +2714,29 @@ impl Thumb {
             0xe800..=0xefff | 0xf800..=0xffff if self.thumb2 => {
                 let low = bus.thumb_fetch(next)?;
                 next = architectural_pc;
+                if self.armv81m && inst & 0xfff0 == 0xea50 && low & 0xc000 == 0x8000 && low & 15 != 13 {
+                    let condition = (low >> 4) & 15;
+                    let destination = ((low >> 8) & 15) as usize;
+                    let left = (inst & 15) as usize;
+                    let right = (low & 15) as usize;
+                    if condition < 14 && !matches!(destination, 13 | 15) && left != 13 {
+                        let operand = |index| if index == 15 { 0u32 } else { r[index] };
+                        r[destination] = if self.condition(condition) {
+                            operand(left)
+                        } else {
+                            let value = operand(right);
+                            match (low >> 12) & 3 {
+                                0 => value,
+                                1 => value.wrapping_add(1),
+                                2 => !value,
+                                _ => value.wrapping_neg(),
+                            }
+                        };
+                        *pc = next;
+                        return Ok(true);
+                    }
+                    return Err(unsupported().into());
+                }
                 if self.armv81m && inst & 0xfff0 == 0xea50 && self.execute_long_shift(inst, low, r) {
                     *pc = next;
                     return Ok(true);

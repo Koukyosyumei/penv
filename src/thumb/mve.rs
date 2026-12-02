@@ -278,7 +278,7 @@ enum BinaryOperation {
     LongMultiplyAccumulate { low: usize, high: usize, accumulate: bool, exchange: bool, rounded_high: bool },
     ReduceFloat { accumulator: usize, minimum: bool, absolute: bool },
     ShiftRight { amount: u32 },
-    IntegerToFloat,
+    IntegerToFloat { fractional_bits: u32 },
     ComplexMultiplyFloat { rotation: u32, accumulate: bool },
     ComplexAddFloat { rotate_270: bool },
     FloatSign { negate: bool },
@@ -291,6 +291,7 @@ enum BinaryOperation {
     },
     FloatToInteger {
         mode: u32,
+        fractional_bits: u32,
     },
     NarrowShift {
         shift: u32,
@@ -380,7 +381,7 @@ impl VectorArithmetic {
         }
         if instruction & 0xffff_1e71 == 0xffbb_0640 {
             return Some(Self {
-                operation: if low & 0x100 == 0 { IntegerToFloat } else { FloatToInteger { mode: 3 } },
+                operation: if low & 0x100 == 0 { IntegerToFloat { fractional_bits: 0 } } else { FloatToInteger { mode: 3, fractional_bits: 0 } },
                 destination: (low >> 13) as usize,
                 left: ((low >> 1) & 7) as usize,
                 right: 0,
@@ -401,6 +402,22 @@ impl VectorArithmetic {
                 right: 0,
                 scalar: false,
                 unsigned: true,
+                bits: 32,
+            });
+        }
+        if high & 0x3f >= 32 && instruction & 0xefc0_1ed1 == 0xef80_0e50 {
+            let fractional_bits = 64 - (high & 0x3f);
+            return Some(Self {
+                operation: if low & 0x100 == 0 {
+                    IntegerToFloat { fractional_bits }
+                } else {
+                    FloatToInteger { mode: 3, fractional_bits }
+                },
+                destination: (low >> 13) as usize,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
                 bits: 32,
             });
         }
@@ -636,7 +653,7 @@ impl VectorArithmetic {
             }
             0xffb3_0040 => {
                 let mode = [4, 0, 1, 2][((low >> 8) & 3) as usize];
-                Some((FloatToInteger { mode }, low & 0x80 != 0))
+                Some((FloatToInteger { mode, fractional_bits: 0 }, low & 0x80 != 0))
             }
             _ => None,
         };
@@ -941,9 +958,9 @@ impl Thumb {
             });
             let value = match inst.operation {
                 ShiftRight { amount } => a >> amount,
-                IntegerToFloat => {
-                    let exact = a as f64;
-                    let nearest = a as f32;
+                IntegerToFloat { fractional_bits } => {
+                    let exact = a as f64 / (1u64 << fractional_bits) as f64;
+                    let nearest = exact as f32;
                     let value = match (self.fpscr >> 22) & 3 {
                         1 if f64::from(nearest) < exact => nearest.next_up(),
                         2 if f64::from(nearest) > exact => nearest.next_down(),
@@ -1053,8 +1070,8 @@ impl Thumb {
                     }
                     i64::from(output.to_bits())
                 }
-                FloatToInteger { mode } => {
-                    let input = f64::from(f32::from_bits(a as u32));
+                FloatToInteger { mode, fractional_bits } => {
+                    let input = f64::from(f32::from_bits(a as u32)) * (1u64 << fractional_bits) as f64;
                     let rounded = Self::round_fp_value(input, mode);
                     let (lower, upper) = if inst.unsigned {
                         (0.0, f64::from(u32::MAX))
