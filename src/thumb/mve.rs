@@ -225,9 +225,13 @@ enum BinaryOperation {
     SaturatingAbsolute,
     SaturatingNegate,
     MultiplyFloat,
-    FusedMultiplyAddFloat,
+    FusedMultiplyAddFloat { subtract: bool },
     AddFloat { subtract: bool },
     MultiplyHigh,
+    PredicateSelect,
+    ReverseWithinDoubleword,
+    WidenMultiply { top: bool },
+    AddInteger,
     ComplexMultiplyFloat { rotation: u32, accumulate: bool },
     ComplexAddFloat { rotate_270: bool },
     FloatSign { negate: bool },
@@ -291,13 +295,59 @@ impl VectorArithmetic {
                 bits: 8 << ((high >> 4) & 3),
             });
         }
+        let size = (high >> 4) & 3;
+        if size < 3 && instruction & 0xef81_0f51 == 0xee01_0e00 {
+            return Some(Self {
+                operation: WidenMultiply { top: low & 0x1000 != 0 },
+                destination: (low >> 13) as usize,
+                left: ((high >> 1) & 7) as usize,
+                right: ((low >> 1) & 7) as usize,
+                scalar: false,
+                unsigned: high & 0x1000 != 0,
+                bits: 8 << size,
+            });
+        }
+        if size < 3 && instruction & 0xff81_1f51 == 0xef00_0840 {
+            return Some(Self {
+                operation: AddInteger,
+                destination: (low >> 13) as usize,
+                left: ((high >> 1) & 7) as usize,
+                right: ((low >> 1) & 7) as usize,
+                scalar: false,
+                unsigned: true,
+                bits: 8 << size,
+            });
+        }
+        let reverse_size = (high >> 2) & 3;
+        if reverse_size < 3 && instruction & 0xfff3_1ff1 == 0xffb0_0040 {
+            return Some(Self {
+                operation: ReverseWithinDoubleword,
+                destination: (low >> 13) as usize,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: true,
+                bits: 8 << reverse_size,
+            });
+        }
+        if instruction & 0xfff1_1ff1 == 0xfe31_0f01 {
+            return Some(Self {
+                operation: PredicateSelect,
+                destination: (low >> 13) as usize,
+                left: ((high >> 1) & 7) as usize,
+                right: ((low >> 1) & 7) as usize,
+                scalar: false,
+                unsigned: true,
+                bits: 8,
+            });
+        }
         let float = match instruction & 0xfff1_1ff1 {
             0xff00_0d50 => Some((MultiplyFloat, false)),
-            0xef00_0c50 => Some((FusedMultiplyAddFloat, false)),
+            0xef00_0c50 | 0xef20_0c50 => Some((FusedMultiplyAddFloat { subtract: high & 0x20 != 0 }, false)),
             0xef00_0d40 | 0xef20_0d40 => Some((AddFloat { subtract: high & 0x20 != 0 }, false)),
             0xee21_0e01 | 0xfe21_0e01 => Some((MultiplyHigh, false)),
             _ if instruction & 0xfff1_1ff0 == 0xee31_0e40 && !matches!(low & 15, 13 | 15) =>
-                Some((FusedMultiplyAddFloat, true)),
+                Some((FusedMultiplyAddFloat { subtract: false }, true)),
             _ if instruction & 0xfff1_0ff0 == 0xee30_0f40 && !matches!(low & 15, 13 | 15) =>
                 Some((AddFloat { subtract: low & 0x1000 != 0 }, true)),
             _ if instruction & 0xfff1_0ff0 == 0xfe30_0e00 =>
@@ -621,6 +671,19 @@ impl Thumb {
             return;
         }
         let mut result = 0u128;
+        if let WidenMultiply { top } = inst.operation {
+            let width = inst.bits * 2;
+            let wide_mask = (1u128 << width) - 1;
+            for shift in (0..128).step_by(width as usize) {
+                let source = shift + u32::from(top) * inst.bits;
+                let value = i128::from(lane(left >> source)) * i128::from(lane(right >> source));
+                result |= (value as u128 & wide_mask) << shift;
+            }
+            self.write_vector(inst.destination, result, predicate);
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
         if let IncrementingDuplicate { register, increment } = inst.operation {
             let mut value = registers[register];
             for shift in (0..128).step_by(inst.bits as usize) {
@@ -664,6 +727,10 @@ impl Thumb {
                 right >> shift
             });
             let value = match inst.operation {
+                AddInteger => a + b,
+                PredicateSelect => if self.vpr & (1 << (shift / 8)) != 0 { a } else { b },
+                ReverseWithinDoubleword => lane(left >> (shift ^ (64 - inst.bits))),
+                WidenMultiply { .. } => unreachable!(),
                 HalfAdd => (a + b) >> 1,
                 RoundHalfAdd => (a + b + 1) >> 1,
                 HalfSubtract => (a - b) >> 1,
@@ -718,9 +785,11 @@ impl Thumb {
                     }
                 }
                 MultiplyFloat => i64::from((f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits()),
-                FusedMultiplyAddFloat => {
+                FusedMultiplyAddFloat { subtract } => {
                     let accumulator = f32::from_bits((self.vector(inst.destination) >> shift) as u32);
-                    i64::from(f32::from_bits(a as u32).mul_add(f32::from_bits(b as u32), accumulator).to_bits())
+                    let a = f32::from_bits(a as u32);
+                    let a = if subtract { -a } else { a };
+                    i64::from(a.mul_add(f32::from_bits(b as u32), accumulator).to_bits())
                 }
                 RoundFloat { mode, exact } => {
                     let input = f32::from_bits(a as u32);
@@ -1246,6 +1315,32 @@ impl Thumb {
 #[cfg(test)]
 mod arithmetic_tests {
     use super::*;
+
+    #[test]
+    fn vector_select_reverse_and_widen_preserve_lane_order() {
+        let mut cpu = Thumb::default();
+        cpu.fpscr = 4 << 16;
+        let mut registers = [0; 32];
+        let words = |lanes: [u32; 4]| {
+            lanes.into_iter().enumerate().fold(0u128, |bits, (index, lane)| {
+                bits | u128::from(lane) << (index * 32)
+            })
+        };
+        cpu.write_vector(1, words([1, 2, 3, 4]), u16::MAX);
+        cpu.write_vector(2, words([5, 6, 7, 8]), u16::MAX);
+        cpu.vpr = 0xf0f0;
+        for (high, low, result) in [
+            (0xfe33, 0x0f05, words([5, 2, 7, 4])),
+            (0xffb8, 0x0042, words([2, 1, 4, 3])),
+            (0xfe23, 0x0e04, 5 | (21u128 << 64)),
+            (0xfe23, 0x1e04, 12 | (32u128 << 64)),
+            (0xef22, 0x0844, words([6, 8, 10, 12])),
+        ] {
+            let instruction = VectorArithmetic::decode(high, low).unwrap();
+            cpu.execute_vector_arithmetic(instruction, &mut registers);
+            assert_eq!(cpu.vector(0), result);
+        }
+    }
 
     #[test]
     fn floating_multiply_and_accumulate_respect_tail_predication() {
