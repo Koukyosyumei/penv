@@ -389,7 +389,7 @@ fn parse(
             .split_once(':')
             .ok_or_else(|| error("expected a platform declaration"))?;
         let name = name.trim();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(error("unsupported declaration name"));
         }
         let declaration = declaration.trim_end();

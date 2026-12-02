@@ -1208,7 +1208,7 @@ fn parse_text(
             .strip_prefix("local")
             .filter(|tail| tail.starts_with(char::is_whitespace));
         let name = local_name.map_or(name, str::trim_start);
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(error("unsupported declaration name"));
         }
         let mut block = String::new();
