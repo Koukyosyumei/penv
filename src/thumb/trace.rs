@@ -54,7 +54,9 @@ pub struct Trace {
     memory: bool,
     vector: bool,
     atomics: bool,
-    output: BufWriter<File>,
+    output: TraceOutput,
+    riscv_next_pc: Option<u64>,
+    riscv_block_len: u16,
     compressed: Option<CompressedTrace>,
     format: Format,
     binary: bool,
@@ -63,6 +65,22 @@ pub struct Trace {
     features: String,
     disassembly: HashMap<(u64, usize, bool), String>,
     block: Option<TraceBlock>,
+}
+
+struct TraceOutput {
+    file: BufWriter<File>,
+    staged: Vec<u8>,
+    staging: bool,
+}
+
+impl Write for TraceOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.staging { self.staged.write(bytes) } else { self.file.write(bytes) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 struct CompressedTrace {
@@ -170,7 +188,9 @@ impl Trace {
             memory: false,
             vector: false,
             atomics: false,
-            output,
+            output: TraceOutput { file: output, staged: Vec::new(), staging: false },
+            riscv_next_pc: None,
+            riscv_block_len: 0,
             compressed,
             format,
             binary,
@@ -292,10 +312,10 @@ impl Trace {
 
     fn close_block(&mut self) -> std::io::Result<()> {
         if let Some(block) = self.block.take() {
-            let end = self.output.stream_position()?;
-            self.output.seek(SeekFrom::Start(block.count_at))?;
+            let end = self.output.file.stream_position()?;
+            self.output.file.seek(SeekFrom::Start(block.count_at))?;
             self.output.write_all(&block.count.to_le_bytes())?;
-            self.output.seek(SeekFrom::Start(end))?;
+            self.output.file.seek(SeekFrom::Start(end))?;
         }
         Ok(())
     }
@@ -311,7 +331,7 @@ impl Trace {
         }
         self.close_block()?;
         self.output.write_all(&[u8::from(thumb)])?;
-        let count_at = self.output.stream_position()?;
+        let count_at = self.output.file.stream_position()?;
         self.output.write_all(&[0; 8])?;
         self.block = Some(TraceBlock {
             thumb,
@@ -319,6 +339,36 @@ impl Trace {
             count: 1,
             next: pc.wrapping_add(width as u64),
         });
+        Ok(())
+    }
+
+    pub(crate) fn record_rv64_instruction(&mut self, pc: u64, opcode: u64, width: usize) -> Result<(), String> {
+        let boundary = self.riscv_next_pc != Some(pc) || self.riscv_block_len == 0x7ff
+            || pc & 0xfff == 0;
+        if boundary {
+            self.finish_riscv_block(false)?;
+        }
+        self.output.staging = true;
+        self.riscv_next_pc = Some(pc.wrapping_add(width as u64));
+        self.riscv_block_len += 1;
+        self.record(pc, opcode, width, false)
+    }
+
+    pub(crate) fn finish_riscv_block(&mut self, aborted: bool) -> Result<(), String> {
+        if !self.output.staging {
+            return Ok(());
+        }
+        if aborted {
+            self.pending = false;
+        } else {
+            self.close_record()?;
+            self.output.file.write_all(&self.output.staged)
+                .map_err(|error| format!("writing RISC-V trace block: {error}"))?;
+        }
+        self.output.staged.clear();
+        self.output.staging = false;
+        self.riscv_next_pc = None;
+        self.riscv_block_len = 0;
         Ok(())
     }
 
@@ -418,12 +468,13 @@ impl Trace {
     }
 
     pub fn finish(mut self) -> Result<(), String> {
+        self.finish_riscv_block(false)?;
         self.close_record()?;
         self.close_block()
             .map_err(|error| format!("closing trace block: {error}"))?;
         self.flush()?;
         if let Some(compressed) = self.compressed.take() {
-            compressed.finish(self.output.get_mut())
+            compressed.finish(self.output.file.get_mut())
                 .map_err(|error| format!("compressing trace: {error}"))?;
         }
         Ok(())

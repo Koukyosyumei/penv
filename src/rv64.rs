@@ -493,6 +493,9 @@ impl Rv64 {
         let pending = u64::from(pending) | bus.rv64_devices.tick(hart);
         let mut count_retired = self.privilege.tick(pending, time);
         if let Some(target) = self.privilege.interrupt(self.pc) {
+            if bus.trace_instructions() {
+                bus.finish_rv64_trace_block(self.hart_id, false)?;
+            }
             self.waiting = false;
             self.pc = target;
             return Ok(Step::Trap);
@@ -521,7 +524,7 @@ impl Rv64 {
         });
         if let Ok((opcode, length)) = fetched.as_ref().copied() {
             if bus.trace_instructions() {
-                bus.trace_instruction(self.hart_id, self.pc, opcode, length as usize, false)?;
+                bus.trace_rv64_instruction(self.hart_id, self.pc, opcode, length as usize)?;
             }
             if !bus.rv64_opcode_counters.is_empty()
                 && let Some(counters) = bus.rv64_opcode_counters.get_mut(&self.hart_id)
@@ -533,6 +536,9 @@ impl Rv64 {
                 && let Some(outcome) = bus.execute_rv64_instruction_hook(self.hart_id, self.pc, opcode, length)
             {
                 outcome?;
+                if bus.trace_instructions() {
+                    bus.finish_rv64_trace_block(self.hart_id, false)?;
+                }
                 self.pc = self.pc.wrapping_add(length);
                 if count_retired {
                     self.privilege.retire();
@@ -540,6 +546,7 @@ impl Rv64 {
                 return Ok(Step::Retired);
             }
         }
+        let mut trace_boundary = false;
         let result = fetched.and_then(|(instruction, length)| {
             if length > 4 {
                 return Err(Fault::new(2, instruction));
@@ -552,6 +559,7 @@ impl Rv64 {
                 instruction
             };
             let fields = Instruction(decoded);
+            trace_boundary = matches!(fields.opcode(), 0x63 | 0x67 | 0x6f | 0x73);
             if fields.opcode() == 0x73 && decoded >> 20 == 0xb02 {
                 // An explicit minstret write overrides this instruction's increment.
                 let operation = fields.funct3() & 3;
@@ -566,6 +574,14 @@ impl Rv64 {
                     fault
                 })
         });
+        if bus.trace_instructions() {
+            // ExecutionTracer consumes translation-block-end hooks. The
+            // synchronous ECALL/EBREAK helper exits before the block end.
+            let aborted = result.as_ref().err().is_some_and(|fault| matches!(fault.cause, 3 | 8 | 9 | 11));
+            if trace_boundary || aborted {
+                bus.finish_rv64_trace_block(self.hart_id, aborted)?;
+            }
+        }
         match result {
             Ok(Step::Retired) if count_retired => {
                 self.privilege.retire();

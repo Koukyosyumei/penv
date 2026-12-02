@@ -11614,6 +11614,23 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn trace_rv64_instruction(&mut self, hart: usize, pc: u64, opcode: u64, width: usize) -> Result<(), String> {
+        if let Some(trace) = self.execution_traces.get_mut(&hart) {
+            trace.record_rv64_instruction(pc, opcode, width)?;
+        }
+        if let Some(log) = self.disassembly_logs.get_mut(&hart) {
+            log.record(pc, opcode, width, false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_rv64_trace_block(&mut self, hart: usize, aborted: bool) -> Result<(), String> {
+        if let Some(trace) = self.execution_traces.get_mut(&hart) {
+            trace.finish_riscv_block(aborted)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_arm_hooks(&self, slot: usize) -> bool {
         !self.arm_hooks.is_empty() && self.arm_hooks.range((slot, 0)..=(slot, 2)).next().is_some()
     }
