@@ -2570,7 +2570,7 @@ fn run_commands<'a>(
             }
             Action::OpenTitanLoadVmem(target, asset, root) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;
-                machine.bus.load_opentitan_rom(target, &path).map(|()| None)
+                machine.bus.load_opentitan_vmem(target, &path).map(|()| None)
             }
             Action::VirtioBlockImage(target, asset, root, persistent) => {
                 let path = asset.input_path(root, machine.monitor_asset_dir.as_deref())?;

@@ -2444,6 +2444,9 @@ impl Machine {
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
             self.bus.reset_opentitan_timers(skip);
+            for otp in &mut self.bus.opentitan_otps {
+                if !skip.contains(&otp.name) { otp.reset(); }
+            }
             for manager in &mut self.bus.opentitan_reset_managers {
                 if !skip.contains(&manager.name) { manager.reset(); }
             }

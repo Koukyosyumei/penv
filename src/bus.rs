@@ -671,6 +671,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_otps: Vec<crate::opentitan_otp::Otp>,
     pub(crate) opentitan_reset_managers: Vec<crate::opentitan_reset::Manager>,
     pub(crate) opentitan_power_managers: Vec<crate::opentitan_power::Manager>,
     pub(crate) opentitan_aon_timers: Vec<crate::opentitan_aon_timer::Timer>,
@@ -2200,8 +2201,12 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn load_opentitan_rom(&mut self, name: &str, path: &std::path::Path) -> Result<(), String> {
+    pub(crate) fn load_opentitan_vmem(&mut self, name: &str, path: &std::path::Path) -> Result<(), String> {
         let name = name.trim_start_matches("sysbus.");
+        if let Some(otp) = self.opentitan_otps.iter_mut().find(|otp| otp.name == name) {
+            let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            return otp.load(std::io::BufReader::new(file));
+        }
         let index = self.opentitan_rom.iter().position(|rom| rom.name == name)
             .ok_or_else(|| format!("unknown OpenTitan ROM controller {name:?}"))?;
         let controller = &self.opentitan_rom[index];
@@ -4131,6 +4136,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_otps.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otp::Otp::SIZE))
             || self.opentitan_reset_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_reset::Manager::SIZE))
             || self.opentitan_power_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_power::Manager::SIZE))
             || self.opentitan_aon_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_aon_timer::Timer::SIZE))
@@ -4623,6 +4629,12 @@ impl Bus {
             return Err("duplicate PL011 name".into());
         }
         self.pl011_uarts.push(uart);
+        Ok(())
+    }
+
+    pub(crate) fn map_opentitan_otp(&mut self, device: crate::opentitan_otp::Otp) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_otp::Otp::SIZE)?;
+        self.opentitan_otps.push(device);
         Ok(())
     }
 
@@ -6473,6 +6485,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_otps.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_otp::Otp::SIZE).then(|| device.base + offset);
+        }
         if let Some(manager) = self.opentitan_reset_managers.iter().find(|manager| manager.name == bare) {
             return (offset < crate::opentitan_reset::Manager::SIZE).then(|| manager.base + offset);
         }
@@ -12235,6 +12250,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_otps.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
+            return Ok(value);
+        }
         if let Some(value) = self.opentitan_reset_managers.iter()
             .find_map(|manager| manager.offset(address, N).map(|offset| manager.read(offset))) {
             return Ok(value);
@@ -14195,6 +14214,11 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((device, offset)) = self.opentitan_otps.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            device.write(offset, value);
             return Ok(());
         }
         if let Some((manager, offset)) = self.opentitan_reset_managers.iter_mut()

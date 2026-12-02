@@ -895,6 +895,7 @@ fn load_platform(
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
+            "Miscellaneous.OpenTitan_OneTimeProgrammableMemoryController" => map_opentitan_otp(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_ResetManager" => map_opentitan_reset_manager(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_PowerManager" => {
                 let mut reset = None;
@@ -5305,6 +5306,34 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
         }
         _ => Err(entry.error(&format!("expected direct interrupt wiring {expected}"))),
     }
+}
+
+fn map_opentitan_otp(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    let mut otp = crate::opentitan_otp::Otp::new(entry.name.clone(), entry.address()?);
+    let alerts = ["FatalMacroAlert", "FatalCheckErrorAlert", "FatalBusAlert", "FatalPrimitiveOtpAlert", "RecoverablePrimitiveOtpAlert"];
+    let chains = ["AValuesChain", "BValuesChain", "CValuesChain", "DValuesChain"];
+    for (_, line) in &entry.body {
+        if let Some((signal, target)) = line.split_once("->") {
+            let index = alerts.iter().position(|&name| name == signal.trim())
+                .ok_or_else(|| entry.error("unknown OTP alert"))?;
+            if otp.alerts[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                return Err(entry.error("duplicate OTP alert"));
+            }
+        } else {
+            let (name, value) = line.split_once(':').ok_or_else(|| entry.error("expected OTP property"))?;
+            let index = chains.iter().position(|&chain| chain == name.trim())
+                .ok_or_else(|| entry.error("unknown OTP property"))?;
+            let hex = value.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                .ok_or_else(|| entry.error("expected quoted OTP chain"))?;
+            let bytes = crate::hex_string::decode(hex, false, false).map_err(|error| entry.error(error))?;
+            let expected = if index < 2 { 40 } else { 48 };
+            if bytes.len() != expected || !otp.chains[index].is_empty() {
+                return Err(entry.error("incorrect OTP chain length or duplicate chain"));
+            }
+            otp.chains[index] = bytes.chunks_exact(2).map(|word| u16::from_be_bytes(word.try_into().unwrap())).collect();
+        }
+    }
+    bus.map_opentitan_otp(otp).map_err(|error| entry.error(&error))
 }
 
 fn map_opentitan_reset_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
