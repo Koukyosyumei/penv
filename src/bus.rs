@@ -189,6 +189,22 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+struct OpenTitanClock {
+    name: String,
+    base: u32,
+    otbn: String,
+    hints: u32,
+}
+
+impl OpenTitanClock {
+    const SIZE: u32 = 0x100;
+
+    fn offset(&self, address: u32, width: usize) -> Option<u32> {
+        let offset = address.checked_sub(self.base)?;
+        (width == 4 && offset.is_multiple_of(4) && offset < Self::SIZE).then_some(offset)
+    }
+}
+
 struct OpenTitanTestStatus {
     name: String,
     base: u32,
@@ -710,6 +726,7 @@ pub struct Bus {
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
     pub(crate) opentitan_kmacs: Vec<crate::opentitan_kmac::Device>,
     pub(crate) opentitan_hmacs: Vec<crate::opentitan_hmac::Hmac>,
+    opentitan_clocks: Vec<OpenTitanClock>,
     pub(crate) opentitan_sysrsts: Vec<crate::opentitan_sysrst::Device>,
     pub(crate) opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
     pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
@@ -4182,6 +4199,7 @@ impl Bus {
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
             || self.opentitan_kmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_kmac::Device::SIZE))
             || self.opentitan_hmacs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_hmac::Hmac::SIZE))
+            || self.opentitan_clocks.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanClock::SIZE))
             || self.opentitan_sysrsts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_sysrst::Device::SIZE))
             || self.opentitan_otbns.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_otbn::Device::SIZE))
             || self.opentitan_alerts.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_alert::Handler::SIZE))
@@ -4814,6 +4832,21 @@ impl Bus {
         if let Some((name, source)) = &device.irq
             && let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
             plic.set_line(*source, device.interrupt());
+        }
+    }
+
+    pub(crate) fn map_opentitan_clock(&mut self, name: &str, base: u32, otbn: &str) -> Result<(), String> {
+        self.check_peripheral_range(base, OpenTitanClock::SIZE)?;
+        if !self.opentitan_otbns.iter().any(|device| device.name == otbn) {
+            return Err(format!("unknown OpenTitan OTBN device {otbn:?}"));
+        }
+        self.opentitan_clocks.push(OpenTitanClock { name: name.into(), base, otbn: otbn.into(), hints: 15 });
+        Ok(())
+    }
+
+    pub(crate) fn reset_opentitan_clocks(&mut self, skip: &std::collections::HashSet<String>) {
+        for clock in &mut self.opentitan_clocks {
+            if !skip.contains(&clock.name) { clock.hints = 15; }
         }
     }
 
@@ -6686,6 +6719,9 @@ impl Bus {
         }
         if let Some(device) = self.opentitan_hmacs.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_hmac::Hmac::SIZE).then(|| device.base + offset);
+        }
+        if let Some(device) = self.opentitan_clocks.iter().find(|device| device.name == bare) {
+            return (offset < OpenTitanClock::SIZE).then(|| device.base + offset);
         }
         if let Some(device) = self.opentitan_sysrsts.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_sysrst::Device::SIZE).then(|| device.base + offset);
@@ -12486,6 +12522,15 @@ impl Bus {
             .find_map(|device| device.offset(address).map(|offset| device.read(offset, N))) {
             return Ok(value);
         }
+        if let Some((clock, offset)) = self.opentitan_clocks.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            return Ok(match offset {
+                0x1c => clock.hints,
+                0x20 => clock.hints | (u32::from(self.opentitan_otbns.iter()
+                    .any(|device| device.name == clock.otbn && device.read(0x18) != 0)) << 3),
+                _ => 0,
+            });
+        }
         if let Some(value) = self.opentitan_sysrsts.iter()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
@@ -14511,6 +14556,13 @@ impl Bus {
                 .find_map(|(index, device)| device.offset(address).map(|offset| (index, offset))) {
             self.opentitan_hmacs[index].write(offset, width, value);
             self.sync_opentitan_hmac_interrupt(index);
+            return Ok(());
+        }
+        if let Some((clock, offset)) = self.opentitan_clocks.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            if offset == 0x1c {
+                clock.hints = value & 15;
+            }
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_sysrsts.iter().enumerate()

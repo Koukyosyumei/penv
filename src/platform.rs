@@ -730,6 +730,7 @@ fn load_platform(
     let mut combiners = Vec::new();
     let mut ram = false;
     let mut memory_bases = HashMap::new();
+    let mut opentitan_clocks = Vec::new();
     let mut opentitan_roms = Vec::new();
     let mut opentitan_timers = Vec::new();
     let mut opentitan_key_managers = Vec::new();
@@ -958,6 +959,7 @@ fn load_platform(
                 }
                 machine.bus.map_opentitan_hmac(device).map_err(|error| entry.error(&error))?;
             }
+            "Miscellaneous.OpenTitan_ClockManager" => opentitan_clocks.push(entry),
             "Miscellaneous.OpenTitan_SystemResetControl" => {
                 let mut reset = None;
                 let mut irq = None;
@@ -1870,6 +1872,14 @@ fn load_platform(
         device.interrupts = interrupts;
         device.alerts = alerts;
         machine.bus.map_opentitan_flash(device).map_err(|error| entry.error(&error))?;
+    }
+    for entry in opentitan_clocks {
+        let props = keys(entry, &["otbn"])?;
+        let [(_, otbn)] = props.as_slice() else {
+            return Err(entry.error("missing OpenTitan Clock Manager OTBN reference"));
+        };
+        machine.bus.map_opentitan_clock(&entry.name, entry.address()?, otbn)
+            .map_err(|error| entry.error(&error))?;
     }
     for entry in opentitan_roms {
         let mut route = None;
