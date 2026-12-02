@@ -1647,6 +1647,23 @@ fn load_platform(
                     return Err(entry.error("only one CLINT is currently supported"));
                 }
             }
+            "Analog.AmbiqApollo4_ADC" if cortex_m => {
+                let [(_, wire)] = entry.body.as_slice() else {
+                    return Err(entry.error("Apollo4 ADC requires an NVIC interrupt route"));
+                };
+                let (source, destination) = wire.split_once("->").ok_or_else(|| entry.error("expected ADC IRQ route"))?;
+                let (target, pin) = destination.trim().split_once('@')
+                    .ok_or_else(|| entry.error("expected an NVIC interrupt pin"))?;
+                if !matches!(source.trim(), "" | "IRQ") || !entries.iter().any(|controller| {
+                    controller.name == target.trim() && controller.model == "IRQControllers.NVIC"
+                }) {
+                    return Err(entry.error("invalid Apollo4 ADC NVIC interrupt route"));
+                }
+                let irq = irq_index(pin.trim(), u32::from(u8::MAX) + 1)
+                    .map_err(|error| entry.error(&error))?;
+                machine.bus.map_apollo4_adc(crate::apollo4_adc::Adc::new(entry.address()?, entry.name.clone(), irq))
+                    .map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.AmbiqApollo4_BootromLogger" => {
                 let settings = keys(entry, &["bootromBaseAddress"])?;
                 let [(_, address)] = settings.as_slice() else {

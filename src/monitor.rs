@@ -1245,6 +1245,7 @@ enum Action {
     PeripheralRead(String, u32, u32),
     TimerQuadWord(String, u32, Option<u64>),
     WatchdogIrq(String),
+    Apollo4AdcScan(String),
     Stm32AdcSample(String, u32, u32, i32),
     EgisSysconProperty(String, String),
     SynchroniseQuantum,
@@ -1565,7 +1566,7 @@ pub fn is_configuration_only(commands: &[RuntimeCommand]) -> bool {
                     | Action::EnableCustomOpcodeCounters(..) | Action::InstallOpcodeCounter(..) | Action::EnableOpcodeCounters(..) | Action::ReadOpcodeCounter(..)
                     | Action::AssertCpuValue(..) | Action::CpuRegister(..) | Action::SemihostingSetting(..) | Action::SetEmulationPaused(_)
                     | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..) | Action::Aarch64ResetVector(..) | Action::Aarch64RandomSupport(..)
-                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
+                    | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..) | Action::CreateUartTester(..)
                     | Action::DefaultUartTester(_) | Action::ClearUartTesterReport(_) | Action::UartIdle(..) | Action::WaitForBytes(..) | Action::WaitForTester(..)
                     | Action::RunFor(_) | Action::RunUntil(_) | Action::RunToSyncPoint | Action::Echo(_) | Action::ScriptLog(..) | Action::LastLog(_) | Action::LogLevel(_) | Action::PeripheralLog(..)
                     | Action::DescribeSnapshotPlatform | Action::DescribeEnvironment
@@ -2825,6 +2826,7 @@ fn run_commands<'a>(
                     .ok_or_else(|| format!("unknown AOSMU property {target} {property}"))?;
                 writeln!(output.reply(), "{value}").map(|()| None).map_err(|error| error.to_string())
             }
+            Action::Apollo4AdcScan(name) => machine.bus.scan_apollo4_adc(name).map(|()| None),
             Action::Stm32AdcSample(target, value, channel, repeat) => {
                 machine.bus.feed_stm32_adc_sample(target, *value, *channel, *repeat).map(|()| None)
             }
@@ -8594,6 +8596,9 @@ fn execute(
                 high,
             ))
         }
+        [target, "ScanAllSlots"] => Some(Action::Apollo4AdcScan(
+            resolve(target)?.trim_start_matches("sysbus.").into(),
+        )),
         [channel, "Volts", voltage] => {
             let target = resolve(channel)?;
             let target = target.strip_prefix("sysbus.").unwrap_or(target);
@@ -8641,7 +8646,7 @@ fn execute(
                         | Action::CpuRegister(..) | Action::RiscvNmiVector(..) | Action::RiscvNmi(..) | Action::AddCpuHook(..) | Action::RemoveAllCpuHooks(..) | Action::VeerPicSignal(..) | Action::PythonAddressHook(..) | Action::AddBusWatchpoint(..) | Action::RemoveBusWatchpoints(..) | Action::RzgSpiConnect(..) | Action::ArmSystemRegister(..) | Action::ArmExceptionState(..)
                         | Action::SetEmulationPaused(_)
                         | Action::DefaultUartTimeout(_)
-                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
+                        | Action::PeripheralWrite(..) | Action::PeripheralRead(..) | Action::TimerQuadWord(..) | Action::WatchdogIrq(_) | Action::Stm32AdcSample(..) | Action::Adc(..) | Action::Apollo4AdcScan(..) | Action::CreateVirtualConsole(..) | Action::LogUart(..) | Action::LoadSeggerRtt | Action::SetupSeggerRtt(..) | Action::RzgButton(..) | Action::NxpAudioFile(..) | Action::NxpMicfilSamples(..) | Action::NxpVoiceActivity(..) | Action::RzgAdxl345Sample(..) | Action::EgisSysconProperty(..)
                         | Action::UartFileBackend(..) | Action::CreateUartTester(..)
                         | Action::DefaultLedTimeout(..) | Action::CreateLedTester(..) | Action::CreateNamedLedTester(..) | Action::AssertNamedLedState(..) | Action::AssertLedState(..) | Action::AssertLedTiming(..)
                         | Action::DefaultUartTester(_)

@@ -618,6 +618,7 @@ pub struct Bus {
     reverse_writes: Option<Vec<ReverseMemoryWrite>>,
     reverse_uart_output: Option<ReverseUartOutput>,
     pub(crate) guest_cpu_names: Vec<String>,
+    apollo4_adcs: Vec<crate::apollo4_adc::Adc>,
     apollo4_bootrom_loggers: Vec<(u32, u32, String)>,
     unimplemented_register_peripherals: Vec<(u32, String)>,
     subobject_testers: Vec<(u32, String, u32)>,
@@ -4515,6 +4516,7 @@ impl Bus {
                     let base = u64::from(mapping.base);
                     start < base + u64::from(mapping.size) && base < end
                 })
+            || self.apollo4_adcs.iter().any(|adc| overlaps_range(start, end, adc.base, crate::apollo4_adc::Adc::SIZE))
             || self.apollo4_bootrom_loggers.iter().any(|(base, _, _)| overlaps_range(start, end, *base, 4))
             || self.unimplemented_register_peripherals.iter()
                 .any(|(base, _)| overlaps_range(start, end, *base, 0x100))
@@ -6867,6 +6869,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(adc) = self.apollo4_adcs.iter().find(|adc| adc.name == bare) {
+            return (offset < crate::apollo4_adc::Adc::SIZE).then(|| adc.base + offset);
+        }
         if let Some(index) = self.rv64_devices.uart_index(bare) {
             let uart = &self.rv64_devices.uarts[index];
             return (u64::from(offset) < uart.size()).then(|| uart.base.checked_add(offset)).flatten();
@@ -7579,6 +7584,9 @@ impl Bus {
     fn reset_cortex_m_device_state(&mut self, reload: bool) {
         if let Some(handler) = self.semihosting.as_mut() {
             handler.reset();
+        }
+        for adc in &mut self.apollo4_adcs {
+            adc.reset();
         }
         self.reservations.fill(None);
         for device in &mut self.faulting_peripherals {
@@ -9469,6 +9477,9 @@ impl Bus {
         channel: usize,
         volts: f64,
     ) -> Result<(), String> {
+        if let Some(adc) = self.apollo4_adcs.iter_mut().find(|adc| adc.name == name) {
+            return adc.set_input(channel, volts);
+        }
         if self.stm32_adc_name.as_deref() != Some(name) {
             return Err(format!("unknown STM32 ADC {name:?}"));
         }
@@ -10424,6 +10435,22 @@ impl Bus {
             self.unhandled_access,
             Some(UnhandledAccess::Report | UnhandledAccess::DoNotReport)
         )
+    }
+
+    pub(crate) fn map_apollo4_adc(&mut self, adc: crate::apollo4_adc::Adc) -> Result<(), String> {
+        self.check_peripheral_range(adc.base, crate::apollo4_adc::Adc::SIZE)?;
+        self.apollo4_adcs.push(adc);
+        Ok(())
+    }
+
+    pub(crate) fn scan_apollo4_adc(&mut self, name: &str) -> Result<(), String> {
+        let adc = self.apollo4_adcs.iter_mut().find(|adc| adc.name == name)
+            .ok_or_else(|| format!("unknown Apollo4 ADC {name:?}"))?;
+        adc.scan();
+        if let Some(nvic) = &mut self.nvic {
+            nvic.set_external_level(u16::from(adc.line), adc.pending());
+        }
+        Ok(())
     }
 
     pub(crate) fn map_apollo4_bootrom_logger(
@@ -12163,6 +12190,12 @@ impl Bus {
         if N == 4 && let Some((_, _, value)) = self.subobject_testers.iter().find(|(base, _, _)| *base == address) {
             return Ok(*value);
         }
+        if N == 4 && address.is_multiple_of(4)
+            && let Some((adc, offset)) = self.apollo4_adcs.iter_mut()
+                .find_map(|adc| adc.offset(address).map(|offset| (adc, offset)))
+        {
+            return Ok(adc.read(offset));
+        }
         if N == 4 && (self.log_apollo4_bootrom_access(address, None) || self.log_unimplemented_register(address, None)) {
             return Ok(0);
         }
@@ -13676,6 +13709,16 @@ impl Bus {
             *register = value;
             crate::monitor_log::record(-1, &format!("{name}: Hello from object"));
             crate::monitor_log::record(-1, &format!("{name}: Hello from sub-object"));
+            return Ok(());
+        }
+        if width == 4 && address.is_multiple_of(4)
+            && let Some((adc, offset)) = self.apollo4_adcs.iter_mut()
+                .find_map(|adc| adc.offset(address).map(|offset| (adc, offset)))
+        {
+            adc.write(offset, value);
+            if let Some(nvic) = &mut self.nvic {
+                nvic.set_external_level(u16::from(adc.line), adc.pending());
+            }
             return Ok(());
         }
         if width == 4 && (self.log_apollo4_bootrom_access(address, Some(value)) || self.log_unimplemented_register(address, Some(value))) {

@@ -1,3 +1,4 @@
+mod apollo4_adc;
 pub mod access_condition;
 pub mod clock_source;
 pub mod comparing_timer;
