@@ -244,6 +244,7 @@ enum BinaryOperation {
     ReverseWithinDoubleword,
     WidenMultiply { top: bool },
     AddInteger,
+    ReduceFloat { accumulator: usize, minimum: bool, absolute: bool },
     ShiftRight { amount: u32 },
     IntegerToFloat,
     ComplexMultiplyFloat { rotation: u32, accumulate: bool },
@@ -353,6 +354,21 @@ impl VectorArithmetic {
                 right: 0,
                 scalar: false,
                 unsigned: low & 0x80 != 0,
+                bits: 32,
+            });
+        }
+        if instruction & 0xfffd_0f71 == 0xeeec_0f00 && !matches!(low >> 12, 13 | 15) {
+            return Some(Self {
+                operation: ReduceFloat {
+                    accumulator: (low >> 12) as usize,
+                    minimum: low & 0x80 != 0,
+                    absolute: high & 2 == 0,
+                },
+                destination: 0,
+                left: ((low >> 1) & 7) as usize,
+                right: 0,
+                scalar: false,
+                unsigned: true,
                 bits: 32,
             });
         }
@@ -658,6 +674,29 @@ impl Thumb {
         } else {
             (-limit / 2, limit / 2 - 1)
         };
+        if let ReduceFloat { accumulator, minimum, absolute } = inst.operation {
+            let mut current = registers[accumulator];
+            for shift in (0..128).step_by(32) {
+                if predicate & (1 << (shift / 8)) == 0 {
+                    continue;
+                }
+                let mut value = (left >> shift) as u32;
+                for bits in [&mut current, &mut value] {
+                    if *bits & 0x7fc0_0000 == 0x7f80_0000 && *bits & 0x003f_ffff != 0 {
+                        *bits |= 1 << 22;
+                        self.fpscr |= 1;
+                    }
+                }
+                if absolute {
+                    value &= 0x7fff_ffff;
+                }
+                current = self.fp_minmax_bits(u64::from(current), u64::from(value), false, minimum) as u32;
+            }
+            registers[accumulator] = current;
+            self.advance_vector_predicate();
+            self.fp_active = true;
+            return;
+        }
         if let Sum {
             accumulator,
             accumulate,
@@ -875,7 +914,7 @@ impl Thumb {
                         i64::from(rounded as i32)
                     }
                 }
-                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } => {
+                Sum { .. } | AbsoluteDifferenceAccumulate { .. } | ShiftLeftCarry { .. } | IncrementingDuplicate { .. } | ReduceFloat { .. } => {
                     unreachable!()
                 }
                 SaturatingAbsolute | SaturatingNegate => {

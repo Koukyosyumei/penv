@@ -396,7 +396,7 @@ impl Thumb {
         true
     }
 
-    fn fp_minmax_bits(&mut self, left: u64, right: u64, double: bool, minimum: bool) -> u64 {
+    pub(super) fn fp_minmax_bits(&mut self, left: u64, right: u64, double: bool, minimum: bool) -> u64 {
         let (exp, quiet, sign) = if double {
             (0x7ff0_0000_0000_0000, 1 << 51, 1 << 63)
         } else {
