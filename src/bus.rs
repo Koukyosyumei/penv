@@ -670,6 +670,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_csrngs: Vec<crate::opentitan_csrng::Csrng>,
     pub(crate) opentitan_key_managers: Vec<OpenTitanKeyManagerMapping>,
     pub(crate) opentitan_aes: Vec<OpenTitanAesMapping>,
     pub(crate) opentitan_gpios: Vec<crate::opentitan_gpio::Gpio>,
@@ -4123,6 +4124,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_csrngs.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_csrng::Csrng::SIZE))
             || self.opentitan_key_managers.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_key_manager::KeyManager::SIZE))
             || self.opentitan_aes.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_aes::OpenTitanAes::SIZE))
             || self.opentitan_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::opentitan_gpio::Gpio::SIZE))
@@ -4609,6 +4611,23 @@ impl Bus {
         }
         self.pl011_uarts.push(uart);
         Ok(())
+    }
+
+    pub(crate) fn map_opentitan_csrng(&mut self, device: crate::opentitan_csrng::Csrng) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_csrng::Csrng::SIZE)?;
+        self.opentitan_csrngs.push(device);
+        Ok(())
+    }
+
+    pub(crate) fn sync_opentitan_csrng_interrupts(&mut self, index: usize) {
+        let device = &self.opentitan_csrngs[index];
+        let active = device.active_interrupts();
+        for (bit, route) in device.interrupts.iter().enumerate() {
+            let Some((name, source)) = route else { continue };
+            if let Some((_, plic)) = self.plics.iter_mut().find(|(target, _)| target == name) {
+                plic.set_line(*source, active & (1 << bit) != 0);
+            }
+        }
     }
 
     pub(crate) fn map_opentitan_key_manager(&mut self, device: OpenTitanKeyManagerMapping) -> Result<(), String> {
@@ -6324,6 +6343,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_csrngs.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_csrng::Csrng::SIZE).then(|| device.base + offset);
+        }
         if let Some(device) = self.opentitan_key_managers.iter().find(|device| device.name == bare) {
             return (offset < crate::opentitan_key_manager::KeyManager::SIZE).then(|| device.base + offset);
         }
@@ -12059,6 +12081,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_csrngs.iter_mut()
+            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
+            return Ok(value);
+        }
         if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()
             .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
             return Ok(device.model.read_double_word(offset));
@@ -13988,6 +14014,12 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((index, offset)) = self.opentitan_csrngs.iter().enumerate()
+            .find_map(|(index, device)| device.offset(address, width).map(|offset| (index, offset))) {
+            self.opentitan_csrngs[index].write(offset, value);
+            self.sync_opentitan_csrng_interrupts(index);
             return Ok(());
         }
         if let Some((device, offset)) = self.opentitan_key_managers.iter_mut()

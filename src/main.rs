@@ -21,6 +21,7 @@ pub mod register_enum;
 pub mod register_fields;
 pub mod svd;
 pub mod opentitan_aes;
+pub mod opentitan_csrng;
 pub mod opentitan_flash;
 pub mod opentitan_gpio;
 pub mod opentitan_i2c;

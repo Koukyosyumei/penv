@@ -892,6 +892,37 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Miscellaneous.OpenTitan_CSRNG" => {
+                let mut entropy_source = None;
+                let mut interrupts = [const { None }; 4];
+                let mut alerts = [const { None }; 2];
+                for (_, line) in &entry.body {
+                    if let Some(source) = line.strip_prefix("entropySource:") {
+                        if entropy_source.replace(source.trim()).is_some() {
+                            return Err(entry.error("duplicate CSRNG entropy source"));
+                        }
+                        continue;
+                    }
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected CSRNG output route"))?;
+                    let slot = match signal.trim() {
+                        "RequestCompletedIRQ" => &mut interrupts[0],
+                        "EntropyeRequestedIRQ" => &mut interrupts[1],
+                        "HardwareInstanceIRQ" => &mut interrupts[2],
+                        "FatalErrorIRQ" => &mut interrupts[3],
+                        "RecoverableAlert" => &mut alerts[0],
+                        "FatalAlert" => &mut alerts[1],
+                        _ => return Err(entry.error("unknown CSRNG output")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate CSRNG output route"));
+                    }
+                }
+                let source = entropy_source.ok_or_else(|| entry.error("expected CSRNG entropy source"))?;
+                let mut device = crate::opentitan_csrng::Csrng::new(entry.name.clone(), entry.address()?, source.into());
+                device.interrupts = interrupts;
+                device.alerts = alerts;
+                machine.bus.map_opentitan_csrng(device).map_err(|error| entry.error(&error))?;
+            }
             "Miscellaneous.OpenTitan_KeyManager" => opentitan_key_managers.push(entry),
             "Miscellaneous.OpenTitan_AES" => {
                 let mut device = crate::bus::OpenTitanAesMapping {

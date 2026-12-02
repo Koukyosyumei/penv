@@ -2439,6 +2439,10 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for index in 0..self.bus.opentitan_csrngs.len() {
+                self.bus.opentitan_csrngs[index].reset();
+                self.bus.sync_opentitan_csrng_interrupts(index);
+            }
             for manager in &mut self.bus.opentitan_key_managers {
                 manager.model.reset();
             }
