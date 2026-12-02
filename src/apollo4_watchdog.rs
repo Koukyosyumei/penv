@@ -21,18 +21,34 @@ impl Watchdog {
         }
     }
 
+    fn frequency(&self) -> Option<u128> {
+        if self.stopped || self.configuration & 5 != 5 {
+            return None;
+        }
+        match self.configuration >> 24 {
+            1 => Some(2048),
+            2 => Some(256),
+            3 => Some(16),
+            4 => Some(1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn next_event_ns(&self) -> Option<u128> {
+        let frequency = self.frequency()?;
+        let limit = u128::from(self.configuration >> 8 & 0xff) * 16;
+        let units = limit.max(1).saturating_sub(self.steps) * 1_000_000_000;
+        Some(
+            self.last_ns
+                .saturating_add(units.saturating_sub(self.phase).div_ceil(frequency)),
+        )
+    }
+
     pub(crate) fn advance(&mut self, now: u128) -> bool {
         let elapsed = now.saturating_sub(self.last_ns);
         self.last_ns = now;
-        if self.stopped || self.configuration & 5 != 5 {
+        let Some(frequency) = self.frequency() else {
             return false;
-        }
-        let frequency = match self.configuration >> 24 {
-            1 => 2048,
-            2 => 256,
-            3 => 16,
-            4 => 1,
-            _ => return false,
         };
         let phase = self.phase.saturating_add(elapsed.saturating_mul(frequency));
         self.steps += phase / 1_000_000_000;

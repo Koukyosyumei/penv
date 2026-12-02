@@ -3310,6 +3310,11 @@ fn load_platform(
             machine.bus.set_nvic_name(controller.name.clone());
         }
         machine.primary.name = Some(entry.name.clone());
+        machine.bus.apollo4_sleep_batching = entries.iter().any(|device| device.model == "Timers.AmbiqApollo4_SystemTimer")
+            && entries.iter().all(|device| device.model.contains(".AmbiqApollo4_")
+                || matches!(device.model.as_str(), "" | "CPU.CortexM" | "IRQControllers.NVIC"
+                    | "Memory.MappedMemory" | "Memory.ArrayMemory" | "Miscellaneous.CombinedInput"
+                    | "UART.PL011" | "Python.PythonPeripheral" | "Miscellaneous.LED" | "Mocks.DummySPISlave"));
         machine.primary.configure_cortex_m(vectors, cortex_m3 || cortex_m4f);
         if let Some(mips) = performance {
             machine.set_monitor_cpu_rate(mips).map_err(|error| entry.error(&error))?;

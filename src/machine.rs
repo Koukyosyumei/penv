@@ -4117,6 +4117,12 @@ impl Machine {
             return (0, 0);
         }
         let Some(thumb) = self.primary.thumb.as_mut() else { return (0, 0) };
+        if thumb.sleeping() && self.primary.busy_wait.is_none() {
+            let quiet = self.bus.advance_apollo4_sleep(remaining);
+            if quiet != 0 {
+                return (quiet, 0);
+            }
+        }
         if let Some(wait) = self.primary.busy_wait.as_mut().filter(|wait| wait.remaining() != 0) {
             let quiet = self.bus.advance_stm32_quiet(remaining.min(wait.remaining()), 1);
             wait.advance_quiet(quiet);

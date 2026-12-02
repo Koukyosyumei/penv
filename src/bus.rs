@@ -623,6 +623,7 @@ pub struct Bus {
     apollo4_security: Vec<(u32, String, crate::apollo4_security::Security)>,
     apollo4_watchdogs: Vec<(u32, String, crate::apollo4_watchdog::Watchdog)>,
     apollo4_watchdog_reset: bool,
+    pub(crate) apollo4_sleep_batching: bool,
     apollo4_stimers: Vec<crate::apollo4_stimer::SystemTimer>,
     apollo4_timers: Vec<crate::apollo4_timer::Timer>,
     apollo4_rtcs: Vec<crate::apollo4_rtc::Rtc>,
@@ -3352,6 +3353,38 @@ impl Bus {
 
     // Stop before the next modeled clock edge. The ordinary scheduler runs
     // that edge, including capture wiring, DMA and NVIC sampling, in order.
+    pub(crate) fn advance_apollo4_sleep(&mut self, limit: u64) -> u64 {
+        if !self.apollo4_sleep_batching || self.apollo4_watchdog_reset
+            || !self.scheduled_ns16550_input.is_empty() || !self.scheduled_scifa_input.is_empty()
+            || self.nvic.as_ref().is_some_and(Nvic::has_wake_event)
+            || self.pl011_uarts.iter().any(|uart| uart.interrupt())
+        {
+            return 0;
+        }
+        let deadline = self.apollo4_stimers.iter().filter_map(crate::apollo4_stimer::SystemTimer::next_event_ns)
+            .chain(self.apollo4_timers.iter().filter_map(crate::apollo4_timer::Timer::next_event_ns))
+            .chain(self.apollo4_rtcs.iter().filter_map(crate::apollo4_rtc::Rtc::next_event_ns))
+            .chain(self.apollo4_watchdogs.iter().filter_map(|(_, _, watchdog)| watchdog.next_event_ns()))
+            .min();
+        let now = self.monitor_time_ns(self.uart_clock_step);
+        let limit = deadline.map_or(limit, |deadline| {
+            let ns = deadline.saturating_sub(now);
+            let steps = ns.saturating_mul(u128::from(self.monitor_step_hz())) / 1_000_000_000;
+            limit.min(u64::try_from(steps.saturating_sub(1)).unwrap_or(u64::MAX))
+        });
+        let quiet = if let Some(systick) = &mut self.systick {
+            if systick.pending_exceptions() != 0 {
+                return 0;
+            }
+            let quiet = systick.quiet_steps(limit);
+            systick.advance_quiet(quiet);
+            quiet
+        } else {
+            limit
+        };
+        quiet
+    }
+
     pub(crate) fn advance_stm32_quiet(&mut self, limit: u64, stride: u64) -> u64 {
         let control = self.h7_network_control.as_ref();
         if self.f4_rcc.is_none() && control.is_none()

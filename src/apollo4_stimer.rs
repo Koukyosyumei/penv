@@ -58,6 +58,32 @@ impl SystemTimer {
         self.pending & self.irq_enable & mask != 0
     }
 
+    pub(crate) fn next_event_ns(&self) -> Option<u128> {
+        if self.control & (CLEAR | FREEZE) != 0 || self.frequency == 0 {
+            return None;
+        }
+        let current = u128::from(self.counter);
+        let mut ticks = WRAP - current;
+        for (index, &compare) in self.compare.iter().enumerate() {
+            if self.control & (1 << (index + 8)) != 0 {
+                let target = u128::from(compare);
+                let distance = if target > current {
+                    target - current
+                } else {
+                    WRAP - current + target
+                };
+                ticks = ticks.min(distance);
+            }
+        }
+        Some(
+            self.last_ns.saturating_add(
+                (ticks * 1_000_000_000)
+                    .saturating_sub(self.phase)
+                    .div_ceil(u128::from(self.frequency)),
+            ),
+        )
+    }
+
     pub(crate) fn advance(&mut self, now: u128) -> bool {
         let elapsed = now.saturating_sub(self.last_ns);
         self.last_ns = now;

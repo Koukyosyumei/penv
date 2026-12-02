@@ -156,6 +156,27 @@ impl Timer {
         self.pending & self.irq_enable & (3 << (channel * 2)) != 0
     }
 
+    pub(crate) fn next_event_ns(&self) -> Option<u128> {
+        self.counters
+            .iter()
+            .enumerate()
+            .filter(|(_, counter)| counter.enabled)
+            .flat_map(|(channel, counter)| {
+                counter
+                    .compare
+                    .iter()
+                    .enumerate()
+                    .filter(move |(index, _)| self.irq_enable & (1 << (channel * 2 + index)) != 0)
+                    .map(move |(_, &compare)| {
+                        let (frequency, divider) = counter.frequency();
+                        let units = counter.compare_distance(compare) * 1_000_000_000 * divider;
+                        self.last_ns
+                            .saturating_add(units.saturating_sub(counter.phase).div_ceil(frequency))
+                    })
+            })
+            .min()
+    }
+
     pub(crate) fn advance(&mut self, now: u128) -> bool {
         let elapsed = now.saturating_sub(self.last_ns);
         self.last_ns = now;

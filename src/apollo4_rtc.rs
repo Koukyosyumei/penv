@@ -185,6 +185,16 @@ impl Rtc {
             .map(|(first, period)| (if first < ticks { first + period } else { first }, period));
     }
 
+    pub(crate) fn next_event_ns(&self) -> Option<u128> {
+        if self.control & 16 != 0 {
+            return None;
+        }
+        let (ticks, _) = self.next_alarm?;
+        Some(self.origin_ns.saturating_add(
+            u128::try_from(ticks.saturating_sub(self.origin)).unwrap_or(0) * 10_000_000,
+        ))
+    }
+
     pub(crate) fn advance(&mut self, now: u128) {
         if let Some((next, period)) = self.next_alarm
             && self.control & 16 == 0
