@@ -895,6 +895,7 @@ fn load_platform(
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
             "Timers.OpenTitan_Timer" => opentitan_timers.push(entry),
             "Timers.OpenTitan_AonTimer" => map_opentitan_aon_timer(entry, &mut machine.bus)?,
+            "Miscellaneous.OpenTitan_ResetManager" => map_opentitan_reset_manager(entry, &mut machine.bus)?,
             "Miscellaneous.OpenTitan_PowerManager" => {
                 let mut reset = None;
                 let mut irq = None;
@@ -5304,6 +5305,47 @@ fn direct_irq(entry: &Entry, cpu: &str, line: u32) -> Result<bool, String> {
         }
         _ => Err(entry.error(&format!("expected direct interrupt wiring {expected}"))),
     }
+}
+
+fn map_opentitan_reset_manager(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {
+    use crate::opentitan_reset::Manager;
+    let mut reset_pc = None;
+    let mut init = false;
+    let mut skips = std::array::from_fn(|_| HashSet::new());
+    let mut alerts = [const { None }; 2];
+    for (_, line) in &entry.body {
+        if init {
+            let (command, peripheral) = line.split_once(' ').ok_or_else(|| entry.error("expected reset exclusion"))?;
+            let index = match command {
+                "MarkAsSkippedOnLifeCycleReset" => 0,
+                "MarkAsSkippedOnSystemReset" => 1,
+                "MarkAsSkippedOnLowPowerExitReset" => 2,
+                _ => return Err(entry.error("unknown reset manager init command")),
+            };
+            skips[index].insert(peripheral.trim().trim_start_matches("sysbus.").to_owned());
+        } else if line == "init:" {
+            init = true;
+        } else if let Some(value) = line.strip_prefix("resetPC:") {
+            let pc = number(value.trim()).map_err(|error| entry.error(&error))?;
+            if reset_pc.replace(pc).is_some() { return Err(entry.error("duplicate reset PC")); }
+        } else if let Some((signal, target)) = line.split_once("->") {
+            let index = match signal.trim() {
+                "FatalAlert" => 0,
+                "FatalConsistencyAlert" => 1,
+                _ => return Err(entry.error("unknown reset manager alert")),
+            };
+            if alerts[index].replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                return Err(entry.error("duplicate reset manager alert"));
+            }
+        } else {
+            return Err(entry.error("unknown reset manager property"));
+        }
+    }
+    let pc = reset_pc.ok_or_else(|| entry.error("missing resetPC"))?;
+    let mut manager = Manager::new(entry.name.clone(), entry.address()?, pc);
+    manager.skips = skips;
+    manager.alerts = alerts;
+    bus.map_opentitan_reset(manager).map_err(|error| entry.error(&error))
 }
 
 fn map_opentitan_aon_timer(entry: &Entry, bus: &mut crate::bus::Bus) -> Result<(), String> {

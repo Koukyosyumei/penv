@@ -671,6 +671,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_reset_managers: Vec<crate::opentitan_reset::Manager>,
     pub(crate) opentitan_power_managers: Vec<crate::opentitan_power::Manager>,
     pub(crate) opentitan_aon_timers: Vec<crate::opentitan_aon_timer::Timer>,
     pub(crate) opentitan_timers: Vec<crate::opentitan_timer::Timer>,
@@ -4130,6 +4131,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_reset_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_reset::Manager::SIZE))
             || self.opentitan_power_managers.iter().any(|manager| overlaps_range(start, end, manager.base, crate::opentitan_power::Manager::SIZE))
             || self.opentitan_aon_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_aon_timer::Timer::SIZE))
             || self.opentitan_timers.iter().any(|timer| overlaps_range(start, end, timer.base, crate::opentitan_timer::Timer::SIZE))
@@ -4624,6 +4626,12 @@ impl Bus {
         Ok(())
     }
 
+    pub(crate) fn map_opentitan_reset(&mut self, manager: crate::opentitan_reset::Manager) -> Result<(), String> {
+        self.check_peripheral_range(manager.base, crate::opentitan_reset::Manager::SIZE)?;
+        self.opentitan_reset_managers.push(manager);
+        Ok(())
+    }
+
     pub(crate) fn map_opentitan_power(&mut self, manager: crate::opentitan_power::Manager) -> Result<(), String> {
         self.check_peripheral_range(manager.base, crate::opentitan_power::Manager::SIZE)?;
         self.opentitan_power_managers.push(manager);
@@ -4647,8 +4655,16 @@ impl Bus {
                 manager.wakeup();
                 timer.set_sleeping(false, now);
             }
+            if let Some(reset) = self.opentitan_reset_managers.iter_mut().find(|reset| reset.name == manager.reset_manager)
+                && manager.take_reset() {
+                reset.pending = Some(crate::opentitan_reset::Cause::Wakeup);
+            }
         } else {
             timer.advance(now);
+        }
+        if let Some(reset) = self.opentitan_reset_managers.iter_mut().find(|reset| reset.name == timer.reset_manager)
+            && let Some(sleeping) = timer.take_bite() {
+            reset.pending = Some(crate::opentitan_reset::Cause::Watchdog { sleeping });
         }
         self.sync_opentitan_aon_interrupts(index);
     }
@@ -4689,10 +4705,10 @@ impl Bus {
         (if pending { crate::clint::TIMER } else { 0 }, time)
     }
 
-    pub(crate) fn reset_opentitan_timers(&mut self) {
+    pub(crate) fn reset_opentitan_timers(&mut self, skip: &std::collections::HashSet<String>) {
         let now = self.monitor_time_ns(self.uart_clock_step);
         for timer in &mut self.opentitan_timers {
-            timer.reset(now);
+            if !skip.contains(&timer.name) { timer.reset(now); }
         }
     }
 
@@ -6457,6 +6473,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(manager) = self.opentitan_reset_managers.iter().find(|manager| manager.name == bare) {
+            return (offset < crate::opentitan_reset::Manager::SIZE).then(|| manager.base + offset);
+        }
         if let Some(manager) = self.opentitan_power_managers.iter().find(|manager| manager.name == bare) {
             return (offset < crate::opentitan_power::Manager::SIZE).then(|| manager.base + offset);
         }
@@ -12216,6 +12235,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some(value) = self.opentitan_reset_managers.iter()
+            .find_map(|manager| manager.offset(address, N).map(|offset| manager.read(offset))) {
+            return Ok(value);
+        }
         if let Some(value) = self.opentitan_power_managers.iter()
             .find_map(|manager| manager.offset(address, N).map(|offset| manager.read(offset))) {
             return Ok(value);
@@ -14172,6 +14195,11 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((manager, offset)) = self.opentitan_reset_managers.iter_mut()
+            .find_map(|manager| manager.offset(address, width).map(|offset| (manager, offset))) {
+            manager.write(offset, value);
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_power_managers.iter().enumerate()

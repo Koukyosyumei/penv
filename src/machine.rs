@@ -2420,6 +2420,10 @@ impl Machine {
         if self.is_cortex_m() {
             return self.reset_cortex_m_machine();
         }
+        self.reset_riscv_machine(&std::collections::HashSet::new())
+    }
+
+    fn reset_riscv_machine(&mut self, skip: &std::collections::HashSet<String>) -> Result<(), String> {
         let initial = std::mem::take(&mut self.monitor_reset_harts);
         let result = (|| {
             if initial.is_empty() {
@@ -2439,57 +2443,74 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
-            self.bus.reset_opentitan_timers();
+            self.bus.reset_opentitan_timers(skip);
+            for manager in &mut self.bus.opentitan_reset_managers {
+                if !skip.contains(&manager.name) { manager.reset(); }
+            }
             for index in 0..self.bus.opentitan_power_managers.len() {
+                if skip.contains(&self.bus.opentitan_power_managers[index].name) { continue; }
                 self.bus.opentitan_power_managers[index].reset();
                 self.bus.sync_opentitan_power_interrupt(index);
             }
             for index in 0..self.bus.opentitan_aon_timers.len() {
+                if skip.contains(&self.bus.opentitan_aon_timers[index].name) { continue; }
                 self.bus.opentitan_aon_timers[index].reset();
                 self.bus.sync_opentitan_aon_interrupts(index);
             }
             for index in 0..self.bus.opentitan_kmacs.len() {
+                if skip.contains(&self.bus.opentitan_kmacs[index].name) { continue; }
                 self.bus.opentitan_kmacs[index].reset();
                 self.bus.sync_opentitan_kmac_interrupts(index);
             }
             for index in 0..self.bus.opentitan_hmacs.len() {
+                if skip.contains(&self.bus.opentitan_hmacs[index].name) { continue; }
                 self.bus.opentitan_hmacs[index].reset();
                 self.bus.sync_opentitan_hmac_interrupt(index);
             }
             for index in 0..self.bus.opentitan_csrngs.len() {
+                if skip.contains(&self.bus.opentitan_csrngs[index].name) { continue; }
                 self.bus.opentitan_csrngs[index].reset();
                 self.bus.sync_opentitan_csrng_interrupts(index);
             }
             for manager in &mut self.bus.opentitan_key_managers {
+                if skip.contains(&manager.name) { continue; }
                 manager.model.reset();
             }
             for aes in &mut self.bus.opentitan_aes {
+                if skip.contains(&aes.name) { continue; }
                 aes.model.reset();
             }
             for index in 0..self.bus.opentitan_gpios.len() {
+                if skip.contains(&self.bus.opentitan_gpios[index].name) { continue; }
                 self.bus.opentitan_gpios[index].reset();
                 self.bus.refresh_opentitan_gpio(index);
             }
             for index in 0..self.bus.opentitan_spi_devices.len() {
+                if skip.contains(&self.bus.opentitan_spi_devices[index].name) { continue; }
                 self.bus.opentitan_spi_devices[index].model.reset();
                 self.bus.sync_opentitan_spi_device_interrupts(index);
             }
             for host in &mut self.bus.opentitan_spi_hosts {
+                if skip.contains(&host.name) { continue; }
                 host.reset();
             }
             for index in 0..self.bus.opentitan_i2cs.len() {
+                if skip.contains(&self.bus.opentitan_i2cs[index].name) { continue; }
                 self.bus.opentitan_i2cs[index].model.reset();
                 self.bus.sync_opentitan_i2c_interrupts(index);
             }
             for index in 0..self.bus.opentitan_uarts.len() {
+                if skip.contains(&self.bus.opentitan_uarts[index].name) { continue; }
                 self.bus.opentitan_uarts[index].reset();
                 self.bus.sync_opentitan_uart_interrupts(index);
             }
             for index in 0..self.bus.opentitan_flash.len() {
+                if skip.contains(&self.bus.opentitan_flash[index].name) { continue; }
                 self.bus.opentitan_flash[index].reset();
                 self.bus.sync_opentitan_flash_interrupts(index);
             }
             for rom in &mut self.bus.opentitan_rom {
+                if skip.contains(&rom.name) { continue; }
                 rom.reset();
             }
             self.bus.reset_arm_sysctl();
@@ -3801,6 +3822,18 @@ impl Machine {
             .map(|(stop, _)| stop)
     }
 
+    fn apply_opentitan_reset_request(&mut self) -> Result<(), String> {
+        let Some((index, cause)) = self.bus.opentitan_reset_managers.iter_mut().enumerate()
+            .find_map(|(index, manager)| manager.pending.take().map(|cause| (index, cause))) else { return Ok(()) };
+        let manager = &self.bus.opentitan_reset_managers[index];
+        let reset_pc = manager.reset_pc;
+        let skip = manager.skip(cause);
+        self.reset_riscv_machine(&skip)?;
+        self.bus.opentitan_reset_managers[index].record(cause);
+        self.primary.pc = reset_pc;
+        Ok(())
+    }
+
     fn apply_egis_reset_request(&mut self) -> Result<bool, String> {
         let Some(cause) = self.bus.andes_reset_requested.take() else { return Ok(false) };
         let Some(initial) = self.egis_reset_cpu.as_deref() else { return Ok(true) };
@@ -4146,6 +4179,7 @@ impl Machine {
             }
             self.bus.deliver_scheduled_uart_input(self.elapsed_steps);
             self.bus.tick_andes_clocked_devices();
+            self.apply_opentitan_reset_request()?;
             if self.apply_egis_reset_request()? {
                 return Ok((Stop::Reset, retired));
             }
@@ -4399,6 +4433,7 @@ impl Machine {
             if self.bus.rv64_devices.reset_requested {
                 return Ok((Stop::Reset, retired));
             }
+            self.apply_opentitan_reset_request()?;
             if self.apply_egis_reset_request()? {
                 return Ok((Stop::Reset, retired));
             }

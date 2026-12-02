@@ -61,6 +61,10 @@ impl Manager {
         }
     }
 
+    pub fn take_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_pending)
+    }
+
     pub fn read(&self, offset: u32) -> u32 {
         match offset {
             0 => u32::from(self.interrupt),

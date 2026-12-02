@@ -113,6 +113,10 @@ impl Timer {
         }
     }
 
+    pub fn take_bite(&mut self) -> Option<bool> {
+        std::mem::take(&mut self.bite_pending).then_some(self.sleeping)
+    }
+
     pub fn wakeup_active(&self) -> bool {
         self.previous & 1 != 0
     }
