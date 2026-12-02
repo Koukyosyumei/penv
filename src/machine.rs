@@ -2439,6 +2439,9 @@ impl Machine {
             }
             self.halted = 0;
             self.bus.rv64_devices.reset_requested = false;
+            for aes in &mut self.bus.opentitan_aes {
+                aes.model.reset();
+            }
             for index in 0..self.bus.opentitan_gpios.len() {
                 self.bus.opentitan_gpios[index].reset();
                 self.bus.refresh_opentitan_gpio(index);

@@ -891,6 +891,25 @@ fn load_platform(
                 ram = true;
             }
             "MemoryControllers.OpenTitan_ROMController" => opentitan_roms.push(entry),
+            "Miscellaneous.OpenTitan_AES" => {
+                let mut device = crate::bus::OpenTitanAesMapping {
+                    name: entry.name.clone(), base: entry.address()?,
+                    model: crate::opentitan_aes::OpenTitanAes::new(1),
+                    update_error_alert: None, fatal_fault_alert: None,
+                };
+                for (_, line) in &entry.body {
+                    let (signal, target) = line.split_once("->").ok_or_else(|| entry.error("expected AES alert route"))?;
+                    let slot = match signal.trim() {
+                        "UpdateErrorAlert" => &mut device.update_error_alert,
+                        "FatalFaultAlert" => &mut device.fatal_fault_alert,
+                        _ => return Err(entry.error("unknown OpenTitan AES alert")),
+                    };
+                    if slot.replace(opentitan_alert_route(entry, target.trim())?).is_some() {
+                        return Err(entry.error("duplicate AES alert route"));
+                    }
+                }
+                machine.bus.map_opentitan_aes(device).map_err(|error| entry.error(&error))?;
+            }
             "GPIOPort.OpenTitan_GPIO" => {
                 let mut gpio = crate::opentitan_gpio::Gpio::default();
                 gpio.name = entry.name.clone();

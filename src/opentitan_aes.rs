@@ -27,6 +27,14 @@ pub struct OpenTitanAes {
 }
 
 impl OpenTitanAes {
+    pub const SIZE: u32 = 0x1000;
+
+    pub fn reset(&mut self) {
+        let sequence = std::mem::replace(&mut self.random, Sequence::new(1));
+        *self = Self::new(1);
+        self.random = sequence;
+    }
+
     pub fn new(seed: i32) -> Self {
         let bytes = |parts| TrackedRegisterBytes::new(parts, 4).unwrap();
         Self {

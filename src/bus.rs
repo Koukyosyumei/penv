@@ -189,6 +189,22 @@ pub enum UnhandledAccess {
     ThrowExceptionIfNotTagged,
 }
 
+pub(crate) struct OpenTitanAesMapping {
+    pub name: String,
+    pub base: u32,
+    pub model: crate::opentitan_aes::OpenTitanAes,
+    pub update_error_alert: Option<(String, u32)>,
+    pub fatal_fault_alert: Option<(String, u32)>,
+}
+
+impl OpenTitanAesMapping {
+    fn offset(&self, address: u32, width: usize) -> Option<u64> {
+        let offset = address.checked_sub(self.base)?;
+        (width == 4 && offset.is_multiple_of(4) && offset < crate::opentitan_aes::OpenTitanAes::SIZE)
+            .then(|| offset.into())
+    }
+}
+
 pub(crate) struct OpenTitanSpiDeviceMapping {
     pub name: String,
     pub base: u32,
@@ -638,6 +654,7 @@ pub struct Bus {
     pub uart: Option<MuraxUart>,
     miv_uart: Option<crate::uart::MiVUart>,
     pl011_uarts: Vec<crate::pl011::Pl011>,
+    pub(crate) opentitan_aes: Vec<OpenTitanAesMapping>,
     pub(crate) opentitan_gpios: Vec<crate::opentitan_gpio::Gpio>,
     pub(crate) opentitan_spi_devices: Vec<OpenTitanSpiDeviceMapping>,
     pub(crate) opentitan_spi_hosts: Vec<crate::opentitan_spi_host::Host>,
@@ -4089,6 +4106,7 @@ impl Bus {
             || self.arm_private_timers.iter().any(|timer| {
                 overlaps_range(start, end, timer.base, crate::arm32::private_timer::PrivateTimer::SIZE)
             })
+            || self.opentitan_aes.iter().any(|device| overlaps_range(start, end, device.base, crate::opentitan_aes::OpenTitanAes::SIZE))
             || self.opentitan_gpios.iter().any(|gpio| overlaps_range(start, end, gpio.base, crate::opentitan_gpio::Gpio::SIZE))
             || self.opentitan_spi_devices.iter().any(|device| overlaps_range(start, end, device.base, OpenTitanSpiDeviceMapping::SIZE))
             || self.opentitan_spi_hosts.iter().any(|host| overlaps_range(start, end, host.base, crate::opentitan_spi_host::Host::SIZE))
@@ -4572,6 +4590,12 @@ impl Bus {
             return Err("duplicate PL011 name".into());
         }
         self.pl011_uarts.push(uart);
+        Ok(())
+    }
+
+    pub(crate) fn map_opentitan_aes(&mut self, device: OpenTitanAesMapping) -> Result<(), String> {
+        self.check_peripheral_range(device.base, crate::opentitan_aes::OpenTitanAes::SIZE)?;
+        self.opentitan_aes.push(device);
         Ok(())
     }
 
@@ -6269,6 +6293,9 @@ impl Bus {
 
     pub(crate) fn named_word_register(&self, name: &str, offset: u32) -> Option<u32> {
         let bare = name.strip_prefix("sysbus.").unwrap_or(name);
+        if let Some(device) = self.opentitan_aes.iter().find(|device| device.name == bare) {
+            return (offset < crate::opentitan_aes::OpenTitanAes::SIZE).then(|| device.base + offset);
+        }
         if let Some(gpio) = self.opentitan_gpios.iter().find(|gpio| gpio.name == bare) {
             return (offset < crate::opentitan_gpio::Gpio::SIZE).then(|| gpio.base + offset);
         }
@@ -11998,6 +12025,10 @@ impl Bus {
         {
             return Ok(value);
         }
+        if let Some((device, offset)) = self.opentitan_aes.iter_mut()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            return Ok(crate::bus_translation::NativePeripheral::read(&mut device.model, None, offset) as u32);
+        }
         if let Some(value) = self.opentitan_gpios.iter().find_map(|gpio| gpio.offset(address, N).map(|offset| gpio.read(offset))) {
             return Ok(value);
         }
@@ -13919,6 +13950,11 @@ impl Bus {
                 .as_mut()
                 .is_some_and(|device| device.write(address, value))
         {
+            return Ok(());
+        }
+        if let Some((device, offset)) = self.opentitan_aes.iter_mut()
+            .find_map(|device| device.offset(address, width).map(|offset| (device, offset))) {
+            crate::bus_translation::NativePeripheral::write(&mut device.model, None, offset, value.into());
             return Ok(());
         }
         if let Some((index, offset)) = self.opentitan_gpios.iter().enumerate()
