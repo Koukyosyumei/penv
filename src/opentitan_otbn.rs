@@ -4,6 +4,8 @@ pub(crate) struct Device {
     pub routes: [Option<(String, u32)>; 3],
     instructions: Box<[u32; 1024]>,
     data: Box<[u32; 1024]>,
+    instructions_written: Box<[bool; 1024]>,
+    data_written: Box<[bool; 1024]>,
     pending: bool,
     enabled: bool,
     control: u32,
@@ -30,6 +32,8 @@ impl Device {
             routes: Default::default(),
             instructions: Box::new([0; 1024]),
             data: Box::new([0; 1024]),
+            instructions_written: Box::new([false; 1024]),
+            data_written: Box::new([false; 1024]),
             pending: false,
             enabled: false,
             control: 0,
@@ -42,6 +46,8 @@ impl Device {
     pub fn reset(&mut self) {
         self.instructions.fill(0);
         self.data.fill(0);
+        self.instructions_written.fill(false);
+        self.data_written.fill(false);
         self.pending = false;
         self.enabled = false;
         self.control = 0;
@@ -73,6 +79,14 @@ impl Device {
         }
     }
 
+    pub fn read_integrity_error(&self, offset: u32) -> bool {
+        match offset {
+            0x4000..=0x4ffc => !self.instructions_written[((offset - 0x4000) / 4) as usize],
+            0x8000..=0x8ffc => !self.data_written[((offset - 0x8000) / 4) as usize],
+            _ => false,
+        }
+    }
+
     pub fn write(&mut self, offset: u32, value: u32, now: u128) {
         match offset {
             0 => self.pending &= value & 1 == 0,
@@ -91,8 +105,16 @@ impl Device {
                 self.command = Some((command, now - now % SYNC_NS + SYNC_NS));
             }
             0x14 if self.command.is_none() => self.control = value & 1,
-            0x4000..=0x4ffc => self.instructions[((offset - 0x4000) / 4) as usize] = value,
-            0x8000..=0x8ffc => self.data[((offset - 0x8000) / 4) as usize] = value,
+            0x4000..=0x4ffc => {
+                let index = ((offset - 0x4000) / 4) as usize;
+                self.instructions[index] = value;
+                self.instructions_written[index] = true;
+            }
+            0x8000..=0x8ffc => {
+                let index = ((offset - 0x8000) / 4) as usize;
+                self.data[index] = value;
+                self.data_written[index] = true;
+            }
             _ => {}
         }
     }
@@ -106,8 +128,14 @@ impl Device {
         }
         match command {
             Command::Execute => self.execute(),
-            Command::WipeData => self.data.fill(0),
-            Command::WipeInstructions => self.instructions.fill(0),
+            Command::WipeData => {
+                self.data.fill(0);
+                self.data_written.fill(false);
+            }
+            Command::WipeInstructions => {
+                self.instructions.fill(0);
+                self.instructions_written.fill(false);
+            }
         }
         self.command = None;
         self.pending = true;
@@ -128,7 +156,13 @@ impl Device {
                 self.retired += 1;
                 return;
             }
-            match scalar(insn, &mut pc, &mut regs, &mut self.data) {
+            match scalar(
+                insn,
+                &mut pc,
+                &mut regs,
+                &mut self.data,
+                &mut self.data_written,
+            ) {
                 Ok(()) => self.retired += 1,
                 Err(error) => {
                     self.errors |= error;
@@ -149,6 +183,7 @@ fn scalar(
     pc: &mut u32,
     regs: &mut [u32; 32],
     data: &mut [u32; 1024],
+    data_written: &mut [bool; 1024],
 ) -> Result<(), u32> {
     let opcode = insn & 127;
     let funct = (insn >> 12) & 7;
@@ -176,7 +211,9 @@ fn scalar(
         0x03 if funct == 2 => data[word_index(a.wrapping_add(imm)).ok_or(1u32)?],
         0x23 if funct == 2 => {
             let offset = ((imm as i32 & !31) | rd as i32) as u32;
-            data[word_index(a.wrapping_add(offset)).ok_or(1u32)?] = b;
+            let index = word_index(a.wrapping_add(offset)).ok_or(1u32)?;
+            data[index] = b;
+            data_written[index] = true;
             *pc = next;
             return Ok(());
         }

@@ -730,6 +730,7 @@ pub struct Bus {
     opentitan_clocks: Vec<OpenTitanClock>,
     pub(crate) opentitan_sysrsts: Vec<crate::opentitan_sysrst::Device>,
     pub(crate) opentitan_otbns: Vec<crate::opentitan_otbn::Device>,
+    pub(crate) opentitan_otbn_integrity_nmi: [bool; crate::machine::MAX_HARTS],
     pub(crate) opentitan_alerts: Vec<crate::opentitan_alert::Handler>,
     pub(crate) opentitan_edns: Vec<crate::opentitan_edn::Device>,
     pub(crate) opentitan_entropy: Vec<crate::opentitan_entropy::Source>,
@@ -12560,9 +12561,12 @@ impl Bus {
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
             return Ok(value);
         }
-        if let Some(value) = self.opentitan_otbns.iter()
-            .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {
-            return Ok(value);
+        if let Some((device, offset)) = self.opentitan_otbns.iter()
+            .find_map(|device| device.offset(address, N).map(|offset| (device, offset))) {
+            if device.read_integrity_error(offset) && let Some((hart, _)) = self.guest_access {
+                self.opentitan_otbn_integrity_nmi[hart] = true;
+            }
+            return Ok(device.read(offset));
         }
         if let Some(value) = self.opentitan_alerts.iter()
             .find_map(|device| device.offset(address, N).map(|offset| device.read(offset))) {

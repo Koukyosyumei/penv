@@ -5289,6 +5289,11 @@ impl Hart {
         let machine_timer_irq = bus.riscv_machine_timer.as_ref()
             .is_some_and(|timer| self.slot == timer.hart && timer.interrupt_pending());
         let mut pending = clint | (u32::from(machine_timer_irq) * crate::clint::TIMER);
+        if std::mem::take(&mut bus.opentitan_otbn_integrity_nmi[self.slot]) {
+            // Ibex load integrity interrupt. It is delivered after the MMIO
+            // load retires and shares the external NMI vector.
+            let _ = self.csr.set_nmi(0, true, Some(0xffff_ffe0));
+        }
         if let Some(target) = self.csr.take_nmi(self.pc) {
             self.pc = target;
             self.waiting_for_interrupt = false;
